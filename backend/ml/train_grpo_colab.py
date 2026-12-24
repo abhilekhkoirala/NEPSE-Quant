@@ -1,6 +1,6 @@
 """
-Colab A100 (80 GB) / H100 GRPO Trainer for Inkling-2-Mini (26.4B MoE)
-=====================================================================
+Colab A100 / H100 GRPO Trainer for Inkling-2-Mini (26.4B MoE, Unsloth)
+======================================================================
 Runs Group Relative Policy Optimization (GRPO) with **deterministic,
 calculator-graded programmatic verifiers** (NOT noisy stock returns!)
 from `sft_grpo_pipeline.py`:
@@ -8,28 +8,39 @@ from `sft_grpo_pipeline.py`:
   2. `reward_dilution_math` (0.50) — exact NEPSE bonus/right-share math
   3. `reward_citation_grounding` (0.25) — zero hallucinated figures
 
-VRAM Guardrails for Inkling-2-Mini on Colab A100 80GB / H100:
-  - 4-bit NF4 base weights + LoRA + gradient checkpointing
+VRAM Guardrails for Inkling-2-Mini on Colab A100 40GB / 80GB / H100:
+  - Uses Unsloth `FastModel` 4-bit MoE loading (~14.5 GiB base weights,
+    16-bit loop message gates, FlexAttention + looped gradient checkpointing)
+  - Disables vLLM fast inference (not yet supported for Inkling-2 training)
   - Tight rollout group size (`num_generations=4`) and completion length (`512`)
   - Always run `--dry-run` (5 prompts, 1 step, 2 generations) FIRST!
   - Saves checkpoints to Google Drive every 25 steps
 
-Colab CLI Usage:
+Colab Usage:
     # 1. Dry-run smoke test
-    colab run --gpu A100 "python3 backend/ml/train_grpo_colab.py --dry-run"
+    python3 backend/ml/train_grpo_colab.py --dry-run
 
     # 2. Full GRPO run starting from your Drive SFT LoRA adapter
-    colab run --gpu A100 "python3 backend/ml/train_grpo_colab.py \
+    python3 backend/ml/train_grpo_colab.py \
       --adapter-dir /content/drive/MyDrive/nepse-inkling2/sft-adapter/final \
       --dataset backend/data/ml_datasets/nepse_grpo_prompts.jsonl \
       --output-dir /content/drive/MyDrive/nepse-inkling2/grpo-adapter \
-      --max-steps 200"
+      --max-steps 200
 """
 
 import argparse
 import json
 import os
 import sys
+
+# Unsloth MUST be imported before transformers / trl / peft.
+try:
+    from unsloth import FastModel
+except ImportError as exc:
+    print("Error: `unsloth` is required to run GRPO on Inkling-2-Mini (26.4B MoE) on Colab A100.")
+    print("Install it in Colab with:  !pip install -q unsloth")
+    print(f"Original ImportError: {exc}")
+    sys.exit(1)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sft_grpo_pipeline import (
@@ -48,7 +59,23 @@ GRPO_SYSTEM_PROMPT = (
 REQUIRED_MATH_KEYS = ["adjusted_price", "adjusted_eps", "adjusted_bvps", "adjusted_pe"]
 
 
-def load_grpo_prompts(path: str, max_samples: int = None):
+def format_prompt_text(tokenizer, messages, reasoning_effort: str = "low") -> str:
+    try:
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            reasoning_effort=reasoning_effort,
+        )
+    except TypeError:
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+
+
+def load_grpo_prompts(path: str, tokenizer, max_samples: int = None, reasoning_effort: str = "low"):
     if not os.path.exists(path):
         raise FileNotFoundError(
             f"GRPO prompt file not found at {path}. Run sft_grpo_pipeline.py --build-datasets first."
@@ -64,11 +91,12 @@ def load_grpo_prompts(path: str, max_samples: int = None):
             gt = obj.get("ground_truth")
             if not prompt_text or not isinstance(gt, dict):
                 continue
+            messages = [
+                {"role": "system", "content": GRPO_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt_text},
+            ]
             rows.append({
-                "prompt": [
-                    {"role": "system", "content": GRPO_SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt_text},
-                ],
+                "prompt": format_prompt_text(tokenizer, messages, reasoning_effort=reasoning_effort),
                 "ground_truth_json": json.dumps(gt),
                 "source_text": prompt_text,
             })
@@ -111,16 +139,19 @@ def grounding_reward_func(completions, source_text, **kwargs):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Calculator-graded GRPO trainer for Inkling-2-Mini on Colab")
-    parser.add_argument("--model", default="thinkingmachines/Inkling-2-Mini")
+    parser = argparse.ArgumentParser(description="Unsloth calculator-graded GRPO trainer for Inkling-2-Mini on Colab")
+    parser.add_argument("--model", default="unsloth/Inkling-2-Mini")
     parser.add_argument("--adapter-dir", default="", help="Optional SFT LoRA adapter dir to continue from")
     parser.add_argument("--dataset", default="backend/data/ml_datasets/nepse_grpo_prompts.jsonl")
     parser.add_argument("--output-dir", default="/content/drive/MyDrive/nepse-inkling2/grpo-adapter")
     parser.add_argument("--max-steps", type=int, default=200)
-    parser.add_argument("--num-generations", type=int, default=4, help="Rollouts per prompt (keep 4-8 to avoid OOM)")
-    parser.add_argument("--max-completion-len", type=int, default=512)
+    parser.add_argument("--num-generations", type=int, default=4, help="Rollouts per prompt (keep 2-4 on 40GB, 4-8 on 80GB)")
+    parser.add_argument("--max-prompt-len", type=int, default=768)
+    parser.add_argument("--max-completion-len", type=int, default=384)
     parser.add_argument("--lr", type=float, default=5e-6)
+    parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--save-steps", type=int, default=25)
+    parser.add_argument("--reasoning-effort", default="low")
     parser.add_argument("--dry-run", action="store_true", help="5 prompts, 1 step, 2 generations smoke test")
     args = parser.parse_args()
 
@@ -128,58 +159,57 @@ def main():
         print("Warning: /content/drive/MyDrive not mounted! Falling back to ./checkpoints/grpo-adapter")
         args.output_dir = "./checkpoints/grpo-adapter"
 
-    rows = load_grpo_prompts(args.dataset, max_samples=5 if args.dry_run else None)
-    print(f"Loaded {len(rows)} verifiable GRPO prompts from {args.dataset}")
-
     import torch
     from datasets import Dataset
-    from peft import LoraConfig, PeftModel, prepare_model_for_kbit_training
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from peft import PeftModel
     from trl import GRPOConfig, GRPOTrainer
 
     if not torch.cuda.is_available():
-        print("Error: CUDA GPU not detected. Run with `colab run --gpu A100 ...`")
+        print("Error: CUDA GPU not detected. Switch Colab runtime to A100 or H100.")
         sys.exit(1)
 
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
     print(f"GPU: {torch.cuda.get_device_name(0)} ({vram_gb:.1f} GB VRAM)")
 
-    bnb_config = BitsAndBytesConfig(
+    max_seq_len = args.max_prompt_len + args.max_completion_len
+    print(f"Loading {args.model} via Unsloth FastModel (4-bit MoE experts + 16-bit loop gates)...")
+    base_model, tokenizer = FastModel.from_pretrained(
+        model_name=args.model,
+        max_seq_length=max_seq_len,
         load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.bfloat16,
+        full_finetuning=False,
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "left"
+    inner_tok = getattr(tokenizer, "tokenizer", tokenizer)
+    if inner_tok.pad_token is None:
+        inner_tok.pad_token = inner_tok.eos_token
+    inner_tok.padding_side = "left"
 
-    base_model = AutoModelForCausalLM.from_pretrained(
-        args.model,
-        quantization_config=bnb_config,
-        device_map="auto",
-        torch_dtype=torch.bfloat16,
-        trust_remote_code=True,
-    )
-    base_model.config.use_cache = False
-    base_model = prepare_model_for_kbit_training(base_model, use_gradient_checkpointing=True)
-
-    peft_config = None
     if args.adapter_dir and os.path.exists(args.adapter_dir):
         print(f"Loading existing SFT LoRA adapter from {args.adapter_dir}...")
         model = PeftModel.from_pretrained(base_model, args.adapter_dir, is_trainable=True)
     else:
-        model = base_model
-        peft_config = LoraConfig(
-            r=16,
-            lora_alpha=32,
-            lora_dropout=0.05,
+        model = FastModel.get_peft_model(
+            base_model,
+            finetune_vision_layers=False,
+            finetune_language_layers=True,
+            finetune_attention_modules=True,
+            finetune_mlp_modules=False,  # Keep GRPO activations tight on A100 40GB
+            r=args.lora_r,
+            lora_alpha=args.lora_r,
+            lora_dropout=0,
             bias="none",
-            task_type="CAUSAL_LM",
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+            use_gradient_checkpointing="unsloth",
+            random_state=3407,
         )
+
+    rows = load_grpo_prompts(
+        args.dataset,
+        tokenizer,
+        max_samples=5 if args.dry_run else None,
+        reasoning_effort=args.reasoning_effort,
+    )
+    print(f"Loaded {len(rows)} verifiable GRPO prompts from {args.dataset}")
 
     ds = Dataset.from_list(rows)
     os.makedirs(args.output_dir, exist_ok=True)
@@ -188,34 +218,34 @@ def main():
         output_dir=args.output_dir,
         max_steps=1 if args.dry_run else args.max_steps,
         num_generations=2 if args.dry_run else args.num_generations,
+        max_prompt_length=args.max_prompt_len,
         max_completion_length=256 if args.dry_run else args.max_completion_len,
         per_device_train_batch_size=1,
         gradient_accumulation_steps=1 if args.dry_run else 4,
         learning_rate=args.lr,
-        bf16=True,
-        gradient_checkpointing=True,
         logging_steps=1 if args.dry_run else 5,
         save_strategy="steps",
         save_steps=args.save_steps,
         save_total_limit=3,
-        optim="paged_adamw_8bit",
+        optim="adamw_8bit",
+        use_vllm=False,  # Inkling-2-Mini uses Unsloth native inference for GRPO rollouts
         report_to="none",
     )
 
     trainer = GRPOTrainer(
         model=model,
-        processing_class=tokenizer,
+        processing_class=inner_tok,
         reward_funcs=[schema_reward_func, dilution_math_reward_func, grounding_reward_func],
         train_dataset=ds,
-        peft_config=peft_config,
         args=grpo_config,
     )
 
-    print("Starting GRPO training..." + (" [DRY RUN: 1 step]" if args.dry_run else ""))
+    print("Starting Unsloth GRPO training..." + (" [DRY RUN: 1 step]" if args.dry_run else ""))
     trainer.train()
 
     final_dir = os.path.join(args.output_dir, "final")
-    trainer.save_model(final_dir)
+    os.makedirs(final_dir, exist_ok=True)
+    model.save_pretrained(final_dir)
     tokenizer.save_pretrained(final_dir)
     peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
     print(f"Done! Peak VRAM: {peak_gb:.2f} GB | GRPO LoRA adapter saved -> {final_dir}")

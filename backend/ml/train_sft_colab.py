@@ -1,33 +1,46 @@
 """
-Colab A100 / H100 QLoRA SFT Trainer for Inkling-2-Mini (26.4B MoE)
-==================================================================
-Fine-tunes `thinkingmachines/Inkling-2-Mini` on NEPSE corporate filing
-and NRB Monetary Policy extraction worksheets (`nepse_sft_gold.jsonl`
-or `nepse_sft.jsonl`).
+Colab A100 / L4 / H100 QLoRA SFT Trainer for Inkling-2-Mini (26.4B MoE)
+=======================================================================
+Fine-tunes `thinkingmachines/Inkling-2-Mini` (via Unsloth's 4-bit Looped-MoE
+loader `FastModel`) on NEPSE corporate filing and NRB Monetary Policy
+extraction worksheets (`nepse_sft_gold.jsonl` or `nepse_sft.jsonl`).
 
-Hardware & Compute Budget Guidance:
-  - Recommended: Colab `--gpu A100` (40GB or 80GB) or `--gpu H100`
-  - 4-bit NF4 QLoRA + bf16 + gradient checkpointing keeps VRAM ~20–26 GB
-  - Always run `--dry-run` (5 examples, 1 step) FIRST to verify data,
-    VRAM, and Google Drive checkpoint saving (< 0.5 compute units)
-  - Saves LoRA checkpoints to Google Drive every 25 steps so ephemeral
-    Colab disconnects never lose training progress
+Why Unsloth FastModel (instead of plain transformers AutoModelForCausalLM):
+  1. `Inkling-2-Mini` is a multimodal looped MoE (`Inkling2LoopConfig`), so
+     `AutoModelForCausalLM` raises ValueError.
+  2. Plain `transformers + bitsandbytes` leaves Inkling's 3D MoE experts in
+     BF16 (~47.8 GiB — OOM on Colab A100 40 GB!) and quantizes the looped
+     message gates (corrupting initial loss to ~3.4–3.9).
+  3. Unsloth `FastModel` loads the pre-quantized 4-bit experts (~14.5 GiB),
+     keeps `message_gate.down_proj` in 16-bit, enables FlexAttention + looped
+     gradient checkpointing, and trains in ~26–28 GiB on an A100 40 GB (~1.8x
+     faster).
 
-Colab CLI Usage:
+Colab Usage:
     # 1. Dry-run smoke test (5 examples, 1 step)
-    colab run --gpu A100 "python3 backend/ml/train_sft_colab.py --dry-run"
+    python3 backend/ml/train_sft_colab.py --dry-run
 
     # 2. Full SFT run saving checkpoints to Google Drive
-    colab run --gpu A100 "python3 backend/ml/train_sft_colab.py \
+    python3 backend/ml/train_sft_colab.py \
       --dataset backend/data/ml_datasets/nepse_sft_gold.jsonl \
       --output-dir /content/drive/MyDrive/nepse-inkling2/sft-adapter \
-      --epochs 3"
+      --epochs 3
 """
 
 import argparse
 import json
 import os
 import sys
+
+# Unsloth MUST be imported before transformers / trl / peft so kernel patches apply cleanly.
+try:
+    from unsloth import FastModel
+    from unsloth.chat_templates import train_on_responses_only
+except ImportError as exc:
+    print("Error: `unsloth` is required to fine-tune Inkling-2-Mini (26.4B MoE) on A100 40GB / L4.")
+    print("Install it in Colab with:  !pip install -q unsloth")
+    print(f"Original ImportError: {exc}")
+    sys.exit(1)
 
 
 def load_jsonl_dataset(path: str, max_samples: int = None):
@@ -51,25 +64,46 @@ def load_jsonl_dataset(path: str, max_samples: int = None):
     return rows
 
 
+def format_chatml(tokenizer, messages, reasoning_effort: str = "low") -> str:
+    """Format ChatML messages with Inkling-2-Mini's template, gracefully falling back if reasoning_effort is unsupported."""
+    try:
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
+            reasoning_effort=reasoning_effort,
+        )
+    except TypeError:
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+
+
 def main():
-    parser = argparse.ArgumentParser(description="QLoRA SFT trainer for Inkling-2-Mini on Colab A100/H100")
-    parser.add_argument("--model", default="thinkingmachines/Inkling-2-Mini")
+    parser = argparse.ArgumentParser(description="Unsloth QLoRA SFT trainer for Inkling-2-Mini on Colab")
+    parser.add_argument(
+        "--model",
+        default="unsloth/Inkling-2-Mini",
+        help="HF model ID (unsloth/Inkling-2-Mini auto-loads the 15.6GB pre-quantized 4-bit checkpoint)",
+    )
     parser.add_argument("--dataset", default="backend/data/ml_datasets/nepse_sft.jsonl")
     parser.add_argument("--output-dir", default="/content/drive/MyDrive/nepse-inkling2/sft-adapter")
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--lr", type=float, default=1.5e-4)
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--grad-accum", type=int, default=8)
+    parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--max-seq-len", type=int, default=2048)
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--save-steps", type=int, default=25)
+    parser.add_argument("--reasoning-effort", default="low", help="Inkling thinking effort: none|minimal|low|medium|high")
+    parser.add_argument("--attention-only", action="store_true", help="Disable MLP/MoE LoRA to save extra VRAM")
     parser.add_argument("--dry-run", action="store_true", help="5-example, 1-step smoke test before spending CUs")
     args = parser.parse_args()
 
-    # Check Drive mount safety warning
     if args.output_dir.startswith("/content/drive/") and not os.path.exists("/content/drive/MyDrive"):
         print("Warning: /content/drive/MyDrive not mounted! Falling back to ./checkpoints/sft-adapter")
-        print("Tip: Run `colab drivemount` first so checkpoints survive Colab VM teardown.")
         args.output_dir = "./checkpoints/sft-adapter"
 
     max_samples = 5 if args.dry_run else None
@@ -78,87 +112,91 @@ def main():
 
     import torch
     from datasets import Dataset
-    from peft import LoraConfig, prepare_model_for_kbit_training
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
     from trl import SFTConfig, SFTTrainer
 
     if not torch.cuda.is_available():
-        print("Error: CUDA GPU not detected. Run with `colab run --gpu A100 ...`")
+        print("Error: CUDA GPU not detected. Switch Colab runtime to A100 or L4.")
         sys.exit(1)
 
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
     print(f"GPU: {torch.cuda.get_device_name(0)} ({vram_gb:.1f} GB VRAM)")
     if vram_gb < 22:
-        print("Warning: < 22 GB VRAM detected. Inkling-2-Mini (26.4B MoE) requires an L4 (24GB), A100 (40/80GB), or H100.")
+        print("Warning: < 22 GB VRAM detected. Inkling-2-Mini (26.4B MoE) needs >= 24 GB VRAM (L4 / A100 / H100).")
 
-    bnb_config = BitsAndBytesConfig(
+    print(f"Loading {args.model} via Unsloth FastModel (4-bit MoE experts + 16-bit loop gates)...")
+    model, tokenizer = FastModel.from_pretrained(
+        model_name=args.model,
+        max_seq_length=args.max_seq_len,
         load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.bfloat16,
+        full_finetuning=False,
     )
 
-    print(f"Loading {args.model} in 4-bit NF4 QLoRA...")
-    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model,
-        quantization_config=bnb_config,
-        device_map="auto",
-        torch_dtype=torch.bfloat16,
-        trust_remote_code=True,
-    )
-    model.config.use_cache = False
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
-
-    lora_config = LoraConfig(
+    model = FastModel.get_peft_model(
+        model,
+        finetune_vision_layers=False,  # Text-only NEPSE filings / NRB worksheets
+        finetune_language_layers=True,
+        finetune_attention_modules=True,
+        finetune_mlp_modules=not args.attention_only,
         r=args.lora_r,
-        lora_alpha=args.lora_r * 2,
-        lora_dropout=0.05,
+        lora_alpha=args.lora_r,
+        lora_dropout=0,
         bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+        use_gradient_checkpointing="unsloth",
+        random_state=3407,
     )
 
-    ds = Dataset.from_list(rows)
+    texts = [format_chatml(tokenizer, row["messages"], args.reasoning_effort) for row in rows]
+    ds = Dataset.from_dict({"text": texts})
 
     os.makedirs(args.output_dir, exist_ok=True)
+    # Note: Unsloth auto-selects bf16/fp16 for the GPU; do not manually pass fp16/bf16 here.
     sft_config = SFTConfig(
         output_dir=args.output_dir,
+        dataset_text_field="text",
         num_train_epochs=1 if args.dry_run else args.epochs,
         max_steps=1 if args.dry_run else -1,
         per_device_train_batch_size=args.batch_size,
         gradient_accumulation_steps=1 if args.dry_run else args.grad_accum,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.08,
-        bf16=True,
-        gradient_checkpointing=True,
-        gradient_checkpointing_kwargs={"use_reentrant": False},
-        logging_steps=1 if args.dry_run else 10,
+        warmup_steps=0 if args.dry_run else 5,
+        weight_decay=0.001,
+        logging_steps=1 if args.dry_run else 5,
         save_strategy="steps",
         save_steps=args.save_steps,
         save_total_limit=3,
         max_length=args.max_seq_len,
-        optim="paged_adamw_8bit",
+        optim="adamw_8bit",
+        seed=3407,
         report_to="none",
     )
 
+    import inspect
+
+    sft_params = inspect.signature(SFTTrainer.__init__).parameters
+    tok_kwarg = {"tokenizer": tokenizer} if "tokenizer" in sft_params else {"processing_class": tokenizer}
+
     trainer = SFTTrainer(
         model=model,
-        processing_class=tokenizer,
         train_dataset=ds,
-        peft_config=lora_config,
         args=sft_config,
+        **tok_kwarg,
     )
 
-    print("Starting SFT training..." + (" [DRY RUN: 1 step]" if args.dry_run else ""))
+    # Mask loss to assistant/model turns only when Inkling's special tokens are present.
+    if texts and "<|message_user|>" in texts[0] and "<|message_model|>" in texts[0]:
+        trainer = train_on_responses_only(
+            trainer,
+            instruction_part="<|message_user|>",
+            response_part="<|message_model|>",
+        )
+
+    print("Starting Unsloth SFT training..." + (" [DRY RUN: 1 step]" if args.dry_run else ""))
     trainer.train()
 
     final_dir = os.path.join(args.output_dir, "final")
-    trainer.save_model(final_dir)
+    os.makedirs(final_dir, exist_ok=True)
+    model.save_pretrained(final_dir)
     tokenizer.save_pretrained(final_dir)
     peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
     print(f"Done! Peak VRAM: {peak_gb:.2f} GB | LoRA adapter saved -> {final_dir}")
