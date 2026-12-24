@@ -20,8 +20,12 @@ function getCurrentPortfolio() {
 }
 
 function setPortfolioFromCSV(csvText) {
-  _currentPortfolio = parsePortfolioCSV(csvText);
-  return _currentPortfolio;
+  const parsed = parsePortfolioCSV(csvText);
+  // Only replace the active portfolio if parsing actually yielded valid holdings
+  if (parsed.length > 0) {
+    _currentPortfolio = parsed;
+  }
+  return parsed;
 }
 
 function requirePipeline() {
@@ -49,7 +53,12 @@ function getHoldings() {
   let projection = null;
   if (hasPriceData) {
     const holdSymbols = priced.map(e => e.resolvedSymbol || e.symbol);
-    projection = buildEqualWeightProjection(result.returns, result.tickers, holdSymbols, pricedValue);
+    const symbolValues = {};
+    for (const e of priced) {
+      const sym = e.resolvedSymbol || e.symbol;
+      symbolValues[sym] = (symbolValues[sym] || 0) + e.value;
+    }
+    projection = buildEqualWeightProjection(result.returns, result.tickers, holdSymbols, pricedValue, symbolValues);
   }
 
   return {
@@ -62,12 +71,14 @@ function getHoldings() {
   };
 }
 
-function getOptimalHoldings() {
+async function getOptimalHoldings() {
   const result = requirePipeline();
   const portfolio = getCurrentPortfolio();
+  const fallbackPrices = await resolveMissingPrices(portfolio, result.tickers, result.lastPrices);
   const holdings = buildOptimalHoldings({
     signalData: result.signalData, tickers: result.tickers, lastPrices: result.lastPrices,
     returns: result.returns, userPortfolio: portfolio, sectorNames: result.sectorNames,
+    fallbackPrices,
   });
   let projection = null;
   if (holdings.hasPriceData && holdings.optimalHoldings.length) {

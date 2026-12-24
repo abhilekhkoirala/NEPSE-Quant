@@ -57,6 +57,12 @@ function composeResult({ backtest, signals, regime, regimeHistory, sentiment, st
     computedAt: backtest.computedAt,
     params: backtest.params,
     m: backtest.metrics,
+    factorWeights: backtest.factorWeights ?? null,
+    combinedScale: backtest.combinedScale ?? null,
+    trendGateState: backtest.trendGateState ?? null,
+    benchmarkLabel: backtest.benchmarkLabel ?? "Equal-Weight",
+    yearlyBreakdown: backtest.yearlyBreakdown ?? [],
+    splitHalfMetrics: backtest.splitHalfMetrics ?? [],
     curve: backtest.curve,
     periods: backtest.periods,
     periodTotals: backtest.periodTotals,
@@ -76,11 +82,11 @@ function composeResult({ backtest, signals, regime, regimeHistory, sentiment, st
 }
 
 async function fetchComposedResult() {
+  const backtest = await backtestsApi.getCurrent();
   const [signals, regime, regimeHistory, sentiment, stocks] = await Promise.all([
     signalsApi.getSignals(), regimeApi.getRegime(), regimeApi.getHistory(),
     newsApi.getSentiment(), stocksApi.getStocks(),
   ]);
-  const backtest = await backtestsApi.getCurrent();
   return composeResult({ backtest, signals, regime, regimeHistory, sentiment, stocks });
 }
 
@@ -110,7 +116,8 @@ export default function App() {
       await backtestsApi.run(p);
       const composed = await fetchComposedResult();
       setResult(composed);
-      setParams(p);
+      setParams(composed.params || p);
+      setDataWarning(null);
     } catch (err) {
       setDataWarning(`Backtest run failed: ${err.message}`);
     } finally {
@@ -141,10 +148,23 @@ export default function App() {
         const news = await newsApi.getNews().catch(() => ({ items: [] }));
         setNewsData(news.items || []);
 
-        setStatus({ phase: "Rolling topological regime series…", pct: 45 });
-        await backtestsApi.run(DEFAULT_PARAMS);
-        const composed = await fetchComposedResult();
+        // Reuse the server's cached pipeline run if already computed so opening
+        // or refreshing a tab doesn't recompute globally and thrash prevSignals.
+        setStatus({ phase: "Loading quant model state…", pct: 55 });
+        let composed;
+        try {
+          composed = await fetchComposedResult();
+        } catch (err) {
+          if (err.code === "NO_PIPELINE_RESULT") {
+            setStatus({ phase: "Rolling topological regime series…", pct: 65 });
+            await backtestsApi.run(DEFAULT_PARAMS);
+            composed = await fetchComposedResult();
+          } else {
+            throw err;
+          }
+        }
         setResult(composed);
+        if (composed.params) setParams(composed.params);
 
         const holdings = await portfolioApi.getHoldings().catch(() => null);
         if (holdings) setPortfolioCount(holdings.count);
@@ -195,7 +215,7 @@ export default function App() {
   return (<div className="app-shell" style={{ display: "flex", flexDirection: "column", minHeight: "100vh", background: K.bg, fontFamily: K.fontUI, color: K.text }}>
     <header className="topbar">
       <div className="topbar-brand">
-        <img src="/favicon.svg" alt="" width={20} height={20} style={{ display: "block", borderRadius: 4 }} />
+        <img src="./favicon.svg" alt="" width={20} height={20} style={{ display: "block", borderRadius: 4 }} />
         NEPSEQuant
       </div>
       <nav className="topbar-nav">

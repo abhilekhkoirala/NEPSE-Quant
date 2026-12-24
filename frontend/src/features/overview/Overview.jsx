@@ -4,6 +4,7 @@ import { SL } from "../../components/layout/Panel.jsx";
 import { Params } from "../backtests/Params.jsx";
 import { BacktestResults } from "../backtests/BacktestResults.jsx";
 import { TaxCostBreakdown } from "../backtests/TaxCostBreakdown.jsx";
+import { FilingsPanel } from "./FilingsPanel.jsx";
 import { Watchlist } from "../regime/Watchlist.jsx";
 
 // The primary research dashboard: configure → run → read the result,
@@ -52,6 +53,9 @@ function Overview({ result, params, setParams, onRun, running }) {
 
     <hr className="divider" />
     <TaxCostBreakdown result={result} />
+
+    <hr className="divider" />
+    <FilingsPanel />
 
     <hr className="divider" />
     <SL>Market</SL>

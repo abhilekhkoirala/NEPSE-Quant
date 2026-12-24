@@ -60,55 +60,71 @@ function topoFeatures(C) {
 // so partial signals still register and no single feature dominates.
 
 async function rollingRegime(rets, win=180, step=20) {
-  const nD = rets[0].length;
-  // Pre-compute equal-weight market returns for vol feature
-  const mRets = Array.from({length: nD}, (_, t) => rets.reduce((s,r) => s+r[t], 0) / rets.length);
+  const nD = rets[0]?.length || 0;
+  // Pre-compute equal-weight market returns across active (listed) tickers only
+  const mRets = Array.from({ length: nD }, (_, t) => {
+    let s = 0, cnt = 0;
+    for (let i = 0; i < rets.length; i++) {
+      const v = rets[i][t];
+      if (Number.isFinite(v)) { s += v; cnt++; }
+    }
+    return cnt > 0 ? s / cnt : 0;
+  });
 
   const features = [];
   for (let t = win; t < nD; t += step) {
-    const C = corrMatEWMA(rets, t-win, t, EWMA_LAMBDA);
-    const topo = topoFeatures(C); // topoFeatures now accepts flat Float64Array
-    // Realised vol over the last 20 days (annualised)
-    const volSlice = mRets.slice(Math.max(0, t-20), t);
-    const volMu = volSlice.reduce((a,b)=>a+b,0)/(volSlice.length||1);
-    const realisedVol = Math.sqrt(volSlice.reduce((a,x)=>a+(x-volMu)**2,0)/(volSlice.length||1))*Math.sqrt(252);
-    features.push({ day: t, ...topo, realisedVol });
+    const C = corrMatEWMA(rets, t - win, t, EWMA_LAMBDA);
+    const topo = topoFeatures(C);
+    // Realised total vol (for display) + downside semivariance vol (for risk gating)
+    const volSlice = mRets.slice(Math.max(0, t - 20), t);
+    const volMu = volSlice.reduce((a, b) => a + b, 0) / (volSlice.length || 1);
+    const realisedVol = Math.sqrt(volSlice.reduce((a, x) => a + (x - volMu) ** 2, 0) / (volSlice.length || 1)) * Math.sqrt(252);
+    // Scaled by sqrt(2) so symmetric distributions match total vol, while upside rallies score lower
+    const downsideVol = Math.sqrt(volSlice.reduce((a, x) => a + (x < 0 ? x * x : 0), 0) / (volSlice.length || 1)) * Math.sqrt(504);
+    const trendSlice = mRets.slice(Math.max(0, t - 60), t);
+    const trend60 = trendSlice.reduce((a, b) => a + b, 0);
+    features.push({ day: t, ...topo, realisedVol, downsideVol, trend60 });
     if (features.length % 5 === 0) await sleep(0);
   }
 
-  // Score each step against its own rolling 60-step historical percentiles
+  // Score each step against its own rolling 60-step historical percentiles (strictly causal)
   const raw = features.map((f, k) => {
     const lb = features.slice(Math.max(0, k - 60), k + 1);
     if (lb.length < 10) return { ...f, regime: "calm" };
 
     const pct = (arr, val) => {
-      const sorted = [...arr].sort((a,b)=>a-b);
+      const sorted = [...arr].sort((a, b) => a - b);
       const rank = sorted.filter(x => x <= val).length;
       return rank / sorted.length;
     };
 
-    // For crisis features: low intEps/cycBirth = bad, high avgCorr/vol = bad
-    const epsP    = pct(lb.map(x=>x.intEps),    f.intEps);       // low = crisis
-    const cycP    = pct(lb.map(x=>x.cycBirth),   f.cycBirth);     // low = crisis
-    const corrP   = pct(lb.map(x=>x.avgCorr),    f.avgCorr);      // high = crisis
-    const volP    = pct(lb.map(x=>x.realisedVol),f.realisedVol);  // high = crisis
+    // For crisis features: low intEps/cycBirth = bad, high avgCorr/downsideVol = bad
+    const epsP    = pct(lb.map(x => x.intEps),      f.intEps);       // low = crisis
+    const cycP    = pct(lb.map(x => x.cycBirth),    f.cycBirth);     // low = crisis
+    const corrP   = pct(lb.map(x => x.avgCorr),     f.avgCorr);      // high = crisis
+    const volP    = pct(lb.map(x => x.downsideVol), f.downsideVol);  // high downside vol = crisis
 
-    // Weighted vote scoring — avgCorr and vol carry double weight (more reliable on large universes)
-    // Each feature scores 0-2; total out of 8. Crisis ≥4, Stress ≥3.
     const crisisScore =
       (epsP  < 0.15 ? 1 : 0) +
       (cycP  < 0.15 ? 1 : 0) +
-      (corrP > 0.85 ? 2 : corrP > 0.75 ? 1 : 0) +  // double-weighted
-      (volP  > 0.85 ? 2 : volP  > 0.75 ? 1 : 0);   // double-weighted
+      (corrP > 0.85 ? 2 : corrP > 0.75 ? 1 : 0) +
+      (volP  > 0.85 ? 2 : volP  > 0.75 ? 1 : 0);
     const stressScore =
       (epsP  < 0.30 ? 1 : 0) +
       (cycP  < 0.30 ? 1 : 0) +
       (corrP > 0.70 ? 2 : corrP > 0.60 ? 1 : 0) +
       (volP  > 0.70 ? 2 : volP  > 0.60 ? 1 : 0);
 
-    // Fragmented: intEps unusually HIGH (disconnected graph) AND avgCorr is LOW (not a hidden crisis)
-    // Requiring low avgCorr prevents fragmented from firing during volatile/crisis periods.
+    // Fragmented: intEps unusually HIGH (disconnected graph) AND avgCorr is LOW
     const isFragmented = epsP > 0.90 && corrP < 0.40;
+
+    // Trend gate: broad bull rallies naturally raise pairwise correlation and
+    // total volatility. Do not misclassify a confirmed uptrend (> +4% over 60d)
+    // as stress/crisis unless downside volatility itself is extreme (> 90th pct).
+    const isConfirmedUptrend = f.trend60 > 0.04 && volP <= 0.90;
+    if (isConfirmedUptrend) {
+      return { ...f, regime: isFragmented ? "fragmented" : "calm" };
+    }
 
     if (crisisScore >= 4) return { ...f, regime: "crisis" };
     if (stressScore >= 3) return { ...f, regime: "stress" };
@@ -116,15 +132,20 @@ async function rollingRegime(rets, win=180, step=20) {
     return { ...f, regime: "calm" };
   });
 
-  // Confirmation: crisis needs 2 steps, stress/others need 1
+  // Strictly causal confirmation: entering crisis requires 2 consecutive
+  // past/current crisis readings (raw[k-1] and raw[k]). A single-step spike
+  // downgrades to stress rather than peeking ahead at raw[k+1].
   const series = [];
   let confirmed = "calm";
   for (let k = 0; k < raw.length; k++) {
     const cur = raw[k].regime;
-    const next = k + 1 < raw.length ? raw[k+1].regime : cur;
+    const prevRaw = k > 0 ? raw[k - 1].regime : null;
     if (cur !== confirmed) {
-      if (cur === "crisis" && cur !== next) { /* single-step crisis spike — ignore */ }
-      else confirmed = cur;
+      if (cur === "crisis" && prevRaw !== "crisis") {
+        confirmed = "stress";
+      } else {
+        confirmed = cur;
+      }
     }
     series.push({ ...raw[k], regime: confirmed });
   }
@@ -142,11 +163,13 @@ function buildRegimeMap(regimeSeries, nD) {
 }
 
 
-function regimeScale(regime, realisedVol = null, targetVol = 0.18, crisisScale = 0.3, stressScale = 0.9) {
-  const base = (realisedVol != null && realisedVol > 0) ? Math.min(1.2, targetVol / realisedVol) : 1.2;
-  if (regime === "crisis") return base * crisisScale;
-  if (regime === "stress") return base * stressScale;
-  if (regime === "fragmented") return base * 1.30;
+function regimeScale(regime, riskVol = null, targetVol = 0.24, crisisScale = 0.3, stressScale = 0.9) {
+  // Long-only cash-account cap at 1.0 (NEPSE has no automatic retail margin leverage);
+  // vol-targeting scales exposure DOWN when downside-equivalent vol exceeds targetVol.
+  const base = (riskVol != null && riskVol > 0) ? Math.min(1.0, targetVol / riskVol) : 1.0;
+  if (regime === "crisis") return Math.min(1.0, base * crisisScale);
+  if (regime === "stress") return Math.min(1.0, base * stressScale);
+  if (regime === "fragmented") return Math.min(1.0, base * 1.0);
   return base;
 }
 
@@ -214,9 +237,101 @@ function densityField(points, cols, rows, bandwidth = 0.11) {
   return { grid, max: max || 1 };
 }
 
-// The signature element. #F5F0E6 is used here — and only here — per the design system.
+// Strictly causal Dual-Momentum NEPSE Index trend gate.
+// For trading day `t`, uses ONLY index returns up to `t - 1` (cumulative level P[t]
+// known at the prior close) versus its trailing `maLen`-day SMA with a +/- `band`
+// deadband and `confirmDays` consecutive days outside the band to confirm switches.
+// Also evaluates the live post-close state at index `nD` (for live target weights).
+function computeTrendGate(benchmarkRets, { maLen = 50, band = 0.015, confirmDays = 3, bearFloor = 0.0 } = {}) {
+  const nD = benchmarkRets?.length || 0;
+  const safeBearFloor = Math.max(0, Math.min(1, Number.isFinite(bearFloor) ? bearFloor : 0));
+  const safeBand = Math.max(0, Number.isFinite(band) ? band : 0.015);
+  const safeConfirm = Math.max(1, Math.round(Number.isFinite(confirmDays) ? confirmDays : 3));
+  const safeMA = Math.max(0, Math.round(Number.isFinite(maLen) ? maLen : 50));
+
+  if (nD === 0 || safeMA <= 0) {
+    return {
+      scales: new Array(nD).fill(1.0),
+      states: new Array(nD).fill("bull"),
+      switches: 0,
+      currentState: "bull",
+      currentScale: 1.0,
+      pctVsMA: 0,
+      maLen: safeMA,
+    };
+  }
+
+  // P[k] = index level after return k-1 (so P[0]=1, P[t] depends ONLY on benchmarkRets[0..t-1])
+  const P = new Float64Array(nD + 1);
+  P[0] = 1.0;
+  for (let k = 1; k <= nD; k++) {
+    const r = benchmarkRets[k - 1];
+    P[k] = P[k - 1] * Math.exp(Number.isFinite(r) ? r : 0);
+  }
+
+  const scales = new Array(nD).fill(1.0);
+  const states = new Array(nD).fill("bull");
+
+  let state = "bull";
+  let upStreak = 0;
+  let downStreak = 0;
+  let switches = 0;
+  let runningSum = 0;
+  let lastPctVsMA = 0;
+
+  // Evaluate k = 0..nD:
+  //   k < nD gives the causal gate active during trading day `k` (using P[0..k]).
+  //   k === nD gives the live post-close state after the final observed day `nD - 1`.
+  for (let k = 0; k <= nD; k++) {
+    runningSum += P[k];
+    if (k >= safeMA) {
+      runningSum -= P[k - safeMA];
+    }
+
+    if (k >= safeMA - 1) {
+      const sma = runningSum / safeMA;
+      const level = P[k];
+      const pct = sma > 0 ? (level / sma) - 1 : 0;
+      lastPctVsMA = pct;
+
+      if (level > sma * (1 + safeBand)) {
+        upStreak++;
+        downStreak = 0;
+      } else if (level < sma * (1 - safeBand)) {
+        downStreak++;
+        upStreak = 0;
+      } else {
+        upStreak = 0;
+        downStreak = 0;
+      }
+
+      if (state !== "bull" && upStreak >= safeConfirm) {
+        state = "bull";
+        switches++;
+      } else if (state !== "bear" && downStreak >= safeConfirm) {
+        state = "bear";
+        switches++;
+      }
+    }
+
+    if (k < nD) {
+      states[k] = state;
+      scales[k] = state === "bull" ? 1.0 : safeBearFloor;
+    }
+  }
+
+  return {
+    scales,
+    states,
+    switches,
+    currentState: state,
+    currentScale: state === "bull" ? 1.0 : safeBearFloor,
+    pctVsMA: +(lastPctVsMA * 100).toFixed(2),
+    maLen: safeMA,
+  };
+}
 
 export {
   computeHomology, topoFeatures, rollingRegime, buildRegimeMap, regimeScale,
-  powerIterEig, classicalMDS2D, densityField,
+  computeTrendGate, powerIterEig, classicalMDS2D, densityField,
 };

@@ -7,49 +7,113 @@ function corrGet(C, n, i, j) { return C[i * n + j]; }
 
 
 function corrMatEWMA(rets, s, e, lambda=0.94) {
+  const n = rets.length;
+  const T = Math.max(0, e - s);
+  const C = new Float64Array(n * n);
+  if (n === 0 || T === 0) {
+    for (let i = 0; i < n; i++) C[i * n + i] = 1;
+    return C;
+  }
+
   const r = rets.map(row => row.slice(s, e));
-  const T = r[0].length, n = r.length;
-  // Circuit breaker: identify days where >15% of tickers hit the NEPSE ±10% daily limit
+  // Circuit breaker: identify days where >15% of active tickers hit the NEPSE ±10% daily limit
   // Those days produce artificially truncated correlations — down-weight by 0.3
-  const cbWeight = Array.from({length: T}, (_, t) => {
-    const hitFrac = r.filter(row => Math.abs(row[t]) >= 0.095).length / n;
+  const cbWeight = Array.from({ length: T }, (_, t) => {
+    let active = 0, hits = 0;
+    for (let i = 0; i < n; i++) {
+      const v = r[i][t];
+      if (Number.isFinite(v)) {
+        active++;
+        if (Math.abs(v) >= 0.095) hits++;
+      }
+    }
+    const hitFrac = active > 0 ? hits / active : 0;
     return hitFrac > 0.15 ? 0.3 : 1.0;
   });
-  const w = Array.from({length:T}, (_, t) => Math.pow(lambda, T-1-t) * cbWeight[t]);
-  const wsum = w.reduce((a,b)=>a+b,0);
-  const wn = w.map(x=>x/wsum);
-  const mu = r.map(row => row.reduce((a,x,t)=>a+wn[t]*x, 0));
-  const vari = r.map((row,i) => Math.sqrt(row.reduce((a,x,t)=>a+wn[t]*(x-mu[i])**2,0))||1e-9);
-  // Use flat Float64Array instead of nested arrays for 2–3× better cache performance
-  const C = new Float64Array(n * n);
+
+  const w = Array.from({ length: T }, (_, t) => Math.pow(lambda, T - 1 - t) * cbWeight[t]);
+
+  // Per-ticker EWMA mean/std computed only over finite (listed) observations
+  const mu = new Float64Array(n);
+  const vari = new Float64Array(n);
+  const activeCount = new Int32Array(n);
   for (let i = 0; i < n; i++) {
-    for (let j = 0; j < n; j++) {
-      if (i === j) { C[i*n+j] = 1; continue; }
-      const cov = r[i].reduce((a,x,t)=>a+wn[t]*(x-mu[i])*(r[j][t]-mu[j]),0);
-      C[i*n+j] = Math.max(-1, Math.min(1, cov/(vari[i]*vari[j])));
+    let wsum = 0, msum = 0, cnt = 0;
+    const row = r[i];
+    for (let t = 0; t < T; t++) {
+      const x = row[t];
+      if (!Number.isFinite(x)) continue;
+      wsum += w[t];
+      msum += w[t] * x;
+      cnt++;
+    }
+    activeCount[i] = cnt;
+    if (wsum > 0 && cnt >= 2) {
+      const mean = msum / wsum;
+      mu[i] = mean;
+      let vsum = 0;
+      for (let t = 0; t < T; t++) {
+        const x = row[t];
+        if (!Number.isFinite(x)) continue;
+        const d = x - mean;
+        vsum += w[t] * d * d;
+      }
+      vari[i] = Math.sqrt(vsum / wsum) || 1e-9;
+    } else {
+      mu[i] = 0;
+      vari[i] = 1e-9;
+    }
+  }
+
+  // Symmetric pairwise EWMA correlation over overlapping finite observations
+  for (let i = 0; i < n; i++) {
+    C[i * n + i] = 1;
+    for (let j = i + 1; j < n; j++) {
+      if (activeCount[i] < 2 || activeCount[j] < 2) {
+        C[i * n + j] = 0;
+        C[j * n + i] = 0;
+        continue;
+      }
+      let wsum = 0, cov = 0, overlap = 0;
+      const ri = r[i], rj = r[j];
+      const mi = mu[i], mj = mu[j];
+      for (let t = 0; t < T; t++) {
+        const xi = ri[t], xj = rj[t];
+        if (!Number.isFinite(xi) || !Number.isFinite(xj)) continue;
+        wsum += w[t];
+        cov += w[t] * (xi - mi) * (xj - mj);
+        overlap++;
+      }
+      const val = (wsum > 0 && overlap >= 2)
+        ? Math.max(-1, Math.min(1, (cov / wsum) / (vari[i] * vari[j])))
+        : 0;
+      C[i * n + j] = val;
+      C[j * n + i] = val;
     }
   }
   return C;
 }
 
-// TUNED: longer, more stable windows for NEPSE daily data
-// corrCache: optional {key → Float64Array} to reuse already-computed matrices across callers
-
+// Helper: convert flat Float64Array back to nested array format
 function corrMatFromFlat(C, n) {
-  return Array.from({length: n}, (_, i) => Array.from({length: n}, (_, j) => C[i*n+j]));
+  return Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => C[i * n + j]));
 }
 
-
+// Build a sparse normalized random-walk graph Laplacian representation:
+//   L_rw = I - D^-1 W
+// Normalizing by row degree guarantees eigenvalues lie in [0, 2] regardless of
+// universe size N or average correlation level, preventing the exponential
+// numerical explosion that occurred with unnormalized L = D - W on 150-300+ stocks.
 function buildL(corr) {
   const n = corr.length;
-  const edges = []; // {i, j, w} — off-diagonal positive weights only
+  const edges = []; // packed [i, j, w] — off-diagonal positive weights only
   const degree = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     for (let j = 0; j < n; j++) {
       if (i !== j) {
         const w = Math.max(0, corr[i][j]);
         if (w > 0) {
-          edges.push(i, j, w); // packed flat for cache friendliness
+          edges.push(i, j, w);
           degree[i] += w;
         }
       }
@@ -58,23 +122,30 @@ function buildL(corr) {
   return { edges, degree, n };
 }
 
-// Sparse diffusion: L*v = degree[i]*v[i] - sum_j(W[i][j]*v[j])
-
+// Sparse normalized diffusion:
+//   (L_rw * v)[i] = v[i] - (1 / degree[i]) * sum_j(W[i][j] * v[j])   if degree[i] > 0 else 0
+// Explicit Euler step v <- v - alpha * L_rw * v is guaranteed stable for 0 < alpha <= 0.5
+// (clamped defensively to [0, 0.5] so bad caller params can never diverge).
 function diffuse(x, L, alpha = 0.15, steps = 8) {
   const { edges, degree, n } = L;
-  const v = new Float64Array(x);
-  const Lv = new Float64Array(n);
-  for (let s = 0; s < steps; s++) {
-    Lv.fill(0);
-    // Subtract off-diagonal weighted contributions
+  const safeAlpha = Math.max(0, Math.min(0.5, Number.isFinite(alpha) ? alpha : 0.15));
+  const safeSteps = Math.max(0, Math.min(200, Math.floor(Number.isFinite(steps) ? steps : 8)));
+  const v = new Float64Array(n);
+  for (let i = 0; i < n; i++) v[i] = Number.isFinite(x[i]) ? x[i] : 0;
+  const neighborAvg = new Float64Array(n);
+
+  for (let s = 0; s < safeSteps; s++) {
+    neighborAvg.fill(0);
     for (let k = 0; k < edges.length; k += 3) {
       const i = edges[k], j = edges[k + 1], w = edges[k + 2];
-      Lv[i] -= w * v[j];
+      neighborAvg[i] += w * v[j];
     }
-    // Add diagonal (degree) contribution
-    for (let i = 0; i < n; i++) Lv[i] += degree[i] * v[i];
-    // Update v
-    for (let i = 0; i < n; i++) v[i] -= alpha * Lv[i];
+    for (let i = 0; i < n; i++) {
+      if (degree[i] > 1e-12) {
+        const lv = v[i] - neighborAvg[i] / degree[i];
+        v[i] -= safeAlpha * lv;
+      }
+    }
   }
   return Array.from(v);
 }

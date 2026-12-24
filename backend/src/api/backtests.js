@@ -53,6 +53,43 @@ function withTaxBreakdown(periods, curve, dates) {
   return { rows, totals };
 }
 
+const PARAM_BOUNDS = {
+  diffAlpha:   [0.01, 0.50],
+  diffSteps:   [1, 40],
+  win:         [40, 500],
+  emb:         [5, 80],
+  txCost:      [0, 0.05],
+  momBlend:    [0, 0.80],
+  crisisScale: [0, 1.0],
+  stressScale: [0, 1.2],
+  ddFloor:     [0.03, 0.60],
+  stopLoss:    [0.02, 0.50],
+  maxPos:      [0.05, 0.50],
+  targetVol:   [0.05, 0.60],
+  topN:        [5, 60],
+  trendMA:     [0, 250],
+  bearFloor:   [0, 1.0],
+  cashYield:   [0, 0.12],
+};
+
+const INT_PARAMS = new Set(["diffSteps", "win", "emb", "topN", "trendMA"]);
+
+function sanitizeParams(input) {
+  const out = { ...DEFAULT_PARAMS };
+  if (!input || typeof input !== "object") return { params: out, error: null };
+  for (const [k, [min, max]] of Object.entries(PARAM_BOUNDS)) {
+    if (input[k] === undefined) continue;
+    const val = Number(input[k]);
+    if (!Number.isFinite(val)) {
+      return { params: null, error: `Parameter '${k}' must be a finite number.` };
+    }
+    out[k] = INT_PARAMS.has(k)
+      ? Math.round(Math.max(min, Math.min(max, val)))
+      : Math.max(min, Math.min(max, val));
+  }
+  return { params: out, error: null };
+}
+
 function shapeBacktestResponse(result) {
   const { rows, totals } = withTaxBreakdown(result.periods, result.curve, result.dates);
   return {
@@ -60,6 +97,12 @@ function shapeBacktestResponse(result) {
     computedAt: result.computedAt,
     params: result.params,
     metrics: result.m,
+    factorWeights: result.factorWeights ?? null,
+    combinedScale: result.combinedScale ?? null,
+    trendGateState: result.trendGateState ?? null,
+    benchmarkLabel: result.benchmarkLabel ?? "Equal-Weight",
+    yearlyBreakdown: result.yearlyBreakdown ?? [],
+    splitHalfMetrics: result.splitHalfMetrics ?? [],
     curve: result.curve,
     periods: rows,
     periodTotals: totals,
@@ -68,12 +111,12 @@ function shapeBacktestResponse(result) {
   };
 }
 
-// POST /api/backtests — run the pipeline with the given params (or
-// DEFAULT_PARAMS) against the currently loaded price data.
+// POST /api/backtests — run the pipeline with validated params (or DEFAULT_PARAMS)
 router.post("/", asyncRoute(async (req, res) => {
   const raw = loadRaw();
   if (!raw) return sendError(res, 404, "NO_DATA", "No price data loaded yet — call POST /api/stocks/refresh first.");
-  const params = { ...DEFAULT_PARAMS, ...(req.body?.params || {}) };
+  const { params, error } = sanitizeParams(req.body?.params);
+  if (error) return sendError(res, 400, "INVALID_PARAMS", error);
   const news = loadNews();
   const result = await runPipeline(raw, params, news.items || []);
   res.json(shapeBacktestResponse(result));

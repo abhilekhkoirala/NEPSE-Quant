@@ -13,19 +13,29 @@ import aiApi from "../../lib/api/ai.js";
 // backend's own cached pipeline result and news feed (see
 // backend/src/services/geminiService.js). This component only ever sends
 // { history }; the API key never touches the browser either way.
+function safeHref(url) {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
 function AIAnalysis({ result, newsData = [] }) {
   const [loading, setLoading] = useState(false), [error, setError] = useState(null), [query, setQuery] = useState(""), [history, setHistory] = useState([]);
   const bottomRef = useRef(null);
   const recentNews = newsData.slice(0, 50);
 
   async function ask(q) {
-    if (!q.trim()) return;
-    const msg = { role: "user", content: q }, nh = [...history, msg];
+    if (!q.trim() || loading) return;
+    const prevHistory = history;
+    const msg = { role: "user", content: q.trim() }, nh = [...prevHistory, msg];
     setHistory(nh); setQuery(""); setLoading(true); setError(null);
     try {
       const reply = await aiApi.analyze(nh);
       setHistory([...nh, reply]);
     } catch (e) {
+      // Restore prior history and input so failed calls don't leave consecutive user turns
+      setHistory(prevHistory);
+      setQuery(q);
       setError(e.message || "API error");
     } finally { setLoading(false); }
     setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 80);
@@ -106,28 +116,35 @@ function AIAnalysis({ result, newsData = [] }) {
                 </div>
               );
             })()}
-            {recentNews.map((n, i) => (
-              <div key={i} style={{ borderBottom: `1px solid ${K.border}`, paddingBottom: SP.sm, marginBottom: SP.sm }}>
-                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                  <span style={{ fontSize: 11, color: K.textMuted }}>{n.source}</span>
-                  <span style={{ fontSize: 11, color: sentColor[n.sentiment_hint] || K.textMuted }}>
-                    {n.sentiment_hint}
-                  </span>
-                </div>
-                <a href={n.url} target="_blank" rel="noopener noreferrer" className="table-row"
-                  style={{ fontSize: 13, color: K.text, lineHeight: 1.5, display: "block", textDecoration: "none", borderRadius: RADIUS.sm }}>
-                  {n.title}
-                </a>
-                {n.tickers_mentioned?.length > 0 && (
-                  <div style={{ marginTop: 5, display: "flex", gap: 4, flexWrap: "wrap" }}>
-                    {n.tickers_mentioned.map(t => (
-                      <span key={t} style={{ fontSize: 11, padding: "2px 7px", background: K.accentSoft, color: K.accent, borderRadius: RADIUS.sm, border: `1px solid ${K.accentBorder}`, fontFamily: K.fontMono }}>{t}</span>
-                    ))}
+            {recentNews.map((n, i) => {
+              const href = safeHref(n.url);
+              return (
+                <div key={i} style={{ borderBottom: `1px solid ${K.border}`, paddingBottom: SP.sm, marginBottom: SP.sm }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                    <span style={{ fontSize: 11, color: K.textMuted }}>{n.source}</span>
+                    <span style={{ fontSize: 11, color: sentColor[n.sentiment_hint] || K.textMuted }}>
+                      {n.sentiment_hint}
+                    </span>
                   </div>
-                )}
-                {n.date && <div style={{ fontSize: 11, color: K.textMuted, marginTop: 4 }}>{n.date}</div>}
-              </div>
-            ))}
+                  {href ? (
+                    <a href={href} target="_blank" rel="noopener noreferrer" className="table-row"
+                      style={{ fontSize: 13, color: K.text, lineHeight: 1.5, display: "block", textDecoration: "none", borderRadius: RADIUS.sm }}>
+                      {n.title}
+                    </a>
+                  ) : (
+                    <div style={{ fontSize: 13, color: K.text, lineHeight: 1.5 }}>{n.title}</div>
+                  )}
+                  {n.tickers_mentioned?.length > 0 && (
+                    <div style={{ marginTop: 5, display: "flex", gap: 4, flexWrap: "wrap" }}>
+                      {n.tickers_mentioned.map(t => (
+                        <span key={t} style={{ fontSize: 11, padding: "2px 7px", background: K.accentSoft, color: K.accent, borderRadius: RADIUS.sm, border: `1px solid ${K.accentBorder}`, fontFamily: K.fontMono }}>{t}</span>
+                      ))}
+                    </div>
+                  )}
+                  {n.date && <div style={{ fontSize: 11, color: K.textMuted, marginTop: 4 }}>{n.date}</div>}
+                </div>
+              );
+            })}
           </div>
         )}
       </Panel>

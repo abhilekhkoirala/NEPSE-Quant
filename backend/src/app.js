@@ -11,11 +11,12 @@ import portfolioRouter from "./api/portfolio.js";
 import newsRouter from "./api/news.js";
 import iposRouter from "./api/ipos.js";
 import aiRouter from "./api/ai.js";
+import filingsRouter from "./api/filings.js";
 import { errorMiddleware } from "./api/_utils.js";
 
 function createApp() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: "2mb" }));
 
   // CORS — restricted to the configured frontend origin(s), not "*".
   // FRONTEND_ORIGIN can be a comma-separated list for multiple dev ports.
@@ -42,6 +43,7 @@ function createApp() {
   app.use("/api/news", newsRouter);
   app.use("/api/ipos", iposRouter);
   app.use("/api/ai", aiRouter);
+  app.use("/api/filings", filingsRouter);
 
   app.use(errorMiddleware);
   return app;

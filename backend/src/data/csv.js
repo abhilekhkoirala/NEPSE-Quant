@@ -33,7 +33,12 @@ function generateData(nD = 750) {
   const dayMs = 86400000;
   const base = Date.UTC(2020, 0, 1);
   const dates = Array.from({ length: nD + 1 }, (_, i) => new Date(base + i * dayMs).toISOString().slice(0, 10));
-  return { tickers, sectors, sectorNames: FALLBACK_SEC_NAMES, returns, nD, dates };
+  const lastPrices = returns.map(row => {
+    let p = 350;
+    for (let t = 0; t < row.length; t++) p *= Math.exp(row[t]);
+    return +p.toFixed(2);
+  });
+  return { tickers, sectors, sectorNames: FALLBACK_SEC_NAMES, returns, nD, lastPrices, dates };
 }
 
 
@@ -96,31 +101,115 @@ function parseCSVData(csvText, sectorMeta = null) {
     }
   }
 
+  // Forward-fill ONLY after a stock's first valid trade date.
+  // Never backfill pre-IPO nulls with a future listing price (lookahead bias).
   prices.forEach(col => {
-    let last = col.find(v => v !== null) ?? 100;
+    let last = null;
     for (let i = 0; i < col.length; i++) {
-      if (col[i] === null) col[i] = last;
-      else last = col[i];
+      if (col[i] !== null) last = col[i];
+      else if (last !== null) col[i] = last;
     }
   });
 
+  const MAX_ABS_LOG_RET = 0.115; // NEPSE circuit is ±10% (ln(0.90)≈-0.1054, ln(1.10)≈+0.0953); guards unadjusted splits/glitches
   const nD = prices[0].length - 1;
   const returns = prices.map(col =>
     Array.from({ length: nD }, (_, t) => {
-      const ret = Math.log(col[t + 1] / col[t]);
-      return isFinite(ret) ? ret : 0;
+      const p0 = col[t], p1 = col[t + 1];
+      if (p0 === null || p1 === null || p0 <= 0 || p1 <= 0) return NaN;
+      const ret = Math.log(p1 / p0);
+      if (!Number.isFinite(ret)) return NaN;
+      return Math.max(-MAX_ABS_LOG_RET, Math.min(MAX_ABS_LOG_RET, ret));
     })
   );
 
-  // dates[i] is the calendar date of price row i (same indexing as the
-  // `prices` columns above, length nD+1). returns[stock][t] = log(price[t+1]/price[t]),
-  // i.e. the return at row-index t is realized on dates[t+1] — that's the
-  // mapping periods/curve "day" indices use to get real dates back (see
-  // backend/src/api/backtests.js withTaxBreakdown).
-  return { tickers, sectors, sectorNames, returns, nD, lastPrices: prices.map(p => p[p.length-1]), dates };
+  // Last available price per ticker
+  const lastPrices = prices.map(col => {
+    for (let i = col.length - 1; i >= 0; i--) {
+      if (col[i] !== null) return col[i];
+    }
+    return null;
+  });
+
+  // dates[i] is the calendar date of price row i (length nD+1).
+  // returns[stock][t] = log(price[t+1]/price[t]) realized on dates[t+1].
+  return { tickers, sectors, sectorNames, returns, nD, lastPrices, dates };
 }
 
-// Returns a flat Float64Array of size n×n (row-major) for cache-efficient access.
-// Use corrGet(C, n, i, j) to read values.
+function parseIndexCSV(csvText, targetDates) {
+  if (!csvText || !targetDates || targetDates.length < 2) return null;
+  const lines = csvText.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (lines.length < 10) return null;
 
-export { generateData, parseSectorCSV, parseCSVData };
+  const byDate = new Map();
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split(",").map(c => c.trim().replace(/^"|"$/g, ""));
+    if (cols.length < 2) continue;
+    const v = parseFloat(cols[1]);
+    if (cols[0] && Number.isFinite(v) && v > 0) byDate.set(cols[0], v);
+  }
+  if (byDate.size < 10) return null;
+
+  // Align onto targetDates (length nD + 1), forward-filling only after first valid date
+  const aligned = new Array(targetDates.length).fill(null);
+  let last = null;
+  for (let i = 0; i < targetDates.length; i++) {
+    const v = byDate.get(targetDates[i]);
+    if (v !== undefined) {
+      aligned[i] = v;
+      last = v;
+    } else if (last !== null) {
+      aligned[i] = last;
+    }
+  }
+
+  const MAX_ABS_LOG_RET = 0.115;
+  const nD = targetDates.length - 1;
+  const benchmarkReturns = new Array(nD);
+  let validCount = 0;
+  for (let t = 0; t < nD; t++) {
+    const p0 = aligned[t], p1 = aligned[t + 1];
+    if (p0 !== null && p1 !== null && p0 > 0 && p1 > 0) {
+      const r = Math.log(p1 / p0);
+      benchmarkReturns[t] = Number.isFinite(r)
+        ? Math.max(-MAX_ABS_LOG_RET, Math.min(MAX_ABS_LOG_RET, r))
+        : 0;
+      validCount++;
+    } else {
+      benchmarkReturns[t] = NaN;
+    }
+  }
+  return validCount >= 10 ? benchmarkReturns : null;
+}
+
+function parseTurnoverCSV(csvText, tickers, targetDates) {
+  if (!csvText || !tickers?.length || !targetDates || targetDates.length < 2) return null;
+  const lines = csvText.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (lines.length < 2) return null;
+
+  const headers = lines[0].split(",").map(h => h.trim().replace(/^"|"$/g, ""));
+  const colByTicker = new Map();
+  for (let j = 1; j < headers.length; j++) colByTicker.set(headers[j], j);
+
+  const dateToIdx = new Map();
+  for (let i = 1; i < targetDates.length; i++) dateToIdx.set(targetDates[i], i - 1);
+
+  const nD = targetDates.length - 1;
+  const turnover = tickers.map(() => new Array(nD).fill(0));
+  const tickerCols = tickers.map(t => colByTicker.get(t) ?? -1);
+
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split(",").map(c => c.trim().replace(/^"|"$/g, ""));
+    const t = dateToIdx.get(cols[0]);
+    if (t === undefined) continue;
+    for (let s = 0; s < tickers.length; s++) {
+      const cIdx = tickerCols[s];
+      if (cIdx < 0) continue;
+      const v = parseFloat(cols[cIdx]);
+      if (Number.isFinite(v) && v > 0) turnover[s][t] = v;
+    }
+  }
+  return turnover;
+}
+
+export { generateData, parseSectorCSV, parseCSVData, parseIndexCSV, parseTurnoverCSV };

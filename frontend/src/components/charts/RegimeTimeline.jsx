@@ -6,9 +6,13 @@ import { K, REGIME_COLORS, REGIME_LABELS } from "../common/theme.js";
 function buildSegments(rs) {
   const segs = [];
   let cur = null;
-  for (const p of rs) {
+  for (let i = 0; i < rs.length; i++) {
+    const p = rs[i];
     if (!cur || cur.regime !== p.regime) {
-      if (cur) segs.push(cur);
+      if (cur) {
+        cur.end = p.day; // close previous segment seamlessly at the transition day
+        segs.push(cur);
+      }
       cur = { regime: p.regime, start: p.day, end: p.day };
     } else {
       cur.end = p.day;

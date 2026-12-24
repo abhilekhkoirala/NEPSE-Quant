@@ -51,21 +51,31 @@ function IPOTab({ result }) {
 
   async function handleRefresh() {
     setRefreshing(true);
-    try { await iposApi.refresh(); await load(); } finally { setRefreshing(false); }
+    try {
+      await iposApi.scrape();
+      await load();
+    } catch {
+      try { await iposApi.refresh(); await load(); } catch { /* ignore */ }
+    } finally {
+      setRefreshing(false);
+    }
   }
 
   const dataSource = status?.exists ? "live" : "static";
   const scrapeTime = status?.scrapeTime ?? null;
+  const minAdYear = new Date().getFullYear() - 1;
 
   const scored = ipos
     .map(ipo => ({ ...ipo, statusKey: normalizeStatus(ipo.status) }))
     .filter(ipo => {
-      // Keep anything with no parseable AD year (undated approvals, or
-      // Merolagani's Nepali BS-calendar strings) and anything from 2025
-      // onward; only drop clearly old historical closed issues.
+      // Dynamically keep undated/BS-calendar entries and AD dates from the
+      // rolling window [currentYear - 1 .. ∞) so stale closed IPOs age out automatically.
       const raw = stripHtml(ipo.open_date || ipo.openDate || ipo.approval_date_ad || "");
-      const year = raw.match(/20\d{2}/);
-      return !year || Number(year[0]) >= 2025;
+      const year = raw.match(/\b(20\d{2})\b/);
+      if (!year) return true;
+      const y = Number(year[1]);
+      // BS years (e.g. 2082, 2083) exceed 2050 — keep them; filter AD years by rolling minAdYear
+      return y > 2050 || y >= minAdYear;
     })
     .sort((a, b) => {
       const so = (STATUS_ORDER[a.statusKey] ?? 5) - (STATUS_ORDER[b.statusKey] ?? 5);

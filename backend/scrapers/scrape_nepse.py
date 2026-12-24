@@ -79,9 +79,10 @@ HEADERS = {
     "Referer": "https://merolagani.com/",
 }
 
-# Fetch ~6 years of data
-RANGE_START = 1577836800   # 2020-01-01
+# Rolling 6-year history window so CSV size and compute time stay bounded over time
+LOOKBACK_YEARS = 6
 RANGE_END   = int(datetime.now().timestamp()) + 86400
+RANGE_START = int((datetime.now() - timedelta(days=365 * LOOKBACK_YEARS)).timestamp())
 
 AUTOSUGGEST_URL = (
     "https://merolagani.com/handlers/AutoSuggestHandler.ashx?type=Company"
@@ -99,23 +100,64 @@ API_URL = (
 
 # ── Sector classification by keyword in company name ──────────────────────
 SECTOR_RULES = [
-    ("Mutual Fund",        ["mutual fund", "scheme", "mf "]),
-    ("Microfinance",       ["microfinance", "laghubitta", "bikash bank"]),
+    ("Mutual Fund",        ["mutual fund", "scheme"]),
+    ("Development Bank",   ["development bank", "bikash bank", "bikas bank"]),
+    ("Microfinance",       ["microfinance", "laghubitta"]),
     ("Life Insurance",     ["life insurance", "jeevan"]),
     ("Non-Life Insurance", ["insurance", "beema"]),
-    ("Hydropower",         ["hydropower", "hydro", "bijuli", "power", "energy", "electricity", "jal"]),
-    ("Development Bank",   ["development bank"]),
-    ("Finance",            ["finance", "capital"]),
+    ("Hydropower",         ["hydropower", "hydro", "jalvidhyut", "jalbidhyut", "pariyojana", "bijuli", "power", "energy", "electricity"]),
+    ("Finance",            ["finance"]),
     ("Commercial Bank",    ["bank"]),
     ("Manufacturing",      ["brewery", "cement", "sugar", "flour", "dairy", "tobacco",
-                            "lube", "spinning", "salt", "noodles", "bottlers", "manufacturing"]),
+                            "lube", "spinning", "salt", "noodles", "bottlers", "manufacturing", "distillery"]),
     ("Hotels & Tourism",   ["hotel", "resort", "tourism"]),
     ("Trading",            ["trading", "trade"]),
     ("Infrastructure",     ["infrastructure", "infra", "telecom", "cable"]),
-    ("Investment",         ["investment", "holdings"]),
+    ("Investment",         ["investment", "holdings", "capital"]),
 ]
 
-def classify_sector(name: str) -> str:
+# Class-A Commercial Banks whose legal names contain "Development Bank" etc.
+SECTOR_OVERRIDES = {
+    "ADBL": "Commercial Bank",
+}
+
+INDEX_SYMBOLS = {
+    "NEPSE", "SENSITIVE", "FLOAT", "SENFLOAT",
+    "BANKING", "DEVBANK", "FINANCE", "HOTELS", "HYDRO", "HYDROPOWER",
+    "INVESTMENT", "LIFEINSU", "MANUFAC", "MICROFIN", "MUTUAL", "NONLIFE",
+    "OTHERS", "TRADING",
+}
+
+_NON_EQUITY_NAME_RE = re.compile(
+    r"\b(?:mutual\s+fund|index\s+fund|growth\s+fund|equity\s+fund|balanced\s+fund|"
+    r"select\s+fund|closed[\s-]*end|open[\s-]*end|investment\s+growth\s+scheme|scheme|"
+    r"debenture|bond|promoter|preference|stock\s+exchange|sub[\s-]*index|index)\b",
+    re.IGNORECASE,
+)
+# Nepali mutual fund schemes end in "Yojana" (but NOT "Pariyojana" = hydro project)
+_MF_YOJANA_RE = re.compile(r"\byojana\b", re.IGNORECASE)
+_DEBENTURE_SYM_RE = re.compile(r"^[A-Z]{1,6}D?\d{2,4}[A-Z]?$")
+
+
+def is_ordinary_equity(symbol: str, name: str) -> bool:
+    """Return True only for ordinary tradeable NEPSE equities (exclude indices,
+    debentures/bonds, promoter shares, and closed-end mutual funds)."""
+    sym = symbol.upper().strip()
+    if sym in INDEX_SYMBOLS:
+        return False
+    if sym.endswith("PO") or _DEBENTURE_SYM_RE.match(sym):
+        return False
+    if _NON_EQUITY_NAME_RE.search(name):
+        return False
+    if _MF_YOJANA_RE.search(name):
+        return False
+    return True
+
+
+def classify_sector(name: str, symbol: str = "") -> str:
+    sym = symbol.upper().strip()
+    if sym in SECTOR_OVERRIDES:
+        return SECTOR_OVERRIDES[sym]
     n = name.lower()
     for sector, keywords in SECTOR_RULES:
         if any(k in n for k in keywords):
@@ -125,7 +167,7 @@ def classify_sector(name: str) -> str:
 
 def fetch_all_tickers() -> "list[dict]":
     """
-    Returns a list of dicts: [{symbol, name, sector}, ...]
+    Returns a list of ordinary-equity dicts: [{symbol, name, sector}, ...]
     """
     print("  Fetching full company list from Merolagani...", end="", flush=True)
     resp = requests.get(AUTOSUGGEST_URL, headers=HEADERS, timeout=20)
@@ -133,6 +175,7 @@ def fetch_all_tickers() -> "list[dict]":
     raw = resp.json()
 
     companies = []
+    skipped_non_eq = 0
     for item in raw:
         # Format: "ADBL (Agriculture Development Bank Limited)"
         text = list(item.values())[0] if isinstance(item, dict) else str(item)
@@ -140,32 +183,53 @@ def fetch_all_tickers() -> "list[dict]":
         if match:
             symbol = match.group(1).strip()
             name   = match.group(2).strip()
-            sector = classify_sector(name)
+            if not is_ordinary_equity(symbol, name) and symbol not in PORTFOLIO_TICKERS:
+                skipped_non_eq += 1
+                continue
+            sector = classify_sector(name, symbol)
             companies.append({"symbol": symbol, "name": name, "sector": sector})
 
-    print(f" {len(companies)} companies found")
+    print(f" {len(companies)} ordinary equities found ({skipped_non_eq} indices/MFs/debentures/promoters excluded)")
     return companies
 
 
-def scrape_ticker(symbol: str) -> pd.Series:
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+
+_TLS = threading.local()
+
+def _get_session() -> requests.Session:
+    sess = getattr(_TLS, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(HEADERS)
+        _TLS.session = sess
+    return sess
+
+
+def scrape_ticker_ohlcv(symbol: str) -> "tuple[pd.Series, pd.Series]":
     """
-    Fetches daily closing prices from Merolagani chart API.
-    Returns a raw pd.Series (before forward-fill) with date index.
+    Fetches daily closing prices AND daily NPR turnover (close * volume) from
+    Merolagani chart API in a single request.
+    Returns (close_series, turnover_series) with normalized date index.
     """
     url = API_URL.format(symbol=symbol)
 
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=20)
+        resp = _get_session().get(url, timeout=20)
         resp.raise_for_status()
         data = resp.json()
     except Exception:
-        return pd.Series(dtype=float, name=symbol)
+        empty = pd.Series(dtype=float, name=symbol)
+        return empty, empty
 
     timestamps = data.get("t", [])
     closes     = data.get("c", [])
+    volumes    = data.get("v", [])
 
     if not timestamps or not closes:
-        return pd.Series(dtype=float, name=symbol)
+        empty = pd.Series(dtype=float, name=symbol)
+        return empty, empty
 
     dates = (
         pd.to_datetime(timestamps, unit="s", utc=True)
@@ -173,9 +237,22 @@ def scrape_ticker(symbol: str) -> pd.Series:
         .normalize()
         .tz_localize(None)
     )
-    series = pd.Series(closes, index=dates, name=symbol, dtype=float)
-    series = series[~series.index.duplicated(keep="last")].sort_index()
-    return series
+    close_s = pd.Series(closes, index=dates, name=symbol, dtype=float)
+    close_s = close_s[~close_s.index.duplicated(keep="last")].sort_index()
+
+    if volumes and len(volumes) == len(closes):
+        turn_vals = [float(c) * float(v) if (c is not None and v is not None) else 0.0 for c, v in zip(closes, volumes)]
+        turn_s = pd.Series(turn_vals, index=dates, name=symbol, dtype=float)
+        turn_s = turn_s[~turn_s.index.duplicated(keep="last")].sort_index()
+    else:
+        turn_s = pd.Series(0.0, index=close_s.index, name=symbol, dtype=float)
+
+    return close_s, turn_s
+
+
+def scrape_ticker(symbol: str) -> pd.Series:
+    close_s, _ = scrape_ticker_ohlcv(symbol)
+    return close_s
 
 
 def is_liquid(series: pd.Series) -> bool:
@@ -326,108 +403,150 @@ def _sentiment_hint(title: str) -> str:
     This is purely lexical — NOT a true NLP model.
     The AI analysis layer should apply proper contextual reasoning.
     """
-    t = title.lower()
-    pos_kw = ["surge", "rally", "gain", "profit", "dividend", "bonus", "growth",
+    words = set(re.findall(r"[a-z]+", title.lower()))
+    pos_kw = {"surge", "rally", "gain", "profit", "dividend", "bonus", "growth",
               "record", "bullish", "rise", "soar", "increase", "expand", "upgrade",
-              "buyback", "strong", "beat", "recover", "IPO", "FPO"]
-    neg_kw = ["fall", "drop", "loss", "decline", "bearish", "crash", "default",
-              "suspend", "halt", "delist", "probe", "fraud", "risk", "cut",
-              "penalty", "sebi", "sebon", "fine", "miss", "warn", "debt"]
-    score = sum(1 for k in pos_kw if k in t) - sum(1 for k in neg_kw if k in t)
+              "buyback", "strong", "beat", "recover", "ipo", "fpo", "approved"}
+    neg_kw = {"fall", "drop", "loss", "decline", "bearish", "crash", "default",
+              "suspend", "halt", "delist", "probe", "fraud", "risk",
+              "penalty", "fine", "miss", "warn", "debt"}
+    score = len(words & pos_kw) - len(words & neg_kw)
     if score > 0:   return "positive"
     if score < 0:   return "negative"
     return "neutral"
 
 
+def liquidity_score(series: pd.Series) -> float:
+    """Higher score = longer history & higher non-zero trading-day coverage."""
+    if series.empty:
+        return 0.0
+    total_days = max(1, (series.index[-1] - series.index[0]).days)
+    coverage = len(series) / total_days
+    nonzero_moves = int((series.pct_change().abs() > 1e-7).sum())
+    return nonzero_moves * coverage
+
+
+def drop_holiday_rows(df: pd.DataFrame, min_moved_ratio: float = 0.10) -> pd.DataFrame:
+    """Drop weekend/holiday/phantom rows where fewer than `min_moved_ratio` of
+    listed stocks experienced any price change (always preserves the first row)."""
+    if len(df) <= 2:
+        return df
+    listed = df.notna().sum(axis=1)
+    moved = (df.diff().abs() > 1e-7).sum(axis=1)
+    keep = (moved / listed.clip(lower=1)) >= min_moved_ratio
+    keep.iloc[0] = True
+    dropped = int((~keep).sum())
+    if dropped > 0:
+        print(f"  Dropped {dropped} holiday/phantom zero-move date rows (<{min_moved_ratio*100:.0f}% stocks moved)")
+    return df.loc[keep]
+
+
 def main():
     print("=" * 60)
     print("  NEPSE Full-Universe Scraper — Merolagani Chart API")
-    print(f"  Min days: {MIN_TRADING_DAYS}  |  Min coverage: {MIN_COVERAGE_PCT*100:.0f}%  |  Max stocks: {MAX_STOCKS}")
+    print(f"  Min days: {MIN_TRADING_DAYS}  |  Min coverage: {MIN_COVERAGE_PCT*100:.0f}%  |  Max stocks: {MAX_STOCKS}  |  Lookback: {LOOKBACK_YEARS}y")
     print(f"  Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 60)
 
-    # Step 1: Get all tickers
+    # Step 1: Get ordinary-equity tickers
     companies = fetch_all_tickers()
 
-    # Step 2: Scrape each ticker
-    all_series  = []
-    liquid_meta = []
+    # Step 2: Scrape each ticker (prices + NPR turnover) and rank by liquidity
+    portfolio_entries = []  # (close_s, turn_s, co)
+    liquid_candidates = []  # (score, close_s, turn_s, co)
     illiquid    = 0
     failed      = 0
     total       = len(companies)
 
-    # Separate portfolio and non-portfolio companies
     portfolio_cos = [c for c in companies if c["symbol"] in PORTFOLIO_TICKERS]
     other_cos     = [c for c in companies if c["symbol"] not in PORTFOLIO_TICKERS]
-    
-    # Process portfolio stocks first (force include)
     ordered_companies = portfolio_cos + other_cos
 
-    for i, co in enumerate(ordered_companies, 1):
+    def _fetch_one(co):
         symbol = co["symbol"]
-        is_portfolio = symbol in PORTFOLIO_TICKERS
-        print(f"  [{i:4d}/{total}] {symbol:<12}", end="", flush=True)
+        close_s, turn_s = scrape_ticker_ohlcv(symbol)
+        time.sleep(0.08)
+        return co, close_s, turn_s
 
-        try:
-            s = scrape_ticker(symbol)
-            if s.empty:
-                print("  — no data")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_fetch_one, co) for co in ordered_companies]
+        for i, fut in enumerate(as_completed(futures), 1):
+            try:
+                co, close_s, turn_s = fut.result()
+                symbol = co["symbol"]
+                is_portfolio = symbol in PORTFOLIO_TICKERS
+                if close_s.empty:
+                    failed += 1
+                elif not is_portfolio and not is_active(close_s):
+                    illiquid += 1
+                elif not is_portfolio and not is_liquid(close_s):
+                    illiquid += 1
+                else:
+                    if is_portfolio:
+                        portfolio_entries.append((close_s, turn_s, co))
+                    else:
+                        liquid_candidates.append((liquidity_score(close_s), close_s, turn_s, co))
+                if i % 100 == 0 or i == total:
+                    print(f"  [{i:4d}/{total}] liquid={len(liquid_candidates)} forced={len(portfolio_entries)} skipped={illiquid} failed={failed}", flush=True)
+            except Exception as e:
+                print(f"  ERROR: {e}", flush=True)
                 failed += 1
-            elif not is_active(s):
-                last = s.index[-1].date() if not s.empty else "?"
-                days_stale = (pd.Timestamp.now() - s.index[-1]).days if not s.empty else "?"
-                print(f"  — closed/halted (last trade {last}, {days_stale}d ago)")
-                illiquid += 1
-            elif not is_portfolio and not is_liquid(s):
-                print(f"  — illiquid ({len(s)} days)")
-                illiquid += 1
-            else:
-                status = "✓ (forced)" if is_portfolio else "✓"
-                print(f"  {status} {len(s)} days  [{co['sector']}]")
-                all_series.append(s)
-                liquid_meta.append(co)
-        except Exception as e:
-            print(f"  ERROR: {e}")
-            failed += 1
 
-        time.sleep(0.5)
-
-        # Stop once we have enough liquid stocks (but don't stop portfolio stocks)
-        if len(all_series) >= MAX_STOCKS and symbol not in PORTFOLIO_TICKERS:
-            print(f"\n  Reached {MAX_STOCKS} liquid stocks — stopping early (portfolio stocks kept).")
-            break
+    # Retain all forced portfolio holdings + the top liquid stocks up to MAX_STOCKS
+    liquid_candidates.sort(key=lambda item: item[0], reverse=True)
+    slots_left = max(0, MAX_STOCKS - len(portfolio_entries))
+    selected = portfolio_entries + [(c, t, co) for _, c, t, co in liquid_candidates[:slots_left]]
+    all_series  = [c for c, _, _ in selected]
+    all_turns   = [t for _, t, _ in selected]
+    liquid_meta = [co for _, _, co in selected]
 
     if not all_series:
         print("\nNo liquid stocks found. Check your internet connection.")
         sys.exit(1)
 
-    # Step 3: Build DataFrame
-    df = pd.concat(all_series, axis=1)
-    df.sort_index(inplace=True)
-    df.ffill(inplace=True)
-    df.dropna(how="all", inplace=True)
+    # Step 3: Build DataFrames (forward-fill only after first trade date; never backfill pre-IPO)
+    df = pd.concat(all_series, axis=1, sort=True).sort_index().ffill().dropna(how="all")
+    df = drop_holiday_rows(df, min_moved_ratio=0.10)
 
-    # Step 4: Save prices CSV
+    turn_df = pd.concat(all_turns, axis=1, sort=True).sort_index().reindex(df.index).fillna(0.0)
+
+    # Step 4: Save prices & turnover CSVs
     prices_path = "nepse_prices.csv"
     df.index.name = "Date"
     df.to_csv(prices_path)
+
+    turnover_path = "nepse_turnover.csv"
+    turn_df.index.name = "Date"
+    turn_df.to_csv(turnover_path)
 
     # Step 5: Save sector mapping CSV
     sectors_path = "nepse_sectors.csv"
     sector_df = pd.DataFrame(liquid_meta)[["symbol", "name", "sector"]]
     sector_df.to_csv(sectors_path, index=False)
 
+    # Step 6: Fetch & save true NEPSE Index benchmark separately
+    index_path = "nepse_index.csv"
+    nepse_idx, _ = scrape_ticker_ohlcv("NEPSE")
+    if not nepse_idx.empty:
+        idx_df = nepse_idx.rename("NEPSE").to_frame()
+        idx_df.index.name = "Date"
+        idx_df.to_csv(index_path)
+        print(f"  Saved: {index_path}  ({len(idx_df)} index trading days)")
+    else:
+        print("  ⚠  Could not fetch NEPSE index series — nepse_index.csv not updated.")
+
     print("\n" + "=" * 60)
     print(f"  Done!")
-    print(f"  Liquid stocks:   {len(all_series)}")
+    print(f"  Liquid equities:  {len(all_series)}")
     print(f"  Illiquid skipped: {illiquid}")
-    print(f"  Failed/no data:  {failed}")
-    print(f"  Trading days:    {len(df)}")
-    print(f"  Date range:      {df.index[0].date()} → {df.index[-1].date()}")
+    print(f"  Failed/no data:   {failed}")
+    print(f"  Trading days:     {len(df)}")
+    print(f"  Date range:       {df.index[0].date()} → {df.index[-1].date()}")
     print(f"\n  Saved: {prices_path}")
+    print(f"  Saved: {turnover_path}")
     print(f"  Saved: {sectors_path}")
 
-    # Step 6: Scrape and save news
+    # Step 7: Scrape and save news
     print("\n" + "=" * 60)
     print("  Scraping NEPSE market news…")
     all_symbols = [c["symbol"] for c in liquid_meta]

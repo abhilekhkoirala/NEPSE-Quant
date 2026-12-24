@@ -5,7 +5,7 @@
 // ipo_data.json is missing or empty, matching the original frontend's
 // documented static-site fallback behavior.
 import { spawn } from "child_process";
-import { existsSync, readFileSync, statSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "fs";
 import { join } from "path";
 import { DATA_DIR } from "./dataService.js";
 import { IPO_STATIC_DATA } from "../data/ipoDefaults.js";
@@ -51,8 +51,8 @@ function getStatus() {
   return {
     exists: true,
     fileModified: stat.mtime.toISOString(),
-    scrapeTime: json.updatedAt ?? null,
-    count: json.count ?? (json.items?.length ?? 0),
+    scrapeTime: json.scraped_at ?? json.updatedAt ?? null,
+    count: json.item_count ?? json.count ?? (json.items?.length ?? 0),
   };
 }
 
@@ -63,6 +63,9 @@ function runIpoScraper() {
     }
     if (ipoScraperRunning) {
       return reject(Object.assign(new Error("IPO scraper already running, please wait."), { code: "ALREADY_RUNNING" }));
+    }
+    if (!existsSync(DATA_DIR)) {
+      mkdirSync(DATA_DIR, { recursive: true });
     }
     ipoScraperRunning = true;
     console.log("[ipo] Starting scrape_ipo.py ...");

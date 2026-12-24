@@ -23,8 +23,8 @@ function normalizeSymbol(s) { return SYMBOL_ALIAS[s] || s; }
 function isActiveStock(ticker, tickers, returns, staleWindow = 30) {
   const idx = tickers.indexOf(ticker);
   if (idx === -1 || !returns?.[idx]) return true;
-  const recent = returns[idx].slice(-staleWindow);
-  if (recent.length < 5) return true;
+  const recent = returns[idx].slice(-staleWindow).filter(Number.isFinite);
+  if (recent.length < 5) return false;
   return recent.some(r => Math.abs(r) > 1e-7);
 }
 
@@ -46,11 +46,8 @@ function resolvePortfolioHoldings(userPortfolio, tickers, lastPrices, fallbackPr
 }
 
 // ─── Optimal Holdings ─────────────────────────────────────────────────────
-// Target allocation: current signal weights applied to the user's priced
-// portfolio value, floored to whole share units. Moved from the
-// OptimalHoldings component (2025 refactor) — same formulas.
-function buildOptimalHoldings({ signalData, tickers, lastPrices, returns, userPortfolio, sectorNames }) {
-  const resolved = resolvePortfolioHoldings(userPortfolio, tickers, lastPrices);
+function buildOptimalHoldings({ signalData, tickers, lastPrices, returns, userPortfolio, sectorNames, fallbackPrices = {} }) {
+  const resolved = resolvePortfolioHoldings(userPortfolio, tickers, lastPrices, fallbackPrices);
   const pricedValue = resolved.reduce((acc, e) => acc + (e.price ? e.quantity * e.price : 0), 0);
   const hasPriceData = pricedValue > 0;
 
@@ -87,22 +84,21 @@ function buildOptimalHoldings({ signalData, tickers, lastPrices, returns, userPo
 }
 
 // ─── Cash Allocator ───────────────────────────────────────────────────────
-// Deploys a fresh cash amount across the top-N eligible signals, blending
-// signal strength with 60-day momentum and capping concentration by risk
-// mode. Moved from the CashAllocator component — same formulas.
 const RISK_BOOST = { aggressive: 1.35, balanced: 1.0, conservative: 0.65 };
 const RISK_CONCENTRATION = { aggressive: 0.30, balanced: 0.22, conservative: 0.15 };
 
 function getMomentum(ticker, tickers, returns) {
   const idx = tickers.indexOf(ticker);
-  if (idx === -1) return 0;
-  const slice = returns[idx].slice(-60);
-  return slice.reduce((a, b) => a + b, 0) * (252 / 60);
+  if (idx === -1 || !returns?.[idx]) return 0;
+  const slice = returns[idx].slice(-60).filter(Number.isFinite);
+  if (slice.length === 0) return 0;
+  return (slice.reduce((a, b) => a + b, 0) / slice.length) * 252;
 }
 
 function buildCashAllocation({ signalData, tickers, returns, lastPrices, cash, topN = 10, riskMode = "balanced" }) {
-  if (!cash || cash <= 0) return null;
+  if (!Number.isFinite(cash) || cash <= 0) return null;
   const STALE_WINDOW = 30;
+  const safeTopN = Math.max(1, Math.min(50, Math.floor(Number.isFinite(topN) ? topN : 10)));
   const boost = RISK_BOOST[riskMode] ?? RISK_BOOST.balanced;
   const maxPos = RISK_CONCENTRATION[riskMode] ?? RISK_CONCENTRATION.balanced;
 
@@ -110,33 +106,37 @@ function buildCashAllocation({ signalData, tickers, returns, lastPrices, cash, t
     .filter(d => d.weight > 0 && isActiveStock(d.ticker, tickers, returns, STALE_WINDOW))
     .map(d => {
       const mom = getMomentum(d.ticker, tickers, returns);
-      const score = d.signal * boost + mom * 0.4;
+      // Cap momentum contribution to [-2, +2] so it sits on a comparable scale to z-score signals
+      const boundedMom = Math.max(-2, Math.min(2, mom));
+      const score = d.signal * boost + boundedMom * 0.4;
       const idx = tickers.indexOf(d.ticker);
       const price = (idx !== -1 && lastPrices) ? lastPrices[idx] : null;
       return { ...d, score, momentum: mom, price };
     })
     .sort((a, b) => b.score - a.score)
-    .slice(0, topN);
+    .slice(0, safeTopN);
 
   if (candidates.length === 0) return { rows: [], cash, deployed: 0, leftover: cash };
 
-  const rawScores = candidates.map(c => Math.max(0, c.score));
+  // Shift scores above minimum if all candidates happen to be <= 0 so weights stay well-defined
+  const minScore = Math.min(...candidates.map(c => c.score));
+  const rawScores = minScore >= 0
+    ? candidates.map(c => c.score + 1e-6)
+    : candidates.map(c => c.score - minScore + 0.1);
   const scoreSum = rawScores.reduce((a, b) => a + b, 0) || 1;
   let w = rawScores.map(s => s / scoreSum);
 
-  for (let iter = 0; iter < 15; iter++) {
+  // Enforce concentration cap without violating maxPos on final normalization
+  for (let iter = 0; iter < 20; iter++) {
     let excess = 0, pool = 0;
     for (let i = 0; i < w.length; i++) {
       if (w[i] > maxPos) { excess += w[i] - maxPos; w[i] = maxPos; }
-      else if (w[i] > 0) pool += w[i];
+      else if (w[i] > 0 && w[i] < maxPos) pool += w[i];
     }
     if (excess <= 1e-7 || pool <= 1e-7) break;
     const factor = (pool + excess) / pool;
     for (let i = 0; i < w.length; i++) if (w[i] > 0 && w[i] < maxPos) w[i] = Math.min(maxPos, w[i] * factor);
   }
-
-  const wSum = w.reduce((a, b) => a + b, 0) || 1;
-  w = w.map(x => x / wSum);
 
   let rows = candidates.map((c, i) => {
     const alloc = w[i] * cash;
@@ -163,13 +163,6 @@ function buildCashAllocation({ signalData, tickers, returns, lastPrices, cash, t
 }
 
 // ─── Bridge Trades (Live Mirror) ──────────────────────────────────────────
-// Diffs the user's uploaded portfolio against the model's target weights
-// and proposes BUY/SELL/HOLD orders with estimated NEPSE transaction
-// costs. Moved from the LiveMirror component — same formulas. The
-// original also drove its own merolagani-price-fallback fetch loop
-// in-browser for stocks missing from the CSV; that I/O now happens in the
-// service layer (see services/portfolioService.js) which resolves
-// fallbackPrices *before* calling this function, so this stays pure.
 function buildBridgeTrades({ signalData, tickers, lastPrices, userPortfolio, fallbackPrices = {} }) {
   const resolved = resolvePortfolioHoldings(userPortfolio, tickers, lastPrices, fallbackPrices);
   const tickerIndex = new Map(tickers.map((t, i) => [t, i]));
@@ -199,8 +192,12 @@ function buildBridgeTrades({ signalData, tickers, lastPrices, userPortfolio, fal
     const action = diff > 0.01 ? "BUY" : diff < -0.01 ? "SELL" : "HOLD";
     let units = null;
     if (currentPrice !== null) {
-      const rawUnits = (diff * safeTotalValue) / currentPrice;
-      units = action === "BUY" ? Math.floor(rawUnits) : Math.ceil(rawUnits);
+      const rawUnits = Math.abs(diff * safeTotalValue) / currentPrice;
+      // Consistent non-negative share count for both BUY and SELL (direction is in `action`)
+      units = action === "HOLD" ? 0 : Math.floor(rawUnits);
+      if (action === "SELL" && userPos) {
+        units = Math.min(units, Math.floor(userPos.quantity));
+      }
     }
     return {
       ticker: d.ticker, currentWeight, targetWeight, action, units,
@@ -214,14 +211,14 @@ function buildBridgeTrades({ signalData, tickers, lastPrices, userPortfolio, fal
     .map(e => ({
       ticker: e.resolvedSymbol || e.symbol,
       currentWeight: e.quantity * e.price / safeTotalValue,
-      targetWeight: 0, action: "SELL", units: e.quantity, missingPrice: false,
+      targetWeight: 0, action: "SELL", units: Math.floor(e.quantity), missingPrice: false,
       priceSource: e.priceSource, inPortfolio: true, noSignal: true, price: e.price,
     }));
 
   const bridge = [...bridgeFromModel, ...orphanRows];
 
   const bridgeWithCosts = bridge.map(b => {
-    const tradeUnits = b.units !== null ? Math.abs(b.units) : null;
+    const tradeUnits = (b.action !== "HOLD" && b.units !== null) ? Math.abs(b.units) : null;
     const turnover = (b.price && tradeUnits) ? b.price * tradeUnits : null;
     const costData = turnover ? calcNEPSECost(turnover, { isSell: b.action === "SELL" }) : null;
     return { ...b, costData };

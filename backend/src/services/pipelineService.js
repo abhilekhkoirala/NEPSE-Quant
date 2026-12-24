@@ -7,14 +7,18 @@
 // serve slices of it without recomputing.
 import { corrMatEWMA } from "../quant/correlation.js";
 import {
-  ensembleSignal, meanReversionSignal, momentumSignal, reversionSignal,
-  qualityFilter, liquidityFilter, lowCapFilter, stockVols, estimateBetas,
+  zscore, activeMaskAt, applyFilterMultipliers,
+  ensembleSignal, lowVolSignal, near52wHighSignal, sectorMomentumSignal,
+  qualityFilter, turnoverLiquidityMask, fundamentalQualityOverlay,
+  stockVols, estimateBetas,
 } from "../quant/signals.js";
-import { rollingRegime, buildRegimeMap, regimeScale, computeHomology, classicalMDS2D, densityField } from "../quant/regime.js";
+import { rollingRegime, buildRegimeMap, regimeScale, computeTrendGate, computeHomology, classicalMDS2D, densityField } from "../quant/regime.js";
 import { walkForward } from "../quant/backtest.js";
-import { buildWeights } from "../quant/portfolioWeights.js";
+import { buildTopNWeights } from "../quant/portfolioWeights.js";
 import { applyNewsSentimentOverlay, computeNewsSentimentRegimeScale } from "../quant/newsSentiment.js";
-import { EWMA_LAMBDA, REV_BLEND, DEFAULT_PARAMS } from "../config/constants.js";
+import { filingCatalystOverlay, computeNrbMacroScale } from "../quant/filingsOverlay.js";
+import { loadFundamentals, loadFilingFeatures } from "./dataService.js";
+import { EWMA_LAMBDA, DEFAULT_PARAMS } from "../config/constants.js";
 
 let _current = null; // the last computed pipeline result (in-memory cache)
 let _runCounter = 0;
@@ -22,93 +26,152 @@ let _runCounter = 0;
 async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
   const p = { ...DEFAULT_PARAMS, ...params };
   const raw = rawData;
-  const winSize = Math.min(p.win, Math.floor(raw.nD * 0.25));
+  const winSize = Math.max(20, Math.min(p.win, Math.floor(raw.nD * 0.25)));
+  const rebalStep = Math.max(10, Math.min(80, Math.round(p.emb || 60)));
 
   const regimeSeries = await rollingRegime(raw.returns, winSize, 20);
   const regimeMap = buildRegimeMap(regimeSeries, raw.nD);
 
-  const { curve, periods, m } = await walkForward(
-    raw.returns, raw.sectors, raw.sectorNames.length, regimeMap, winSize, 60,
-    p.emb, p.diffAlpha, p.diffSteps, p.txCost, p.momBlend, p.crisisScale,
-    p.stressScale, p.ddFloor, p.stopLoss, p.maxPos, p.targetVol
+  // NOTE: walkForward NEVER receives live fundamentals or live filings — guarantees zero lookahead bias!
+  const {
+    curve, periods, yearlyBreakdown, splitHalfMetrics, trendGate, m, factorWeights,
+  } = await walkForward(
+    raw.returns, raw.sectors, raw.sectorNames.length, regimeMap,
+    winSize, rebalStep, p.emb, p.diffAlpha, p.diffSteps, p.txCost,
+    p.momBlend, p.crisisScale, p.stressScale, p.ddFloor, p.stopLoss, p.maxPos, p.targetVol,
+    {
+      benchmarkReturns: raw.benchmarkReturns || null,
+      turnover: raw.turnover || null,
+      dates: raw.dates || null,
+      topN: p.topN,
+      trendMA: p.trendMA,
+      bearFloor: p.bearFloor,
+      cashYield: p.cashYield,
+    }
   );
 
+  // ── Live Snapshot (day = nD) ─────────────────────────────────────────────
   const corrEnd2 = raw.nD;
+  const activeFinal = activeMaskAt(raw.returns, corrEnd2, Math.min(60, winSize), 15);
+  const liquidFinal = turnoverLiquidityMask(raw.turnover || null, raw.returns, corrEnd2, activeFinal, { lookback: 20, floorPct: 0.15 });
   const Cfinal = corrMatEWMA(raw.returns, Math.max(0, corrEnd2 - winSize), corrEnd2, EWMA_LAMBDA);
+  const lowVolFinal = lowVolSignal(raw.returns, corrEnd2, raw.sectors, raw.sectorNames.length);
+  const near52wFinal = near52wHighSignal(raw.returns, corrEnd2, 252);
+  const sectorMomFinal = sectorMomentumSignal(raw.returns, raw.sectors, raw.sectorNames.length, corrEnd2, 60);
   const topoSig = ensembleSignal(raw.returns, corrEnd2, p.diffAlpha, p.diffSteps);
   const lastRegime = regimeSeries[regimeSeries.length - 1]?.regime || "calm";
-  const adaptiveSnap = lastRegime === "calm"
-    ? momentumSignal(raw.returns, corrEnd2, 60)
-    : meanReversionSignal(raw.returns, corrEnd2, 20);
-  const revSnap = reversionSignal(raw.returns, corrEnd2, 5);
 
-  const revBlend = REV_BLEND, adjMomBlend = p.momBlend * (1 - revBlend), topoShare = 1 - adjMomBlend - revBlend;
-  const rawBlended = topoSig.map((s, i) => s * topoShare + adaptiveSnap[i] * adjMomBlend + revSnap[i] * revBlend);
-  const blendMu = rawBlended.reduce((a, b) => a + b, 0) / rawBlended.length;
-  const blendSd = Math.sqrt(rawBlended.reduce((a, b) => a + (b - blendMu) ** 2, 0) / rawBlended.length) || 1e-9;
-  const blendedFinal = rawBlended.map(s => (s - blendMu) / blendSd);
+  const wLV = factorWeights?.lowVol ?? 0.25;
+  const w52 = factorWeights?.near52w ?? 0.55;
+  const wSM = factorWeights?.sectorMom ?? 0.12;
+  const wTopo = factorWeights?.topo ?? 0.08;
+
+  const rawBlended = lowVolFinal.map((lv, i) => lv * wLV + near52wFinal[i] * w52 + sectorMomFinal[i] * wSM + topoSig[i] * wTopo);
+  const blendedFinal = zscore(rawBlended, liquidFinal);
+
+  // Apply live news sentiment + live-only fundamentals + live-only Inkling-2 filing catalysts (zero historical lookahead)
+  const rawOverlaid = applyNewsSentimentOverlay(blendedFinal, raw.tickers, newsItems);
+  const fundamentals = loadFundamentals();
+  const filingFeatures = loadFilingFeatures();
+  const fundAdj = fundamentalQualityOverlay(raw.tickers, fundamentals);
+  const catalystAdj = filingCatalystOverlay(raw.tickers, filingFeatures);
+  const withOverlays = rawOverlaid.map((s, i) => s + fundAdj[i] * 0.35 + catalystAdj[i] * 0.30);
+  const overlaidSignal = zscore(withOverlays, liquidFinal);
 
   const qualityFinal = qualityFilter(raw.returns, corrEnd2, 40);
-  const liquidityFinal = liquidityFilter(raw.returns, corrEnd2, 60);
-  const lowCapFinal = lowCapFilter(raw.lastPrices);
-
-  const rawOverlaid = applyNewsSentimentOverlay(blendedFinal, raw.tickers, newsItems);
-  const ovMu = rawOverlaid.reduce((a, b) => a + b, 0) / rawOverlaid.length;
-  const ovSd = Math.sqrt(rawOverlaid.reduce((a, b) => a + (b - ovMu) ** 2, 0) / rawOverlaid.length) || 1e-9;
-  const overlaidSignal = rawOverlaid.map(s => (s - ovMu) / ovSd);
-  const filteredFinal = overlaidSignal.map((s, i) => s * qualityFinal[i] * liquidityFinal[i] * lowCapFinal[i]);
+  const filteredFinal = applyFilterMultipliers(overlaidSignal, qualityFinal);
 
   const volsFinal = stockVols(raw.returns, Math.max(0, corrEnd2 - 60), corrEnd2);
-  const mRetsFinal = Array.from({ length: raw.nD }, (_, t) => raw.returns.reduce((s, r) => s + r[t], 0) / raw.returns.length);
-  const finalBetas = estimateBetas(raw.returns, mRetsFinal, Math.max(0, corrEnd2 - winSize), corrEnd2);
-  const rawWfinal = buildWeights(filteredFinal, raw.sectors, volsFinal, raw.sectorNames.length, finalBetas, lastRegime, 0.22);
-  const last60Mean = mRetsFinal.slice(-60).reduce((a, b) => a + b, 0) / 60;
-  const realisedVolFinal = Math.sqrt(mRetsFinal.slice(-60).reduce((a, x) => a + (x - last60Mean) ** 2, 0) / 60) * Math.sqrt(252);
-  const rscale = regimeScale(lastRegime, realisedVolFinal, p.targetVol, p.crisisScale, p.stressScale);
+  const mRetsFinal = Array.from({ length: raw.nD }, (_, t) => {
+    let s = 0, cnt = 0;
+    for (let i = 0; i < raw.returns.length; i++) {
+      if (Number.isFinite(raw.returns[i][t])) { s += raw.returns[i][t]; cnt++; }
+    }
+    return cnt > 0 ? s / cnt : 0;
+  });
+  const benchRetsFinal = Array.from({ length: raw.nD }, (_, t) =>
+    (raw.benchmarkReturns && Number.isFinite(raw.benchmarkReturns[t])) ? raw.benchmarkReturns[t] : mRetsFinal[t]
+  );
+
+  const finalBetas = estimateBetas(raw.returns, benchRetsFinal, Math.max(0, corrEnd2 - winSize), corrEnd2);
+  const rawWfinal = buildTopNWeights(filteredFinal, raw.sectors, volsFinal, raw.sectorNames.length, {
+    topN: p.topN,
+    holdBuffer: 1.0,
+    maxPos: p.maxPos,
+    sectorCap: 0.35,
+    betas: finalBetas,
+    regime: lastRegime,
+    activeMask: liquidFinal,
+  });
+
+  const last60 = benchRetsFinal.slice(-60);
+  const downsideVolFinal = Math.sqrt(last60.reduce((a, x) => a + (x < 0 ? x * x : 0), 0) / (last60.length || 1)) * Math.sqrt(504);
+  const rscale = regimeScale(lastRegime, downsideVolFinal, p.targetVol, p.crisisScale, p.stressScale);
+
+  const liveTrendGate = trendGate || computeTrendGate(benchRetsFinal, {
+    maLen: p.trendMA,
+    band: 0.015,
+    confirmDays: 3,
+    bearFloor: p.bearFloor,
+  });
 
   const newsSentiment = computeNewsSentimentRegimeScale(newsItems);
-  const combinedScale = rscale * newsSentiment.scale;
+  const nrbMacro = computeNrbMacroScale(filingFeatures);
+  const combinedScale = Math.max(0, Math.min(1.0, rscale * liveTrendGate.currentScale * newsSentiment.scale * nrbMacro.scale));
+  const weights = rawWfinal.map(x => x * combinedScale);
 
-  const scaledW = rawWfinal.map(x => x * combinedScale);
-  const scaledSum = scaledW.reduce((a, b) => a + Math.abs(b), 0) || 1;
-  const weights = scaledW.map(x => x / scaledSum);
-
-  // 60-day cumulative-return sparkline per ticker (chart data only — the
-  // Watchlist tab used to compute this itself from the full raw returns
-  // matrix shipped to the browser; sending the whole matrix down just to
-  // draw a 60-point line is unnecessary, so it's precomputed here instead
-  // and only this small series goes out over the API).
   const sparkline60ByTicker = {};
   raw.tickers.forEach((t, i) => {
-    const win = raw.returns[i].slice(-60);
-    let cum = 1; const path = [1];
-    for (const r of win) { cum *= Math.exp(r); path.push(cum); }
+    const winSlice = raw.returns[i].slice(-60);
+    let cum = 1;
+    const path = [1];
+    for (const r of winSlice) {
+      if (Number.isFinite(r)) cum *= Math.exp(r);
+      path.push(cum);
+    }
     sparkline60ByTicker[t] = path;
   });
 
+  const fundTable = fundamentals?.bySymbol || fundamentals?.items || fundamentals || {};
+  const filingTable = filingFeatures?.bySymbol || {};
   const signalData = raw.tickers
-    .map((t, i) => ({
-      ticker: t,
-      signal: +overlaidSignal[i].toFixed(5),
-      weight: +weights[i].toFixed(3),
-      sector: raw.sectorNames[raw.sectors[i]] ?? "Other",
-      sparkline60: sparkline60ByTicker[t],
-    }))
+    .map((t, i) => {
+      const f = fundTable[t];
+      const cat = filingTable[t];
+      return {
+        ticker: t,
+        signal: +filteredFinal[i].toFixed(5),
+        rawSignal: +overlaidSignal[i].toFixed(5),
+        weight: +weights[i].toFixed(4),
+        sector: raw.sectorNames[raw.sectors[i]] ?? "Other",
+        sparkline60: sparkline60ByTicker[t],
+        fundamentals: f ? {
+          pe: Number.isFinite(f.pe) ? f.pe : null,
+          roe: Number.isFinite(f.roe) ? f.roe : null,
+          eps: Number.isFinite(f.eps) ? f.eps : null,
+          pb: Number.isFinite(f.pb) ? f.pb : null,
+        } : null,
+        catalyst: cat ? {
+          types: cat.catalyst_types || [],
+          score: cat.catalyst_score ?? 0,
+          lockinWarning: Boolean(cat.lockin_expiry_warning),
+          dilutionPressure: cat.dilution_pressure ?? 0,
+          summary: cat.summary || "",
+        } : null,
+      };
+    })
     .sort((a, b) => b.signal - a.signal);
 
-  // Previous run's signals, for the Δ SIG column in the Signals tab.
   const prevSignals = _current
     ? Object.fromEntries(_current.signalData.map(d => [d.ticker, d.signal]))
     : {};
 
   const homoData = computeHomology(Cfinal);
 
-  // Regime-terrain geometry (classical MDS + density field on the
-  // correlation distance matrix) — previously recomputed on every React
-  // render in the browser; computed once per run here instead.
   const n = raw.tickers.length;
   const terrainPoints = classicalMDS2D(Cfinal, n);
   const { grid, max } = densityField(terrainPoints, 22, 14);
+  const benchmarkLabel = raw.benchmarkReturns ? "NEPSE Index" : "Equal-Weight";
 
   _runCounter += 1;
   _current = {
@@ -126,7 +189,14 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
     regimeSeries,
     curve,
     periods,
+    yearlyBreakdown,
+    splitHalfMetrics,
+    trendGateState: liveTrendGate,
+    nrbMacro,
+    benchmarkLabel,
     m,
+    factorWeights,
+    combinedScale: +combinedScale.toFixed(4),
     signalData,
     lastRegime,
     newsSentiment,

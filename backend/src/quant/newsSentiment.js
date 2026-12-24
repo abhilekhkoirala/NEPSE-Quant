@@ -30,12 +30,13 @@ function applyNewsSentimentOverlay(signals, tickers, newsItems, {
   return signals.map((sig, i) => {
     const tkr  = tickers[i];
     const cnt  = tickerCount[tkr] || 0;
-    if (cnt === 0) return sig;                  // no news → untouched
-    const raw  = tickerScore[tkr] / cnt;        // avg sentiment in [-1, +1]
-    const mult = raw > 0
-      ? 1 + newsBoost * Math.min(raw, 1)        // positive: up to +12%
-      : 1 + newsDamp  * Math.max(raw, -1);      // negative: up to -25%
-    return sig * mult;
+    if (cnt === 0 || !Number.isFinite(sig)) return sig;  // no news → untouched
+    const raw  = Math.max(-1, Math.min(1, tickerScore[tkr] / cnt)); // avg sentiment in [-1, +1]
+    // Additive adjustment in z-score units so positive news ALWAYS raises a
+    // ticker's signal and negative news ALWAYS lowers it — multiplying a
+    // negative z-score by 0.75 previously *improved* bad-news stocks' rank.
+    const delta = raw > 0 ? newsBoost * raw : newsDamp * raw;
+    return sig + delta;
   });
 }
 

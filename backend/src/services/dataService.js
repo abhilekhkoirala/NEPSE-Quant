@@ -17,43 +17,98 @@
 // data. If the news pass fails for any reason, the refresh still succeeds
 // — price/sector data is the critical path, news is best-effort on top.
 import { spawn } from "child_process";
-import { existsSync, readFileSync, statSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { parseCSVData, parseSectorCSV } from "../data/csv.js";
+import { parseCSVData, parseSectorCSV, parseIndexCSV, parseTurnoverCSV } from "../data/csv.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = join(__dirname, "..", "..", "data");
 const SCRAPERS_DIR = join(__dirname, "..", "..", "scrapers");
 
+function ensureDataDir() {
+  if (!existsSync(DATA_DIR)) {
+    mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
+
 const CSV_OUT = join(DATA_DIR, "nepse_prices.csv");
 const SECTORS_OUT = join(DATA_DIR, "nepse_sectors.csv");
+const INDEX_OUT = join(DATA_DIR, "nepse_index.csv");
+const TURNOVER_OUT = join(DATA_DIR, "nepse_turnover.csv");
+const FUNDAMENTALS_OUT = join(DATA_DIR, "nepse_fundamentals.json");
+const FILINGS_FEATURES_OUT = join(DATA_DIR, "nepse_filing_features.json");
 const NEWS_OUT = join(DATA_DIR, "nepse_news.json");
 const PORTFOLIO_FILE = join(DATA_DIR, "portfolio.csv");
 const PRICE_SCRAPER = join(SCRAPERS_DIR, "scrape_nepse.py");
 const NEWS_SCRAPER = join(SCRAPERS_DIR, "scrape_news.py");
+const FUNDAMENTALS_SCRAPER = join(SCRAPERS_DIR, "scrape_fundamentals.py");
+const FILINGS_SCRAPER = join(SCRAPERS_DIR, "scrape_filings.py");
+const FEATURES_EXTRACTOR = join(__dirname, "..", "..", "ml", "extract_features.py");
 
-// ─── Raw price/sector data, cached until the next successful scrape ───────
+// ─── Raw price/sector/index/turnover data, cached until the next successful scrape ──
 let _raw = null;
+let _fundamentals = null;
+let _filingFeatures = null;
 
 function loadRaw() {
   if (_raw) return _raw;
   if (!existsSync(CSV_OUT) || !existsSync(SECTORS_OUT)) return null;
   const secMeta = parseSectorCSV(readFileSync(SECTORS_OUT, "utf8"));
-  _raw = parseCSVData(readFileSync(CSV_OUT, "utf8"), secMeta);
+  const raw = parseCSVData(readFileSync(CSV_OUT, "utf8"), secMeta);
+  if (existsSync(INDEX_OUT)) {
+    try {
+      raw.benchmarkReturns = parseIndexCSV(readFileSync(INDEX_OUT, "utf8"), raw.dates);
+    } catch (e) {
+      console.warn("[data] Failed to parse nepse_index.csv:", e.message);
+    }
+  }
+  if (existsSync(TURNOVER_OUT)) {
+    try {
+      raw.turnover = parseTurnoverCSV(readFileSync(TURNOVER_OUT, "utf8"), raw.tickers, raw.dates);
+    } catch (e) {
+      console.warn("[data] Failed to parse nepse_turnover.csv:", e.message);
+    }
+  }
+  _raw = raw;
   return _raw;
+}
+
+function loadFundamentals() {
+  if (_fundamentals) return _fundamentals;
+  if (!existsSync(FUNDAMENTALS_OUT)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(FUNDAMENTALS_OUT, "utf8"));
+    _fundamentals = parsed;
+    return _fundamentals;
+  } catch (e) {
+    console.warn("[data] Failed to parse nepse_fundamentals.json:", e.message);
+    return null;
+  }
+}
+
+function loadFilingFeatures() {
+  if (_filingFeatures) return _filingFeatures;
+  if (!existsSync(FILINGS_FEATURES_OUT)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(FILINGS_FEATURES_OUT, "utf8"));
+    _filingFeatures = parsed;
+    return _filingFeatures;
+  } catch (e) {
+    console.warn("[data] Failed to parse nepse_filing_features.json:", e.message);
+    return null;
+  }
 }
 
 function invalidateRaw() {
   _raw = null;
+  _fundamentals = null;
+  _filingFeatures = null;
 }
 
-// ─── Default portfolio.csv (quote-aware parse — the same parser autoLoad
-// used for this file; PortfolioUpload's separate, weaker split(",")
-// parser is retired in favor of this single implementation, reused
-// server-side for uploads too — see api/portfolio.js) ──────────────────────
+// ─── Default portfolio.csv ────────────────────────────────────────────────
 function parsePortfolioCSV(text) {
-  const lines = text.trim().split("\n");
+  const lines = text.trim().split(/\r?\n/);
   if (lines.length < 2) return [];
   const parseCSVLine = line => line.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/).map(c => c.trim().replace(/^"|"$/g, ""));
   const headers = parseCSVLine(lines[0]);
@@ -65,7 +120,7 @@ function parsePortfolioCSV(text) {
       const cols = parseCSVLine(l);
       return { symbol: cols[scripIdx]?.toUpperCase(), quantity: parseFloat(cols[qtyIdx]) };
     })
-    .filter(p => p.symbol && !isNaN(p.quantity));
+    .filter(p => p.symbol && p.symbol !== "TOTAL :" && !isNaN(p.quantity) && p.quantity > 0);
 }
 
 function loadDefaultPortfolio() {
@@ -73,13 +128,12 @@ function loadDefaultPortfolio() {
   return parsePortfolioCSV(readFileSync(PORTFOLIO_FILE, "utf8"));
 }
 
-// ─── Scraper subprocess (verbatim spawn/scheduler mechanics from
-// server.js, cwd redirected to backend/data so the scraper's relative
-// nepse_prices.csv / nepse_sectors.csv / portfolio.csv paths land there) ──
+// ─── Scraper subprocess ───────────────────────────────────────────────────
 let scraperRunning = false;
 
 function runPriceScraper() {
   return new Promise((resolve, reject) => {
+    ensureDataDir();
     const py = spawn("python3", [PRICE_SCRAPER], { cwd: DATA_DIR });
 
     py.stdout.on("data", d => process.stdout.write(d.toString()));
@@ -95,12 +149,9 @@ function runPriceScraper() {
   });
 }
 
-// Best-effort: never rejects. A failed news pass logs a warning and
-// leaves whatever nepse_news.json scrape_nepse.py already wrote in place
-// (or, on a brand-new environment, an empty/missing file) — it must not
-// take down the price refresh.
 function runNewsScraper() {
   return new Promise(resolve => {
+    ensureDataDir();
     const py = spawn("python3", [NEWS_SCRAPER], { cwd: DATA_DIR });
 
     py.stdout.on("data", d => process.stdout.write(d.toString()));
@@ -122,6 +173,81 @@ function runNewsScraper() {
   });
 }
 
+function runFundamentalsScraper() {
+  return new Promise(resolve => {
+    ensureDataDir();
+    const py = spawn("python3", [FUNDAMENTALS_SCRAPER], { cwd: DATA_DIR });
+
+    py.stdout.on("data", d => process.stdout.write(d.toString()));
+    py.stderr.on("data", d => process.stderr.write(d.toString()));
+
+    py.on("close", code => {
+      if (code !== 0 || !existsSync(FUNDAMENTALS_OUT)) {
+        console.warn("[scraper] Fundamentals pass failed (exit code", code, ") — keeping existing snapshot.");
+      } else {
+        _fundamentals = null;
+        console.log("[scraper] Fundamentals pass done — nepse_fundamentals.json refreshed.");
+      }
+      resolve();
+    });
+
+    py.on("error", err => {
+      console.warn("[scraper] Fundamentals pass failed to start:", err.message);
+      resolve();
+    });
+  });
+}
+
+function shouldRefreshFundamentals(maxAgeDays = 7) {
+  if (!existsSync(FUNDAMENTALS_OUT)) return true;
+  try {
+    const ageMs = Date.now() - statSync(FUNDAMENTALS_OUT).mtimeMs;
+    return ageMs > maxAgeDays * 86400 * 1000;
+  } catch {
+    return true;
+  }
+}
+
+function _spawnPythonStep(scriptPath, label) {
+  return new Promise(resolve => {
+    ensureDataDir();
+    const py = spawn("python3", [scriptPath], { cwd: DATA_DIR });
+    py.stdout.on("data", d => process.stdout.write(d.toString()));
+    py.stderr.on("data", d => process.stderr.write(d.toString()));
+    py.on("close", code => {
+      if (code !== 0) console.warn(`[filings] ${label} exited with code ${code}`);
+      resolve(code === 0);
+    });
+    py.on("error", err => {
+      console.warn(`[filings] ${label} failed to start:`, err.message);
+      resolve(false);
+    });
+  });
+}
+
+let filingsRunning = false;
+
+async function runFilingsRefresh() {
+  if (filingsRunning) {
+    console.log("[filings] Filings refresh already running, skipping.");
+    return "already_running";
+  }
+  filingsRunning = true;
+  try {
+    console.log("[filings] Scraping NRB PDFs & Merolagani announcements...");
+    const scraped = await _spawnPythonStep(FILINGS_SCRAPER, "scrape_filings.py");
+    if (scraped) {
+      await _spawnPythonStep(FEATURES_EXTRACTOR, "extract_features.py");
+      _filingFeatures = null;
+    }
+    return scraped ? "ok" : "error";
+  } finally {
+    filingsRunning = false;
+  }
+}
+
+function isFilingsScraperRunning() { return filingsRunning; }
+
 function runScraper() {
   if (scraperRunning) {
     console.log("[scheduler] Scraper already running, skipping.");
@@ -142,16 +268,7 @@ function runScraper() {
 
 function isScraperRunning() { return scraperRunning; }
 
-// ─── News-only refresh (POST /api/news/refresh) — runs just
-// scrape_news.py, skipping the (much slower) price/sector pass. Useful
-// when you only want a fresher news feed and already have current price
-// data. Guarded by its own flag, separate from scraperRunning, so a
-// news-only refresh and a full price refresh can't be kicked off on top
-// of each other, but a news-only refresh also won't block/be blocked by
-// an unrelated price refresh already in flight — worth noting though:
-// if a full runScraper() is already running, it'll run its own news
-// pass at the end anyway, so triggering both back-to-back just means
-// scrape_news.py runs twice in a row, not a conflict, just wasted work.
+// ─── News-only refresh (POST /api/news/refresh) ───────────────────────────
 let newsScraperRunning = false;
 
 function runNewsOnlyRefresh() {
@@ -166,13 +283,11 @@ function runNewsOnlyRefresh() {
 
 function isNewsScraperRunning() { return newsScraperRunning; }
 
-// The "when to auto-scrape" scheduling concern lives in workers/scheduler.js
-// (section 15 of the brief: isolate background jobs under backend/workers/
-// so they can later move to cron/APScheduler/etc.) — it calls back into
-// runScraper() above, which stays here since it's a data-access operation.
 export {
-  DATA_DIR, CSV_OUT, SECTORS_OUT, NEWS_OUT, PORTFOLIO_FILE,
-  loadRaw, invalidateRaw, loadDefaultPortfolio, parsePortfolioCSV,
+  DATA_DIR, CSV_OUT, SECTORS_OUT, INDEX_OUT, TURNOVER_OUT, FUNDAMENTALS_OUT, FILINGS_FEATURES_OUT, NEWS_OUT, PORTFOLIO_FILE,
+  loadRaw, loadFundamentals, loadFilingFeatures, invalidateRaw, loadDefaultPortfolio, parsePortfolioCSV,
   runScraper, isScraperRunning,
+  runFundamentalsScraper, shouldRefreshFundamentals,
+  runFilingsRefresh, isFilingsScraperRunning,
   runNewsOnlyRefresh, isNewsScraperRunning,
 };

@@ -1,0 +1,294 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { buildL, diffuse, corrMatEWMA } from "../src/quant/correlation.js";
+import { applyFilterMultipliers, fundamentalQualityOverlay } from "../src/quant/signals.js";
+import { applyNewsSentimentOverlay } from "../src/quant/newsSentiment.js";
+import { rollingRegime, buildRegimeMap, regimeScale, computeTrendGate } from "../src/quant/regime.js";
+import { buildWeights, buildTopNWeights } from "../src/quant/portfolioWeights.js";
+import { walkForward } from "../src/quant/backtest.js";
+import { calcNEPSECost } from "../src/quant/costs.js";
+import { build5YearProjection, buildEqualWeightProjection } from "../src/quant/projections.js";
+import { scoreIPO } from "../src/quant/ipoScoring.js";
+import { buildBridgeTrades } from "../src/quant/portfolioTools.js";
+import { parseCSVData, parseIndexCSV, parseTurnoverCSV, generateData } from "../src/data/csv.js";
+import { runPipeline } from "../src/services/pipelineService.js";
+import { setPortfolioFromCSV, getCurrentPortfolio } from "../src/services/portfolioService.js";
+import { buildSystemContext } from "../src/services/geminiService.js";
+import { shouldScrapeNow } from "../src/workers/scheduler.js";
+import { filingCatalystOverlay, computeNrbMacroScale } from "../src/quant/filingsOverlay.js";
+
+test("Normalized Laplacian diffusion stays bounded at N=300 stocks", () => {
+  for (const n of [15, 150, 300]) {
+    const corr = Array.from({ length: n }, (_, i) =>
+      Array.from({ length: n }, (_, j) => (i === j ? 1 : 0.35))
+    );
+    const L = buildL(corr);
+    const x = Array.from({ length: n }, (_, i) => (i % 2 === 0 ? 0.01 : -0.01));
+    const dif = diffuse(x, L, 0.15, 8);
+    const maxAbs = Math.max(...dif.map(Math.abs));
+    assert.ok(Number.isFinite(maxAbs), `diffuse must be finite for n=${n}`);
+    assert.ok(maxAbs <= 0.01 + 1e-12, `diffusion must be contractive (got ${maxAbs} for n=${n})`);
+  }
+});
+
+test("Filter multipliers and news overlay never invert negative z-scores", () => {
+  const z = [2.0, 1.0, 0.0, -1.0, -2.0];
+  const penalized = applyFilterMultipliers(z, [1.0, 1.0, 1.0, 0.2, 1.0]);
+  assert.ok(penalized[3] < z[3], "penalizing a negative z-score must lower it, not raise it");
+  assert.ok(penalized[4] <= z[4] + 1e-12, "floor element stays at floor");
+
+  const news = [
+    { title: "Bad news for NEG", tickers_mentioned: ["NEG"], sentiment_hint: "negative" },
+    { title: "Good news for POS", tickers_mentioned: ["POS"], sentiment_hint: "positive" },
+  ];
+  const overlaid = applyNewsSentimentOverlay([-1.5, -1.5], ["NEG", "POS"], news);
+  assert.ok(overlaid[0] < -1.5, "negative news must lower even a negative z-score");
+  assert.ok(overlaid[1] > -1.5, "positive news must raise even a negative z-score");
+});
+
+test("rollingRegime is strictly causal (future data never changes past regimes)", async () => {
+  const raw = generateData(600);
+  const full = await rollingRegime(raw.returns, 120, 20);
+  const truncatedReturns = raw.returns.map(r => r.slice(0, 420));
+  const partial = await rollingRegime(truncatedReturns, 120, 20);
+
+  assert.ok(partial.length > 5);
+  for (let i = 0; i < partial.length; i++) {
+    assert.equal(
+      partial[i].regime,
+      full[i].regime,
+      `Regime at step ${i} (day ${partial[i].day}) changed when future data was added — lookahead bias!`
+    );
+  }
+});
+
+test("computeTrendGate is strictly causal and detects bull/bear switches cleanly", () => {
+  // 120 up days (+0.2%/d), then 80 down days (-0.4%/d), then 80 up days (+0.4%/d)
+  const rets = [
+    ...Array.from({ length: 120 }, () => 0.002),
+    ...Array.from({ length: 80 }, () => -0.004),
+    ...Array.from({ length: 80 }, () => 0.004),
+  ];
+  const full = computeTrendGate(rets, { maLen: 50, band: 0.005, confirmDays: 2, bearFloor: 0.0 });
+  const partial = computeTrendGate(rets.slice(0, 160), { maLen: 50, band: 0.005, confirmDays: 2, bearFloor: 0.0 });
+
+  // Causality: truncating future returns must produce identical past states & scales
+  for (let t = 0; t < 160; t++) {
+    assert.equal(partial.states[t], full.states[t], `trendGate state at day ${t} leaked future data!`);
+    assert.equal(partial.scales[t], full.scales[t], `trendGate scale at day ${t} leaked future data!`);
+  }
+  // Should enter bear during the downtrend and recover to bull during the uptrend
+  assert.ok(full.states.slice(140, 200).includes("bear"), "trendGate must switch to bear during sustained drop");
+  assert.equal(full.currentState, "bull", "trendGate must return to bull after sustained rally");
+  assert.ok(full.switches >= 2, `expected >= 2 switches, got ${full.switches}`);
+});
+
+test("buildWeights strictly respects maxPos and SECTOR_CAP", () => {
+  const sig = [2, 1.5, 1, 0.5, 0.4, 0.3];
+  const sectors = [0, 0, 1, 1, 2, 2];
+  const vols = [0.005, 0.005, 0.05, 0.05, 0.05, 0.05];
+  const maxPos = 0.19;
+  const w = buildWeights(sig, sectors, vols, 3, null, "calm", maxPos);
+  for (const wi of w) {
+    assert.ok(wi <= maxPos + 1e-9, `weight ${wi} exceeded maxPos ${maxPos}`);
+  }
+  for (let sec = 0; sec < 3; sec++) {
+    const secSum = w.reduce((s, wi, i) => s + (sectors[i] === sec ? wi : 0), 0);
+    assert.ok(secSum <= 0.44 + 1e-9, `sector ${sec} weight ${secSum} exceeded 0.44`);
+  }
+});
+
+test("buildTopNWeights enforces topN, maxPos, 35% sectorCap, and reduces turnover via rank-buffer hysteresis", () => {
+  const n = 40;
+  const sectors = Array.from({ length: n }, (_, i) => i % 5);
+  const vols = Array.from({ length: n }, (_, i) => 0.015 + (i % 4) * 0.004);
+  const sig1 = Array.from({ length: n }, (_, i) => n - i); // 0 is best, 39 worst
+
+  const w1 = buildTopNWeights(sig1, sectors, vols, 5, { topN: 10, holdBuffer: 2.0, maxPos: 0.15, sectorCap: 0.35 });
+  const held1 = w1.filter(x => x > 1e-6).length;
+  assert.ok(held1 <= 10, `must hold <= topN (10), got ${held1}`);
+  for (const wi of w1) {
+    assert.ok(wi <= 0.15 + 1e-9, `weight ${wi} exceeded maxPos 0.15`);
+  }
+  for (let sec = 0; sec < 5; sec++) {
+    const secSum = w1.reduce((s, wi, i) => s + (sectors[i] === sec ? wi : 0), 0);
+    assert.ok(secSum <= 0.35 + 1e-9, `sector ${sec} weight ${secSum} exceeded 0.35`);
+  }
+
+  // Slightly perturb rankings so prior #5..#9 slip to ranks #11..#15 (still inside 2x buffer = 20)
+  const sig2 = sig1.map((s, i) => (i >= 5 && i <= 9 ? s - 7 : s));
+  const wNoBuf = buildTopNWeights(sig2, sectors, vols, 5, { topN: 10, holdBuffer: 1.0, prevW: w1, maxPos: 0.15, sectorCap: 0.35 });
+  const wWithBuf = buildTopNWeights(sig2, sectors, vols, 5, { topN: 10, holdBuffer: 2.0, prevW: w1, maxPos: 0.15, sectorCap: 0.35 });
+
+  const turnNoBuf = w1.reduce((s, x, i) => s + Math.abs(wNoBuf[i] - x), 0);
+  const turnWithBuf = w1.reduce((s, x, i) => s + Math.abs(wWithBuf[i] - x), 0);
+  assert.ok(turnWithBuf < turnNoBuf, `rank-buffer hysteresis must reduce turnover (${turnWithBuf.toFixed(3)} vs ${turnNoBuf.toFixed(3)})`);
+});
+
+test("pipelineService preserves combinedScale and zero-lookahead isolation of live fundamentals", async () => {
+  const raw = generateData(300);
+  const res = await runPipeline(raw, { crisisScale: 0.15, stressScale: 0.50 }, []);
+  const totalWeight = res.signalData.reduce((s, d) => s + d.weight, 0);
+  assert.ok(totalWeight <= res.combinedScale + 0.02, `weights sum ${totalWeight} should respect combinedScale ${res.combinedScale}`);
+  if (res.lastRegime === "crisis") {
+    assert.ok(totalWeight < 0.25, `crisis regime must scale down live weights (got ${totalWeight})`);
+  }
+  // Gemini system context should include actual top signals and Trend Gate state
+  const ctx = buildSystemContext();
+  assert.ok(ctx.includes("Top 15 Quant Signals"), "Gemini context must include per-ticker quant signals");
+  assert.ok(ctx.includes("Dual-Momentum Trend Gate"), "Gemini context must include Trend Gate state");
+  assert.ok(ctx.includes(res.signalData[0].ticker), "Gemini context must include top-ranked ticker");
+
+  // Live fundamentalQualityOverlay should reward high-ROE/low-PE and penalize loss-making/bubble tickers
+  const fundAdj = fundamentalQualityOverlay(["GOOD", "BAD", "MISSING"], {
+    items: {
+      GOOD: { eps: 30, roe: 18, pe: 16, pb: 2.1 },
+      BAD:  { eps: -5, roe: -4, pe: 120, pb: 14 },
+    },
+  });
+  assert.ok(fundAdj[0] > 0.3, `GOOD ticker should get positive fundamental boost (got ${fundAdj[0]})`);
+  assert.ok(fundAdj[1] < -0.5, `BAD ticker should get negative fundamental penalty (got ${fundAdj[1]})`);
+  assert.equal(fundAdj[2], 0, "MISSING ticker must stay neutral (0)");
+});
+
+test("walkForward realizes stop-loss day loss (no lookahead), skips no days, and outputs split-half diagnostics", async () => {
+  const nD = 120;
+  // 4 stocks in 2 sectors; stock 0 crashes -30% on day 70
+  const rets = Array.from({ length: 4 }, (_, i) =>
+    Array.from({ length: nD }, (_, d) => (i === 0 && d === 70 ? Math.log(0.70) : 0.0005))
+  );
+  const sectors = [0, 0, 1, 1];
+  const regimeMap = new Array(nD).fill("calm");
+  const dates = Array.from({ length: nD + 1 }, (_, i) => new Date(Date.UTC(2024, 0, 1) + i * 86400000).toISOString().slice(0, 10));
+  const out = await walkForward(rets, sectors, 2, regimeMap, 40, 40, 10, 0.15, 4, 0.004, 0.3, 0.3, 0.9, 0.20, 0.10, 0.35, 0.25, {
+    dates, topN: 4, trendMA: 0, bearFloor: 0.0, cashYield: 0.0,
+  });
+
+  // Verify day 70 is present in curve and equity drops on day 70 rather than magically skipping the loss
+  const d69 = out.curve.find(c => c.day === 69);
+  const d70 = out.curve.find(c => c.day === 70);
+  assert.ok(d69 && d70, "crash day 70 must appear in curve");
+  assert.ok(d70.equity < d69.equity, `equity must drop on stop-loss trigger day (${d69.equity} -> ${d70.equity})`);
+
+  // Verify no 0-day phantom periods
+  for (const p of out.periods) {
+    assert.ok(p.endDay > p.startDay, `period ${p.startDay}-${p.endDay} must span >= 1 day`);
+  }
+  const fw = out.factorWeights;
+  assert.ok(fw && Math.abs(fw.lowVol + fw.near52w + fw.sectorMom + fw.topo - 1) < 1e-3, "4-factor weights must sum to 1");
+  assert.equal(out.splitHalfMetrics.length, 2, "splitHalfMetrics must contain H1 and H2");
+  assert.ok(out.yearlyBreakdown.length >= 1, "yearlyBreakdown must be populated when dates are provided");
+});
+
+test("calcNEPSECost enforces Rs. 10 min broker commission and does not double-count NEPSE fee", () => {
+  const small = calcNEPSECost(1000);
+  assert.equal(small.broker, 10);
+  assert.equal(small.total, small.broker + small.sebon + small.dp);
+
+  const large = calcNEPSECost(100_000);
+  assert.equal(large.broker, 330);
+  assert.equal(large.nepse, 66);
+  assert.equal(large.total, large.broker + large.sebon + large.dp);
+});
+
+test("parseCSVData does not backfill pre-IPO nulls, winsorizes >±11.5% glitches, and parses index/turnover", () => {
+  const lines = ["Date,OLD,NEWIPO"];
+  const idxLines = ["Date,NEPSE"];
+  const turnLines = ["Date,OLD,NEWIPO"];
+  for (let i = 0; i < 15; i++) {
+    const day = String(i + 1).padStart(2, "0");
+    // Simulate an unadjusted 50% split glitch on day 5 for OLD
+    const oldPrice = i >= 5 ? (100 + i) * 0.5 : 100 + i;
+    const newPrice = i >= 10 ? 500 + (i - 10) * 10 : "";
+    lines.push(`2025-01-${day},${oldPrice},${newPrice}`);
+    idxLines.push(`2025-01-${day},${2500 + i * 10}`);
+    turnLines.push(`2025-01-${day},${1_000_000 + i * 10000},${i >= 10 ? 500_000 : 0}`);
+  }
+  const parsed = parseCSVData(lines.join("\n"));
+  assert.ok(Number.isNaN(parsed.returns[1][0]), "pre-IPO return must be NaN, not 0 from future backfill");
+  assert.ok(Number.isFinite(parsed.returns[1][10]), "post-IPO return must be finite");
+  assert.ok(Math.abs(parsed.returns[0][4]) <= 0.115 + 1e-12, "extreme single-day glitch must be winsorized at ±0.115");
+
+  const bench = parseIndexCSV(idxLines.join("\n"), parsed.dates);
+  assert.ok(bench && bench.length === parsed.nD && bench.every(Number.isFinite), "parseIndexCSV must align NEPSE returns");
+
+  const turn = parseTurnoverCSV(turnLines.join("\n"), parsed.tickers, parsed.dates);
+  assert.ok(turn && turn.length === 2 && turn[0][0] > 0 && turn[1][0] === 0, "parseTurnoverCSV must align turnover matrix");
+
+  const C = corrMatEWMA(parsed.returns, 0, parsed.nD);
+  for (let i = 0; i < C.length; i++) {
+    assert.ok(Number.isFinite(C[i]), "correlation matrix must contain only finite numbers");
+  }
+});
+
+test("build5YearProjection has no double-Itô bias and distinct Y1..Y5 labels", () => {
+  const rets = [Array.from({ length: 100 }, () => 0.001)];
+  const pts = build5YearProjection(rets, [1.0], 100_000, "Test", 50, 1);
+  const labels = pts.map(p => p.label).filter(Boolean);
+  assert.deepEqual(labels, ["Now", "Y1", "Y2", "Y3", "Y4", "Y5"]);
+  const skewedRets = [
+    Array.from({ length: 100 }, () => 0.002),
+    Array.from({ length: 100 }, () => -0.002),
+  ];
+  const pWeighted = buildEqualWeightProjection(skewedRets, ["A", "B"], ["A", "B"], 100_000, { A: 95_000, B: 5_000 });
+  const pEqual = buildEqualWeightProjection(skewedRets, ["A", "B"], ["A", "B"], 100_000);
+  assert.ok(pWeighted.at(-1).p50 > pEqual.at(-1).p50, "value-weighted projection must reflect actual portfolio weights");
+});
+
+test("scoreIPO strips HTML tags from NepseAlpha status", () => {
+  const closedHtml = scoreIPO({ status: '<span style="color:#E81E62">Closed</span>', type: "IPO", sector: "Hydropower" }, { lastRegime: "calm", signalData: [] });
+  const openHtml = scoreIPO({ status: "<b>Open</b>", type: "IPO", sector: "Hydropower" }, { lastRegime: "calm", signalData: [] });
+  assert.equal(closedHtml.statScore, 0);
+  assert.equal(openHtml.statScore, 20);
+});
+
+test("setPortfolioFromCSV does not wipe prior valid portfolio on bad CSV", () => {
+  const good = setPortfolioFromCSV("Scrip,Current Balance\nNABIL,100\nNICA,50\n");
+  assert.equal(good.length, 2);
+  const bad = setPortfolioFromCSV("BadCol1,BadCol2\nfoo,bar\n");
+  assert.equal(bad.length, 0);
+  assert.equal(getCurrentPortfolio().length, 2, "invalid upload must preserve prior valid portfolio");
+});
+
+test("buildBridgeTrades uses consistent non-negative units for SELL trades", () => {
+  const out = buildBridgeTrades({
+    signalData: [{ ticker: "NABIL", weight: 0.2, signal: 1.0, sector: "Commercial Bank" }],
+    tickers: ["NABIL"],
+    lastPrices: [500],
+    userPortfolio: [
+      { symbol: "NABIL", quantity: 100 },
+      { symbol: "ORPHAN", quantity: 50 },
+    ],
+    fallbackPrices: { ORPHAN: 200 },
+  });
+  for (const row of out.bridge) {
+    if (row.units !== null) {
+      assert.ok(row.units >= 0, `units for ${row.ticker} (${row.action}) must be non-negative, got ${row.units}`);
+    }
+  }
+});
+
+test("scheduler shouldScrapeNow uses drift-safe 15-minute window at 4 PM NPT", () => {
+  assert.equal(shouldScrapeNow(new Date("2026-12-20T10:22:00Z")), true);
+  assert.equal(shouldScrapeNow(new Date("2026-12-25T10:20:00Z")), false);
+  assert.equal(shouldScrapeNow(new Date("2026-12-20T10:35:00Z")), false);
+});
+
+test("filingCatalystOverlay and computeNrbMacroScale stay bounded and penalize lock-in/dilution", () => {
+  const features = {
+    nrbMacro: { stance: "tightening", margin_lending_stance: "tightening", macro_exposure_scale: 0.40 },
+    bySymbol: {
+      DIVCO: { catalyst_score: 0.55, lockin_expiry_warning: false, dilution_pressure: 0 },
+      LOCKCO: { catalyst_score: 0.10, lockin_expiry_warning: true, dilution_pressure: 0.7 },
+    },
+  };
+  const adj = filingCatalystOverlay(["DIVCO", "LOCKCO", "NONE"], features);
+  assert.ok(adj[0] > 0.4 && adj[0] <= 0.65, `DIVCO should receive bounded positive overlay (got ${adj[0]})`);
+  assert.ok(adj[1] <= -0.55 && adj[1] >= -0.85, `LOCKCO lock-in expiry must receive strong negative overlay (got ${adj[1]})`);
+  assert.equal(adj[2], 0, "untagged stock stays neutral");
+
+  const macro = computeNrbMacroScale(features);
+  assert.equal(macro.stance, "tightening");
+  assert.equal(macro.scale, 0.75, "macro scale must clamp conservatively to [0.75, 1.0]");
+});

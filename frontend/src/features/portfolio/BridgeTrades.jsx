@@ -146,7 +146,7 @@ function BridgeTrades({ result, userPortfolioCount, refreshKey }) {
         const totalSEBON = tradesWithCost.reduce((s, t) => s + t.cost.sebon, 0);
         const totalNEPSE = tradesWithCost.reduce((s, t) => s + t.cost.nepse, 0);
         const totalDP = tradesWithCost.reduce((s, t) => s + t.cost.dp, 0);
-        const totalAllFees = totalBroker + totalSEBON + totalNEPSE + totalDP;
+        const totalAllFees = totalBroker + totalSEBON + totalDP;
         const effectiveRate = totalTurnover > 0 ? (totalAllFees / totalTurnover * 100) : 0;
 
         const feeRow = (label, value, color = K.textSecondary, note = "") => (
@@ -160,9 +160,9 @@ function BridgeTrades({ result, userPortfolioCount, refreshKey }) {
           <div style={{ padding: `${SP.md + 2}px ${SP.lg}px`, background: K.surfaceElevated, border: `1px solid ${K.border}`, borderRadius: RADIUS.md }}>
             <div style={{ fontSize: 13, fontWeight: 600, color: K.text, marginBottom: SP.md }}>NEPSE Transaction Costs · May 2024 Rates</div>
             {feeRow("Total Turnover", totalTurnover, K.text)}
-            {feeRow("Broker Commission", totalBroker, K.text, "(0.24–0.36% tiered)")}
+            {feeRow("Broker Commission", totalBroker, K.text, "(0.24–0.36% tiered, min Rs. 10)")}
             {feeRow("SEBON Fee", totalSEBON, K.textSecondary, "(0.015%)")}
-            {feeRow("NEPSE Fee", totalNEPSE, K.textSecondary, "(20% of broker)")}
+            {feeRow("NEPSE Share (incl. in broker)", totalNEPSE, K.textMuted, "(20% of broker, not extra)")}
             {feeRow("DP Charge", totalDP, K.textSecondary, `(Rs. 25 × ${tradesWithCost.length} trades)`)}
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: `${SP.sm}px 0`, marginTop: SP.xs, borderTop: `1px solid ${K.borderStrong}`, fontSize: 14, fontWeight: 600 }}>
               <span style={{ color: K.text }}>Total fees (excl. CGT)</span>

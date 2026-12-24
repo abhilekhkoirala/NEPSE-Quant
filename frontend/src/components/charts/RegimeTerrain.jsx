@@ -32,13 +32,19 @@ function RegimeTerrain({ result }) {
   const nearestHomo = homo.reduce((best, p) => (best == null || Math.abs(p.eps - eps) < Math.abs(best.eps - eps)) ? p : best, null) || { β1: 0 };
   const wByTicker = useMemo(() => Object.fromEntries(result.signalData.map(d => [d.ticker, d.weight])), [result.signalData]);
   const maxAbsW = Math.max(...result.signalData.map(d => Math.abs(d.weight)), 1e-6);
-  const edges = useMemo(() => {
+  const MAX_RENDERED_EDGES = 450;
+  const { visibleEdges, totalEdgeCount } = useMemo(() => {
     const es = [];
     for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
       const d = Math.sqrt(Math.max(0, 2 * (1 - result.corr[i * n + j])));
       if (d <= eps) es.push([i, j, d]);
     }
-    return es;
+    const total = es.length;
+    if (es.length > MAX_RENDERED_EDGES) {
+      es.sort((a, b) => a[2] - b[2]);
+      es.length = MAX_RENDERED_EDGES;
+    }
+    return { visibleEdges: es, totalEdgeCount: total };
   }, [result.corr, n, eps]);
   const bands = [0.14, 0.30, 0.48, 0.68];
   const opacities = [0.05, 0.11, 0.19, 0.29, 0.42];
@@ -75,7 +81,7 @@ function RegimeTerrain({ result }) {
       <line x1={PAD} y1={PAD + innerH / 2} x2={PAD + innerW} y2={PAD + innerH / 2} stroke={K.border} strokeOpacity={0.5} strokeWidth={1} strokeDasharray="2 3" />
       <rect x={PAD} y={PAD} width={innerW} height={innerH} fill="none" stroke={K.border} strokeWidth={1} />
 
-      {edges.map(([i, j, d], k) => {
+      {visibleEdges.map(([i, j, d], k) => {
         const strength = eps > 0 ? Math.max(0, 1 - d / eps) : 0;
         const op = 0.04 + strength * 0.22;
         return <line key={k} x1={PAD + points[i].x * innerW} y1={PAD + points[i].y * innerH} x2={PAD + points[j].x * innerW} y2={PAD + points[j].y * innerH} stroke={K.textSecondary} strokeOpacity={op} strokeWidth={0.75} />;
@@ -107,7 +113,7 @@ function RegimeTerrain({ result }) {
       <div style={{ fontSize: 11, color: K.textMuted }}>ε <span style={{ fontFamily: K.fontMono, color: K.text, marginLeft: 4 }}>{eps.toFixed(2)}</span></div>
       <div style={{ fontSize: 11, color: K.textMuted }}>β1 <span style={{ fontFamily: K.fontMono, color: K.text, marginLeft: 4 }}>{nearestHomo.β1 ?? "—"}</span></div>
       <div style={{ fontSize: 11, color: K.textMuted }}>avg ρ <span style={{ fontFamily: K.fontMono, color: K.text, marginLeft: 4 }}>{last.avgCorr != null ? last.avgCorr.toFixed(2) : "—"}</span></div>
-      <div style={{ fontSize: 11, color: K.textMuted }}>{n}n / {edges.length}e</div>
+      <div style={{ fontSize: 11, color: K.textMuted }}>{n}n / {totalEdgeCount}e</div>
     </div>
   </Panel>);
 }

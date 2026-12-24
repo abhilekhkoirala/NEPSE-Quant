@@ -78,18 +78,18 @@ _POS = {
     "surge","rally","gain","profit","dividend","bonus","growth","record",
     "bullish","rise","soar","increase","expand","upgrade","buyback",
     "strong","beat","recover","ipo","fpo","listing","allotment","approved",
-    "cut","reduce","lower","ease","surplus","inflow","remittance","stable",
-    "reform","invest","development","infrastructure","export","surplus",
+    "ease","surplus","inflow","remittance","stable",
+    "reform","invest","development","infrastructure","export",
 }
-# Market-specific negative signals — NRB/political terms now weighted negatively
+# Market-specific negative signals — NRB/political terms weighted negatively
 _NEG = {
     "fall","drop","loss","decline","bearish","crash","default","suspend",
     "halt","delist","probe","fraud","risk","penalty","fine","miss","warn",
-    "debt","violation","action","tighten","hike","raise","inflation","deficit",
+    "debt","violation","action","tighten","hike","inflation","deficit",
     "instability","crisis","protest","strike","ban","restrict","shortage",
     "sanction","corruption","scandal","arrest","raid","seized","laundering",
-    "political","coalition","collapse","dissolved","deadlock","dispute",
-    "flood","earthquake","disaster","outage","shortage","smuggling",
+    "collapse","dissolved","deadlock","dispute",
+    "flood","earthquake","disaster","outage","smuggling",
 }
 
 def sentiment_hint(text: str) -> str:
@@ -99,104 +99,99 @@ def sentiment_hint(text: str) -> str:
 
 
 # ── Company name → ticker lookup ──────────────────────────────────────────
-# Many NEPSE articles use company full names rather than ticker symbols.
-# This table maps common name variants (lowercase) → ticker symbol.
+# Fallback aliases for common short names / abbreviations; automatically
+# augmented at runtime from nepse_sectors.csv so new listings and post-merger
+# names are always tagged without manual updates.
 COMPANY_NAME_MAP = {
-    # Banks
     "nabil bank": "NABIL",
-    "nepal investment bank": "NIB",
+    "nepal investment mega bank": "NIMB",
     "standard chartered bank": "SCB",
     "himalayan bank": "HBL",
     "nepal bank": "NBL",
-    "rastriya banijya bank": "RBB",
     "agriculture development bank": "ADBL",
     "global ime bank": "GBIME",
     "kumari bank": "KBL",
     "machhapuchchhre bank": "MBL",
     "siddhartha bank": "SBL",
-    "citizens bank": "CBL",
+    "citizens bank": "CZBIL",
     "prime commercial bank": "PCBL",
     "prabhu bank": "PRVU",
-    "sunrise bank": "SRBL",
-    "ncc bank": "NCC",
     "laxmi sunrise bank": "LSL",
     "sanima bank": "SANIMA",
     "nic asia bank": "NICA",
     "nmb bank": "NMB",
     "everest bank": "EBL",
     "nepal sbi bank": "SBI",
-    "bank of kathmandu": "BOKL",
-    "civil bank": "CCBL",
     "muktinath bikas bank": "MNBBL",
     "miteri development bank": "MDBL",
     "garima bikas bank": "GBBL",
     "shine resunga": "SHINE",
-    # Finance companies
     "nepal finance": "NFS",
     "multipurpose finance": "MFIL",
     "goodwill finance": "GUFL",
-    "gfcl": "GFCL",
     "nirdhan utthan": "NUBL",
-    "nmb microfinance": "NMBMF",
-    # Hydro
     "upper tamakoshi": "UPPER",
-    "shpc": "SHPC",
     "chilime": "CHCL",
-    "nepal electricity": "NEA",
     "api power": "API",
-    "ridi hydropower": "RIDI",
-    "himal hydro": "HDHPC",
+    "ridi power": "RIDI",
     "sanima mai": "SMHL",
     "ngadi": "NGPL",
-    "nhpc": "NHPC",
-    "upper bheri": "UBSL",
-    "akpl": "AKPL",
-    "bpcl": "BPCL",
-    "sshl": "SSHL",
-    "kpcl": "KPCL",
-    "srhl": "SRHL",
-    # Insurance
     "life insurance corporation": "LICN",
-    "nepal life": "NLICL",
+    "nepal life": "NLIC",
+    "national life": "NLICL",
     "shikhar insurance": "SICL",
-    "national life": "NLIC",
-    "himalayan general": "HGI",
-    "salapa": "SRLI",
-    "reliance": "RNLI",
-    "sagarmatha": "SIL",
-    "prudential": "PIC",
-    "premier insurance": "PPI",
-    "ajod insurance": "AIL",
-    "united insurance": "UNL",
-    "lumbini general": "LIC",
     "neco insurance": "NICL",
-    # Telecom / Other
-    "nepal telecom": "NTEL",
-    "ncell": "NCELL",
-    "doorsanchar": "NTEL",
-    "nim": "NICLBSL",
+    "nepal telecom": "NTC",
     "citizen investment": "CIT",
     "nepal infrastructure": "NIFRA",
     "bottlers nepal": "BNL",
     "unilever nepal": "UNL",
     "soaltee": "SHL",
     "himalayan distillery": "HDL",
-    "nepal herbs": "NHE",
-    "nimb": "NIMB",
-    "czbil": "CZBIL",
 }
 
-def tag_tickers(text: str, tickers: "set[str]") -> "list[str]":
+_CORP_SUFFIX_RE = re.compile(
+    r"\b(?:limited|ltd\.?|company|co\.?|bittiya\s+sanstha|laghubitta\s+bittiya\s+sanstha)\b",
+    re.IGNORECASE,
+)
+
+def build_company_name_map(tickers: "set[str]") -> "dict[str, str]":
+    """Auto-build company name -> ticker mapping from nepse_sectors.csv merged with curated aliases."""
+    mapping = dict(COMPANY_NAME_MAP)
+    try:
+        with open("nepse_sectors.csv", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                sym = (row.get("symbol") or "").strip().upper()
+                name = (row.get("name") or "").strip()
+                if not sym or not name or sym not in tickers:
+                    continue
+                clean_full = re.sub(r"\s+", " ", name.lower()).strip()
+                short = re.sub(r"\s+", " ", _CORP_SUFFIX_RE.sub("", clean_full)).strip(" ,.-")
+                if len(clean_full) >= 6:
+                    mapping[clean_full] = sym
+                if len(short) >= 6:
+                    mapping[short] = sym
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"  Warning building dynamic company map: {e}")
+    return mapping
+
+_DYNAMIC_NAME_MAP: "dict[str, str]" = dict(COMPANY_NAME_MAP)
+
+def tag_tickers(text: str, tickers: "set[str]", name_map: "dict[str, str] | None" = None) -> "list[str]":
     upper = text.upper()
     lower = text.lower()
     found = set()
-    # 1. Direct ticker symbol match (existing approach)
+    # 1. Direct ticker symbol match (word-bounded)
     for t in tickers:
-        if re.search(r"\b" + re.escape(t) + r"\b", upper):
+        if len(t) >= 2 and re.search(r"\b" + re.escape(t) + r"\b", upper):
             found.add(t)
-    # 2. Full company name match
-    for name, ticker in COMPANY_NAME_MAP.items():
-        if name in lower and ticker in tickers:
+    # 2. Company name match (word-bounded to avoid substring false positives like "nim" in "minimum")
+    active_map = name_map if name_map is not None else _DYNAMIC_NAME_MAP
+    for name, ticker in active_map.items():
+        if ticker in tickers and re.search(r"\b" + re.escape(name) + r"\b", lower):
             found.add(ticker)
     return sorted(found)
 
@@ -466,11 +461,7 @@ def scrape_nrb_press_releases(tickers: "set[str]", seen_titles: "set[str]") -> "
         date_pattern = re.compile(r'<time[^>]+datetime=["\'](\d{4}-\d{2}-\d{2})')
 
         count = 0
-        # Find all dates in document order to match with articles
-        all_dates = date_pattern.findall(html)
-        date_idx = 0
-
-        for i, m in enumerate(pattern.finditer(html)):
+        for m in pattern.finditer(html):
             link      = m.group(1)
             raw_title = m.group(2)
 
@@ -484,7 +475,9 @@ def scrape_nrb_press_releases(tickers: "set[str]", seen_titles: "set[str]") -> "
                 continue
             seen_titles.add(key)
 
-            pub_date = all_dates[i] if i < len(all_dates) else ""
+            context = html[max(0, m.start() - 350):m.end() + 350]
+            dm = date_pattern.search(context) or re.search(r"(\d{4}-\d{2}-\d{2})", context)
+            pub_date = dm.group(1) if dm else ""
 
             items.append({
                 "title":             title,
@@ -510,13 +503,15 @@ def scrape_nrb_press_releases(tickers: "set[str]", seen_titles: "set[str]") -> "
 
 # ── Main ───────────────────────────────────────────────────────────────────
 def main():
+    global _DYNAMIC_NAME_MAP
     print("=" * 60)
     print("  NEPSE News Scraper  v2.0")
     print(f"  Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 60)
 
     tickers = load_tickers()
-    print(f"  Ticker universe: {len(tickers)} symbols\n")
+    _DYNAMIC_NAME_MAP = build_company_name_map(tickers)
+    print(f"  Ticker universe: {len(tickers)} symbols ({len(_DYNAMIC_NAME_MAP)} name aliases)\n")
 
     # Global dedup set — shared across ALL sources so cross-source duplicates
     # are eliminated before they reach the JSON.

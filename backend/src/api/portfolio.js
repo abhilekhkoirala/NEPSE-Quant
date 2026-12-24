@@ -47,16 +47,24 @@ router.post("/upload", (req, res) => {
 });
 
 // GET /api/portfolio/optimal-holdings
-router.get("/optimal-holdings", (req, res) => {
-  try { res.json(getOptimalHoldings()); }
+router.get("/optimal-holdings", asyncRoute(async (req, res) => {
+  try { res.json(await getOptimalHoldings()); }
   catch (err) { if (!handlePipelineError(err, res)) throw err; }
-});
+}));
+
+const VALID_RISK_MODES = new Set(["conservative", "balanced", "aggressive"]);
 
 // POST /api/portfolio/cash-allocation — body: { cash, topN?, riskMode? }
 router.post("/cash-allocation", (req, res) => {
   const { cash, topN, riskMode } = req.body || {};
-  if (typeof cash !== "number" || !(cash > 0)) {
+  if (typeof cash !== "number" || !Number.isFinite(cash) || !(cash > 0)) {
     return sendError(res, 400, "BAD_REQUEST", "Body must include a positive numeric `cash` amount.");
+  }
+  if (topN !== undefined && (typeof topN !== "number" || !Number.isFinite(topN) || topN < 1 || topN > 50)) {
+    return sendError(res, 400, "BAD_REQUEST", "`topN` must be a number between 1 and 50.");
+  }
+  if (riskMode !== undefined && !VALID_RISK_MODES.has(riskMode)) {
+    return sendError(res, 400, "BAD_REQUEST", "`riskMode` must be one of: conservative, balanced, aggressive.");
   }
   try { res.json(getCashAllocation({ cash, topN, riskMode })); }
   catch (err) { if (!handlePipelineError(err, res)) throw err; }

@@ -51,14 +51,11 @@ HEADERS = {
     "Connection":      "keep-alive",
 }
 
-# ── NepseAlpha cookies (refresh every ~7 days) ────────────────────────────────
-# HOW TO REFRESH:
-#   1. Open Chrome → https://nepsealpha.com/investment-calandar/ipo
-#   2. F12 → Application → Cookies → https://nepsealpha.com
-#   3. Copy cf_clearance  → CF_CLEARANCE
-#      Copy nepsealpha_session → NA_SESSION
-CF_CLEARANCE = "COMPApFh80kMwNDYJVd4l3a2cMU02Sfs73350Cov1zQ-1785067986-1.2.1.1-_dW4OfjcUvTIOs5XEYKL8gtKWT4NSSBS2jQDPhep4WjAfmJVcp7QoGf0yZj39YA1MS7XsNN_CI9dj7Ap62ziOVbJilLp_YmBqHRNxpejA0rjUVuCHB2H09FG8BF_Ug_NzQt.1dGppP48xQfVMstfsNCPfxTKpK_Mhvq8d4f_TYrIZ5FE47EuvkZCRgMFpvLhID8t20Enz6FoLgzFZLsrGkkBpwkOZWeMz6PMRiaawAiDetB9xAOAxnmQhlz8QXWe2Tp_QTd7.ObQHAr8HgQxCNCqiHjncKQeRXuPW8oT5iY7AyILwQfzSrlMuHhUXJWCRnqwpK5XUsdPBJW43mNhY_KmZAt5q1r16sJ6pppuPm4"
-NA_SESSION   = "eyJpdiI6Ikgwdzh6dG5uZUNVTkdwRlVXVG1Eb1E9PSIsInZhbHVlIjoiUEJGTFpndmFPSFVCUzFEVU9xREQ0Zi9vaDFVYyt0eFhRZW9IZ1R2bEYwaGNtMDRzVDhKRWw4TUJsMnl3MjBjZ0xlRzY2MHFabTdZbkphdVFOd1RyUEl0Nk5KMGhTS094dDBWaGdPSzlCRnZaSFZKc1FlQ3BxN0ZHQXIvVlN0ZFQiLCJtYWMiOiJmMzFhZGI4OGI0M2FlNTJhNjU5MzdhMmY2OTQ1Yjk0MGEyNWIzMjdhN2Q5Nzc3OGQzNzg3MzlmOGEyMWUzNDgyIiwidGFnIjoiIn0%3D"
+# ── NepseAlpha cookies (optional; set via environment variables, never commit) ─
+#   NEPSEALPHA_CF_CLEARANCE=<cf_clearance cookie>
+#   NEPSEALPHA_SESSION=<nepsealpha_session cookie>
+CF_CLEARANCE = os.environ.get("NEPSEALPHA_CF_CLEARANCE", "").strip()
+NA_SESSION   = os.environ.get("NEPSEALPHA_SESSION", "").strip()
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -289,7 +286,7 @@ def _parse_na_rows(rows: list, seen: "set[str]") -> "list[dict]":
 
         open_d  = norm_date(_pick(row, _NA_OPEN))
         close_d = norm_date(_pick(row, _NA_CLOSE))
-        status  = _pick(row, _NA_STATUS)
+        status  = clean(_pick(row, _NA_STATUS))
 
         type_m   = re.search(r"\((Public|Local|Nepalese Working Abroad|NRN)\)", company, re.I)
         ipo_type = type_m.group(1) if type_m else "IPO"
@@ -336,21 +333,14 @@ def scrape_nepsealpha(session: requests.Session, seen: "set[str]") -> "list[dict
             )
         )
 
-        # Inject saved cookies so Cloudflare accepts us
-        context.add_cookies([
-            {
-                "name":   "cf_clearance",
-                "value":  CF_CLEARANCE,
-                "domain": "nepsealpha.com",
-                "path":   "/",
-            },
-            {
-                "name":   "nepsealpha_session",
-                "value":  NA_SESSION,
-                "domain": "nepsealpha.com",
-                "path":   "/",
-            },
-        ])
+        # Inject cookies only when explicitly configured via env vars
+        cookies = []
+        if CF_CLEARANCE:
+            cookies.append({"name": "cf_clearance", "value": CF_CLEARANCE, "domain": "nepsealpha.com", "path": "/"})
+        if NA_SESSION:
+            cookies.append({"name": "nepsealpha_session", "value": NA_SESSION, "domain": "nepsealpha.com", "path": "/"})
+        if cookies:
+            context.add_cookies(cookies)
 
         page = context.new_page()
 
@@ -472,8 +462,9 @@ def bs_to_ad(bs_date_str: str) -> str:
         return bs_date_str
 
     ad_month, month_start_day = _BS_MONTH_TO_AD_MONTH[bs_month]
-    # BS year 2082 corresponds to AD 2025/2026
-    ad_year = bs_year - 57 if bs_month >= 10 else bs_year - 56
+    # BS 2082 Baisakh (month 1) = Apr 2025 (bs_year - 57);
+    # BS 2082 Magh (month 10)   = Jan 2026 (bs_year - 56).
+    ad_year = bs_year - 56 if bs_month >= 10 else bs_year - 57
 
     # Approximate AD day: offset from the BS month's start day in AD calendar
     ad_day = month_start_day + (bs_day - 1)

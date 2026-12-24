@@ -40,15 +40,24 @@ router.get("/", (req, res) => {
 // never runs. (Same class of bug as ipos.js — caught by the end-to-end
 // HTTP test, not by any syntax-level check.)
 
-// POST /api/stocks/refresh — manual scrape trigger (was POST /api/scrape).
+// POST /api/stocks/refresh — manual scrape trigger.
+// Supports { background: true } (returns 202 Accepted immediately and lets
+// clients poll GET /api/stocks/refresh-status) so 15-minute full-universe
+// scrapes do not hit reverse-proxy or browser HTTP timeouts.
 router.post("/refresh", asyncRoute(async (req, res) => {
-  try {
-    await runScraper();
-    res.json({ ok: true });
-  } catch (err) {
-    if (err.message === "already_running") return sendError(res, 409, "ALREADY_RUNNING", "Scraper is already running, please wait.");
-    throw err;
+  if (isScraperRunning()) {
+    return sendError(res, 409, "ALREADY_RUNNING", "Scraper is already running, please wait.");
   }
+  const background = req.body?.background === true || req.query.background === "true";
+  if (background) {
+    runScraper().catch(err => console.error("[stocks/refresh] Background scrape failed:", err.message));
+    return res.status(202).json({ ok: true, status: "started" });
+  }
+  const status = await runScraper();
+  if (status === "already_running") {
+    return sendError(res, 409, "ALREADY_RUNNING", "Scraper is already running, please wait.");
+  }
+  res.json({ ok: true });
 }));
 
 // GET /api/stocks/refresh-status — was GET /api/scrape-status.

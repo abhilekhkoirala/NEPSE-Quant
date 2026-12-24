@@ -8,15 +8,48 @@ import { ask } from "../services/geminiService.js";
 
 const router = Router();
 
+const MAX_HISTORY_ITEMS = 30;
+const MAX_MSG_CHARS = 4000;
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX_REQ = 20;
+const _rateHits = new Map();
+
+function checkRateLimit(key) {
+  const now = Date.now();
+  const hits = (_rateHits.get(key) || []).filter(ts => now - ts < RATE_WINDOW_MS);
+  if (hits.length >= RATE_MAX_REQ) {
+    _rateHits.set(key, hits);
+    return false;
+  }
+  hits.push(now);
+  _rateHits.set(key, hits);
+  return true;
+}
+
 // POST /api/ai/analyze — body: { history: [{role:"user"|"assistant", content}, ...] }
-// Returns the assistant's reply text; the frontend appends it to its own
-// displayed history (same pattern as the original AIAnalysis component).
 router.post("/analyze", asyncRoute(async (req, res) => {
+  const clientKey = req.ip || "local";
+  if (!checkRateLimit(clientKey)) {
+    return sendError(res, 429, "RATE_LIMITED", "Too many AI requests — please wait a minute and try again.");
+  }
   const history = req.body?.history;
   if (!Array.isArray(history) || history.length === 0) {
     return sendError(res, 400, "BAD_REQUEST", "Body must include a non-empty `history` array.");
   }
-  const reply = await ask(history);
+  if (history.length > MAX_HISTORY_ITEMS) {
+    return sendError(res, 400, "BAD_REQUEST", `Chat history exceeds limit of ${MAX_HISTORY_ITEMS} messages.`);
+  }
+  const cleanHistory = [];
+  for (const m of history) {
+    if (!m || typeof m !== "object" || !["user", "assistant"].includes(m.role)) {
+      return sendError(res, 400, "BAD_REQUEST", "Each history entry must have role 'user' or 'assistant'.");
+    }
+    if (typeof m.content !== "string" || !m.content.trim()) {
+      return sendError(res, 400, "BAD_REQUEST", "Each history entry must include non-empty string `content`.");
+    }
+    cleanHistory.push({ role: m.role, content: m.content.trim().slice(0, MAX_MSG_CHARS) });
+  }
+  const reply = await ask(cleanHistory);
   res.json({ role: "assistant", content: reply });
 }));
 
