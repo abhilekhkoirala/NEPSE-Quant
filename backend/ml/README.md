@@ -1,53 +1,78 @@
-# Inkling-2 Hybrid Intelligence & SFT/GRPO Training Pipeline
+# Inkling-2 Hybrid Intelligence & Colab SFT/GRPO Pipeline
 
-This folder implements the **Stage 1 (Unstructured Document & Event Intelligence)** layer of NEPSE-Quant's two-stage hybrid architecture:
-
-1. **Scrape & archive** raw point-in-time NEPSE corporate notices & official NRB Monetary Policy PDFs (`../scrapers/scrape_filings.py`).
-2. **Extract structured point-in-time features** (`extract_features.py`) using **Inkling 2** via an OpenAI-compatible client (`inkling_client.py`) — falling back cleanly to a deterministic Nepali/English parser when no LLM endpoint is configured.
-3. **Feed live-only features** into the disciplined quant engine (`../src/quant/filingsOverlay.js`) — **strictly isolated from historical `walkForward()` to guarantee zero lookahead bias**.
-4. **Build SFT & Verifiable GRPO datasets** (`sft_grpo_pipeline.py`) from the accumulated point-in-time archive (`filings_history/`, `filing_features_history/`, `fundamentals_history/`).
+This folder implements **Brain 2 (Unstructured Document & Event Intelligence)** for NEPSE-Quant, ready to run on **Google Colab (`A100` / `H100` / `L4`)**, **Gemini API** (teacher worksheet generation), **local Ollama/LM Studio**, or **offline deterministic mode**.
 
 ---
 
-## Running Inkling-2 Extraction
+## Files Overview
 
-### Option A — Local Inkling 2 Mini (Requires ≥ 24–32 GB RAM / VRAM)
-```bash
-ollama pull inkling-2-mini
-export INKLING_BASE_URL=http://localhost:11434/v1
-export INKLING_MODEL=inkling-2-mini
-cd backend/data
-python3 ../scrapers/scrape_filings.py
-python3 ../ml/extract_features.py
-```
-
-### Option B — Cloud Inkling 2 Small (Any Laptop, 0 GPU Needed)
-Point to Thinking Machines Tinker, NVIDIA NIM, or any OpenAI-compatible host:
-```bash
-export INKLING_BASE_URL=https://integrate.api.nvidia.com/v1
-export INKLING_MODEL=thinkingmachines/inkling-2-small
-export INKLING_API_KEY="your_api_key"
-cd backend/data
-python3 ../scrapers/scrape_filings.py
-python3 ../ml/extract_features.py
-```
-
-### Option C — Offline Deterministic Mode (Default)
-Leave `INKLING_BASE_URL` unset. `extract_features.py` runs the built-in English + Devanagari Nepali parser over NRB PDFs and Merolagani announcements, producing the exact same JSON schema.
+| File | Purpose | Recommended Hardware |
+| :--- | :--- | :--- |
+| `../scrapers/scrape_filings.py` | Scrapes official NRB Monetary Policy PDFs & Merolagani announcements + point-in-time archive | Local CPU |
+| `inkling_client.py` | OpenAI-compatible client (local Inkling 2 Mini or cloud Inkling 2 Small via NVIDIA NIM / Tinker) | Local / Cloud API |
+| `extract_features.py` | Extracts structured `nrbMacro` + `bySymbol` corporate catalysts (falls back to deterministic Nepali/English parser when offline) | Local CPU or API |
+| `sft_grpo_pipeline.py` | Builds ChatML SFT JSONL + anonymized verifiable GRPO dilution-math prompts + deterministic reward verifiers | Local CPU |
+| `generate_gold_sft.py` | Uses **Gemini (`gemini-helium`)** with native PDF reading + strict JSON schema + citation grounding checks to draft gold SFT worksheets | Local CPU + `GEMINI_API_KEY` |
+| `train_sft_colab.py` | 4-bit NF4 QLoRA SFT trainer for `thinkingmachines/Inkling-2-Mini` (`26.4B` MoE) with `--dry-run` & Google Drive checkpointing | Colab `--gpu A100` / `--gpu H100` |
+| `train_grpo_colab.py` | Calculator-graded GRPO trainer (`trl.GRPOTrainer`) using exact dilution math, schema & grounding rewards | Colab `--gpu A100` (80 GB) / `--gpu H100` |
+| `colab_run_daily_inference.py` | Unattended daily batch Inkling-2-Mini extraction with LoRA adapter + Drive sync (exits cleanly for auto-teardown, `< 1 CU/day`) | Colab `--gpu L4` via `colab run` |
 
 ---
 
-## Building SFT & Verifiable GRPO Datasets
+## Step-by-Step Colab CLI + Gemini Workflow
 
+### 1. Generate Gold SFT Worksheets Using Gemini API (Local CPU — Pennies)
 ```bash
+pip install -U google-genai pypdf requests beautifulsoup4
+export GEMINI_API_KEY="your_gemini_key"
+
 cd backend/data
+python3 ../scrapers/scrape_filings.py
 python3 ../ml/sft_grpo_pipeline.py --self-test --build-datasets
+
+# Smoke test 1 NRB PDF + 3 notices first (~$0.01):
+python3 ../ml/generate_gold_sft.py --dry-run
+
+# Generate full gold SFT set:
+python3 ../ml/generate_gold_sft.py --max-notices 200
 ```
 
-This generates:
-- `backend/data/ml_datasets/nepse_sft.jsonl`: ChatML examples for LoRA/QLoRA SFT of **Inkling 2 Mini** (Unsloth / Tinker) on Nepali financial notices & NRB PDFs.
-- `backend/data/ml_datasets/nepse_grpo_prompts.jsonl`: Anonymized, verifiable prompts for GRPO using programmatic reward functions in `sft_grpo_pipeline.py`:
-  - `reward_json_schema` — strict JSON validity & required keys
-  - `reward_dilution_math` — exact post-bonus / post-right-share adjusted price, EPS, BVPS, and P/E
-  - `reward_citation_grounding` — verbatim grounding check (penalizes hallucinated rates/percentages)
-  - `reward_fundamental_brier` — proper Brier score for out-of-time fundamental event calibration
+### 2. SFT Fine-Tuning of `Inkling-2-Mini` on Colab (`--gpu A100`)
+Install Colab dependencies inside your Colab session (`pip install -q torch transformers peft trl bitsandbytes datasets accelerate`), mount Google Drive (`colab drivemount`), and **always run `--dry-run` first**:
+```bash
+# 5-example, 1-step dry run (< 0.5 CU) to verify VRAM & Drive checkpointing
+colab run --gpu A100 "python3 backend/ml/train_sft_colab.py \
+  --dataset backend/data/ml_datasets/nepse_sft_gold.jsonl \
+  --output-dir /content/drive/MyDrive/nepse-inkling2/sft-adapter \
+  --dry-run"
+
+# Full 3-epoch QLoRA SFT (~5–15 CU)
+colab run --gpu A100 "python3 backend/ml/train_sft_colab.py \
+  --dataset backend/data/ml_datasets/nepse_sft_gold.jsonl \
+  --output-dir /content/drive/MyDrive/nepse-inkling2/sft-adapter \
+  --epochs 3"
+```
+
+### 3. Calculator-Graded GRPO on Colab (`--gpu A100` 80 GB or `--gpu H100`)
+```bash
+# 5-prompt, 1-step dry run first
+colab run --gpu A100 "python3 backend/ml/train_grpo_colab.py \
+  --adapter-dir /content/drive/MyDrive/nepse-inkling2/sft-adapter/final \
+  --dataset backend/data/ml_datasets/nepse_grpo_prompts.jsonl \
+  --output-dir /content/drive/MyDrive/nepse-inkling2/grpo-adapter \
+  --dry-run"
+
+# Focused 200-step GRPO run (~15–40 CU)
+colab run --gpu A100 "python3 backend/ml/train_grpo_colab.py \
+  --adapter-dir /content/drive/MyDrive/nepse-inkling2/sft-adapter/final \
+  --dataset backend/data/ml_datasets/nepse_grpo_prompts.jsonl \
+  --output-dir /content/drive/MyDrive/nepse-inkling2/grpo-adapter \
+  --max-steps 200 --num-generations 4 --max-completion-len 512"
+```
+
+### 4. Daily Unattended Inference on Colab (`--gpu L4`, `< 1 CU/day`)
+```bash
+colab run --gpu L4 "python3 backend/ml/colab_run_daily_inference.py \
+  --adapter-dir /content/drive/MyDrive/nepse-inkling2/grpo-adapter/final \
+  --drive-out /content/drive/MyDrive/nepse-inkling2/latest_filing_features.json"
+```
