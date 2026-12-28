@@ -59,7 +59,7 @@ function topoFeatures(C) {
 // Crisis/stress detection uses a SCORING approach (0-4 points) rather than AND/OR logic,
 // so partial signals still register and no single feature dominates.
 
-async function rollingRegime(rets, win=180, step=20) {
+async function rollingRegime(rets, win=180, step=20, dates=null) {
   const nD = rets[0]?.length || 0;
   // Pre-compute equal-weight market returns across active (listed) tickers only
   const mRets = Array.from({ length: nD }, (_, t) => {
@@ -73,7 +73,7 @@ async function rollingRegime(rets, win=180, step=20) {
 
   const features = [];
   for (let t = win; t < nD; t += step) {
-    const C = corrMatEWMA(rets, t - win, t, EWMA_LAMBDA);
+    const C = corrMatEWMA(rets, t - win, t, EWMA_LAMBDA, dates);
     const topo = topoFeatures(C);
     // Realised total vol (for display) + downside semivariance vol (for risk gating)
     const volSlice = mRets.slice(Math.max(0, t - 20), t);

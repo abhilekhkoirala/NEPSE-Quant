@@ -412,9 +412,23 @@ def main():
     model.save_pretrained(final_dir)
     tokenizer.save_pretrained(final_dir)
 
-    # C1: During dry run, generate 1 live reply and require valid JSON output!
+    # S7: Always print peak training+eval VRAM BEFORE live generation so a reply check failure never hides memory metrics!
+    peak_train_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
+    pct_train_vram = (peak_train_gb / max(1e-6, vram_gb)) * 100.0
+    print(
+        f"Training+Eval Peak VRAM: {peak_train_gb:.2f} GB / {vram_gb:.1f} GB ({pct_train_vram:.1f}%) "
+        f"| LoRA adapter saved -> {final_dir}"
+    )
+    if args.dry_run and pct_train_vram > 90.0:
+        print(
+            f"ERROR: Dry-run peak VRAM ({pct_train_vram:.1f}%) exceeded 90% safety cap! "
+            "Reduce --max-seq-len or use --attention-only."
+        )
+        sys.exit(2)
+
+    # C1/S7: During dry run, generate 1 live reply (1024 tokens so thinking + JSON fit) and require valid JSON output!
     if args.dry_run:
-        print("\n[C1 Dry-Run Generation Check] Generating 1 live reply...")
+        print("\n[C1 Dry-Run Generation Check] Generating 1 live reply (max_new_tokens=1024)...")
         FastModel.for_inference(model)
         try:
             gen_prompt = tokenizer.apply_chat_template(
@@ -433,12 +447,12 @@ def main():
         with torch.no_grad():
             out_ids = model.generate(
                 **inputs,
-                max_new_tokens=512,
+                max_new_tokens=1024,
                 do_sample=False,
                 pad_token_id=inner_tok.eos_token_id,
             )
         gen_text = inner_tok.decode(out_ids[0][inputs["input_ids"].shape[1] :], skip_special_tokens=False)
-        print(f"Dry-run generated reply:\n{gen_text[:500]}")
+        print(f"Dry-run generated reply:\n{gen_text[:800]}")
         parsed_gen = parse_json_object(gen_text)
         if not isinstance(parsed_gen, dict) or not parsed_gen:
             raise RuntimeError(f"C1 dry-run generation failed: reply did not parse as valid JSON! Output: {gen_text[:400]!r}")
@@ -446,7 +460,7 @@ def main():
 
     peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
     pct_vram = (peak_gb / max(1e-6, vram_gb)) * 100.0
-    print(f"Done! Peak VRAM: {peak_gb:.2f} GB / {vram_gb:.1f} GB ({pct_vram:.1f}%) | LoRA adapter saved -> {final_dir}")
+    print(f"Done! Final Peak VRAM: {peak_gb:.2f} GB / {vram_gb:.1f} GB ({pct_vram:.1f}%) | LoRA adapter saved -> {final_dir}")
     if args.dry_run and pct_vram > 90.0:
         print(f"ERROR: Dry-run peak VRAM ({pct_vram:.1f}%) exceeded 90% safety cap! Reduce --max-seq-len or use --attention-only.")
         sys.exit(2)

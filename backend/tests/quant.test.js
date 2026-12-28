@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { buildL, diffuse, corrMatEWMA } from "../src/quant/correlation.js";
-import { applyFilterMultipliers, fundamentalQualityOverlay } from "../src/quant/signals.js";
+import { applyFilterMultipliers, fundamentalQualityOverlay, ensembleSignal } from "../src/quant/signals.js";
 import { applyNewsSentimentOverlay } from "../src/quant/newsSentiment.js";
 import { rollingRegime, buildRegimeMap, regimeScale, computeTrendGate } from "../src/quant/regime.js";
 import { buildWeights, buildTopNWeights } from "../src/quant/portfolioWeights.js";
@@ -377,4 +377,66 @@ test("M4 & C9 walkForward charges CGT on profitable sells and period-table txCos
   );
   assert.ok(out.m.cgtDrag > 0, `C9: profitable sells must incur positive CGT drag (got ${out.m.cgtDrag}%)`);
   assert.ok(typeof out.survivorshipBiasWarning === "string" && out.survivorshipBiasWarning.includes("survivorship"));
+});
+
+test("S2 comma-formatted portfolio CSV numbers (WACC, quantity, holding days) parse accurately for CGT", () => {
+  const csv = [
+    "Scrip,Current Balance,WACC,Holding Days",
+    'NABIL,"1,000","1,200.50","1,400"',
+    'NICA,"100","1,200.50","400"',
+  ].join("\n");
+  const parsed = setPortfolioFromCSV(csv);
+  assert.equal(parsed[0].quantity, 1000);
+  assert.equal(parsed[0].wacc, 1200.5);
+  assert.equal(parsed[0].holdingDays, 1400);
+  assert.equal(parsed[1].wacc, 1200.5);
+  assert.equal(parsed[1].holdingDays, 400);
+
+  // 100 shares bought at 1,200.50, sold at 1,300, held 400 days -> profit 9,950 -> 3.75% CGT = ~373.13 (NOT ~4,871!)
+  const bridgeOut = buildBridgeTrades({
+    signalData: [{ ticker: "NICA", weight: 0.0, signal: -1.0, sector: "Commercial Bank" }],
+    tickers: ["NICA"],
+    lastPrices: [1300],
+    userPortfolio: [parsed[1]],
+  });
+  const cgt = bridgeOut.bridge[0].costData.cgt;
+  assert.ok(Math.abs(cgt - 373.125) < 1.0, `Expected ~373.13 CGT for WACC 1,200.50, got ${cgt}`);
+});
+
+test("M2 corrMatEWMA, ensembleSignal, and rollingRegime propagate dates for post-2026-04-20 ±15% circuit threshold", async () => {
+  // Build 3 stocks over 35 days: normal days have negatively-correlated moves;
+  // day nD - 2 has a +12% jump (above 9.5% pre-2026-04-20 limit, below 13.5% post-2026-04-20 limit).
+  const nD = 35;
+  const jumpDay = nD - 2;
+  const rets = [
+    Array.from({ length: nD }, (_, t) => (t === jumpDay ? 0.12 : (t % 2 === 0 ? 0.01 : -0.01))),
+    Array.from({ length: nD }, (_, t) => (t === jumpDay ? 0.12 : (t % 2 === 0 ? -0.01 : 0.01))),
+    Array.from({ length: nD }, (_, t) => (t === jumpDay ? 0.12 : (t % 3 === 0 ? 0.015 : -0.008))),
+  ];
+  const preDates = Array.from({ length: nD + 1 }, (_, i) => new Date(Date.UTC(2026, 0, 1) + i * 86400000).toISOString().slice(0, 10));
+  const postDates = Array.from({ length: nD + 1 }, (_, i) => new Date(Date.UTC(2026, 4, 1) + i * 86400000).toISOString().slice(0, 10));
+
+  // Direct corrMatEWMA: post-2026-04-20 should NOT downweight the +12% day, producing higher positive corr[0,1]
+  const Cpre = corrMatEWMA(rets, 0, nD, 0.94, preDates);
+  const Cpost = corrMatEWMA(rets, 0, nD, 0.94, postDates);
+  assert.ok(
+    Cpost[1] > Cpre[1] + 0.05,
+    `M2: post-2026-04-20 corrMatEWMA must not downweight 12% move (pre=${Cpre[1].toFixed(4)}, post=${Cpost[1].toFixed(4)})`
+  );
+
+  // Caller 1: ensembleSignal propagates dates into corrMatEWMA
+  const sigPre = ensembleSignal(rets, nD, 0.15, 4, null, preDates);
+  const sigPost = ensembleSignal(rets, nD, 0.15, 4, null, postDates);
+  const maxSigDiff = Math.max(...sigPre.map((v, i) => Math.abs(v - sigPost[i])));
+  assert.ok(maxSigDiff > 1e-4, `M2: ensembleSignal must reflect dated correlation threshold (diff=${maxSigDiff})`);
+
+  // Caller 2: rollingRegime propagates dates into corrMatEWMA (step=1 hits t=nD-1 whose window includes jumpDay)
+  const regPre = await rollingRegime(rets, 25, 1, preDates);
+  const regPost = await rollingRegime(rets, 25, 1, postDates);
+  const lastPre = regPre[regPre.length - 1];
+  const lastPost = regPost[regPost.length - 1];
+  assert.ok(
+    lastPost.avgCorr > lastPre.avgCorr + 0.05,
+    `M2: rollingRegime must propagate dates (pre avgCorr=${lastPre.avgCorr.toFixed(4)}, post=${lastPost.avgCorr.toFixed(4)})`
+  );
 });

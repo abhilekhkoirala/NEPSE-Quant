@@ -356,7 +356,7 @@ async function walkForward(
       const lowVol = lowVolSignal(rets, te, sectors, nSectors);
       const near52w = near52wHighSignal(rets, te, 252);
       const sectorMom = sectorMomentumSignal(rets, sectors, nSectors, te, 60);
-      const topoSig = ensembleSignal(rets, te, dA, dS, corrCache);
+      const topoSig = ensembleSignal(rets, te, dA, dS, corrCache, dates);
       prevFactorSnap = { day: te, lowVol, near52w, sectorMom, topo: topoSig, activeMask: liquidMask };
 
       const [wLV, w52, wSM, wTopo] = factorWeights;

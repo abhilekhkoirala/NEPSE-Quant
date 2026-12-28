@@ -28,7 +28,7 @@ from datetime import datetime, timezone, timedelta
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from inkling_client import InklingClient
 
-PARSER_VERSION = 2  # Bump whenever extraction/label semantics change (R3)
+PARSER_VERSION = 3  # Bump whenever extraction/label semantics change (R3/S1)
 RAW_IN = "nepse_filings_raw.json"
 FEATURES_OUT = "nepse_filing_features.json"
 HISTORY_DIR = "filing_features_history"
@@ -69,8 +69,44 @@ Never invent figures not present in the notice."""
 _DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 
 _RATE_LABEL_RE = re.compile(
-    r"(?:\bpolicy\s+rate\b|\bbank\s+rate\b|\binter[\s-]*bank\s+rate\b|\bstanding\s+liquidity\b|"
-    r"\bdeposit\s+collection\b|\bcrr\b|\bslr\b|नीतिगत\s+दर|बैंक\s+दर|अन्तर[\s-]*बैंक\s+दर)",
+    r"(?:\bpolicy\s+rate\b|\binter[\s-]*bank(?:\s+interest)?\s+rate\b|\bbank\s+rate\b|\bstanding\s+liquidity\b|"
+    r"\bdeposit\s+collection\b|\bcrr\b|\bslr\b|नीतिगत\s+दर|अन्तर[\s-]*बैंक(?:\s+ब्याज)?\s+दर|बैंक\s+दर)",
+    re.IGNORECASE,
+)
+
+# S1: Boundary indicator labels used both to avoid joining separate table rows across newlines
+# and to truncate a label's search window before another rate/macro indicator begins.
+# NOTE: interbank patterns MUST precede bank rate patterns in alternation!
+_INDICATOR_LABEL_PATTERN = (
+    r"(?:\binter[\s-]*bank(?:\s+interest)?\s+rate\b|"
+    r"\bpolicy\s+rate\b|"
+    r"\bbank\s+rate\b|"
+    r"\bstanding\s+liquidity(?:\s+facility)?(?:\s+rate)?\b|"
+    r"\bslf\s+rate\b|"
+    r"\bdeposit\s+collection(?:\s+rate)?\b|"
+    r"\b(?:cash\s+reserve\s+ratio|crr)\b|"
+    r"\b(?:statutory\s+liquidity\s+ratio|slr)\b|"
+    r"\breverse\s+repo(?:\s+rate)?\b|"
+    r"\brepo\s+rate\b|"
+    r"\bbase\s+rate\b|"
+    r"\bweighted\s+average\s+(?:deposit|lending|interest)\s+rate\b|"
+    r"\b(?:cpi\s+|consumer\s+price\s+)?inflation(?:\s+rate)?\b|"
+    r"\b(?:gdp|economic|credit|broad\s+money)\s+growth(?:\s+rate)?\b|"
+    r"\binterest\s+rate\s+corridor\b|"
+    r"अन्तर[\s-]*बैंक(?:\s+ब्याज)?\s+दर|"
+    r"नीतिगत\s+दर|"
+    r"बैंक\s+दर|"
+    r"निक्षेप\s+संकलन\s+दर|"
+    r"स्थायी\s+तरलता(?:\s+सुविधा)?(?:\s+दर)?|"
+    r"अनिवार्य\s+नगद\s+मौज्दात|"
+    r"वैधानिक\s+तरलता\s+अनुपात|"
+    r"मुद्रास्फीति(?:\s+दर)?|"
+    r"आर्थिक\s+वृद्धि(?:\s+दर)?|"
+    r"ब्याजदर\s+करिडोर)"
+)
+_INDICATOR_LABEL_RE = re.compile(_INDICATOR_LABEL_PATTERN, re.IGNORECASE)
+_LINE_START_INDICATOR_RE = re.compile(
+    r"^\s*(?:[-•*]|\d+[.)])?\s*" + _INDICATOR_LABEL_PATTERN,
     re.IGNORECASE,
 )
 
@@ -97,21 +133,34 @@ def _norm_digits(text: str) -> str:
 
 
 def _normalize_rate_text(text: str) -> str:
-    """Normalize Devanagari digits, dashes, and wrapped single line breaks (R2)."""
+    """Normalize Devanagari digits, dashes, and wrapped single line breaks (R2/S1).
+
+    Joins a single line break ONLY when the next line does NOT begin with a new
+    rate or macro indicator label (so PDF wraps like 'नीतिगत दर\\n4.25%' join,
+    while table rows like 'Policy Rate\\nBank Rate 5.75%' stay separate).
+    """
     s = _norm_digits(text)
     s = re.sub(r"[\u2010-\u2015\u2212]", "-", s)
     s = s.replace("\r\n", "\n").replace("\r", "\n")
-    # Join wrapped single newlines inside a paragraph (PDF wrap: "नीतिगत दर\n4.25%")
-    # while preserving double-newline paragraph breaks.
-    s = re.sub(r"(?<!\n)\n(?!\n)", " ", s)
-    s = re.sub(r"[ \t]+", " ", s)
-    return s
+
+    lines = s.split("\n")
+    merged = []
+    for line in lines:
+        stripped = re.sub(r"[ \t]+", " ", line).strip()
+        if not stripped:
+            merged.append("")
+            continue
+        if merged and merged[-1] != "" and not _LINE_START_INDICATOR_RE.match(stripped):
+            merged[-1] = f"{merged[-1]} {stripped}"
+        else:
+            merged.append(stripped)
+    return "\n".join(merged)
 
 
 def select_nrb_excerpt(text: str, max_chars: int = NRB_EXCERPT_MAX_CHARS) -> str:
     """Rank sentences containing an explicit rate label + number FIRST (Tier 3),
     then margin/policy context sentences (Tier 2), then opening context (Tier 1),
-    preserving original document order within `max_chars` (R1).
+    preserving original document order within `max_chars` (R1/S6).
 
     Prevents long page-1 boilerplate mentioning 'inflation'/'liquidity' from
     crowding out policy/bank/interbank rate sentences on page 2+.
@@ -127,14 +176,22 @@ def select_nrb_excerpt(text: str, max_chars: int = NRB_EXCERPT_MAX_CHARS) -> str
         para = para.strip()
         if not para:
             continue
-        for sent in re.split(r"(?<=[।;])\s+|(?<!\d)\.\s+", para):
+        for sent in re.split(r"(?<=[।;])\s+|(?<!\d)\.\s+|\n+", para):
             sent = sent.strip()
             if not sent:
                 continue
-            # Cap oversized sentence chunks at 450 chars so multiple rate sentences always fit
+            # S6: Cap oversized chunks at 450 chars WITH 150-char overlap (stride=300)
+            # so a rate label and its value are never severed across a chunk boundary.
             if len(sent) > 450:
-                for i in range(0, len(sent), 450):
-                    units.append(sent[i : i + 450].strip())
+                stride = 300
+                i = 0
+                while i < len(sent):
+                    chunk = sent[i : i + 450].strip()
+                    if chunk:
+                        units.append(chunk)
+                    if i + 450 >= len(sent):
+                        break
+                    i += stride
             else:
                 units.append(sent)
 
@@ -185,36 +242,10 @@ def build_corp_user_prompt(tickers: list, notice_text: str, max_chars: int = 160
     return f"Tickers: {t_str}\nNotice: {(notice_text or '').strip()[:max_chars]}"
 
 
-def _extract_rate_value_with_span(segment: str) -> "tuple[float | None, int]":
-    """Extract a percentage rate and its end offset inside `segment` (R2).
-
-    Handles:
-      - 'from 5.0% to 4.5%' / '5.0 प्रतिशतबाट घटाई 4.5%' -> returns 4.5
-      - 'raised by 0.5 percentage points to 5.5 percent' -> ignores 0.5 delta, returns 5.5
-      - '4.25%' / '4.25 percent' / '4.25 प्रतिशत' / 'at 2.9' -> returns exact value & span end
-    """
-    # 1. Explicit delta + target: "by 0.5 percentage points to 5.5 percent" / "50 bps to 5.5%"
-    delta_to_re = re.compile(
-        r"\bby\s+\d+(?:\.\d+)?\s*(?:percentage\s+points?|basis\s+points?|bps|pp)\s*"
-        r"(?:to|at)\s*(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत)?",
-        re.IGNORECASE,
-    )
-    m_dt = delta_to_re.search(segment)
-    if m_dt:
-        return float(m_dt.group(1)), m_dt.end()
-
-    # 2. Explicit transition: "5.0% to 4.5%", "5.0 प्रतिशतबाट घटाई 4.5 प्रतिशत"
-    trans_re = re.compile(
-        r"(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत)?\s*"
-        r"(?:\bto\b|बाट\s*(?:घटाई|घटाइ|बढाई|बढाइ|कम\s*गरी|वृद्धि\s*गरी)?)\s*"
-        r"(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत)?",
-        re.IGNORECASE,
-    )
-    m_tr = trans_re.search(segment)
-    if m_tr:
-        return float(m_tr.group(2)), m_tr.end()
-
-    # 3. Mask out standalone "by X percentage points / bps" deltas so they aren't misread as rates (R2)
+def _mask_delta_phrases(segment: str) -> str:
+    """Replace English & Nepali percentage-point / basis-point delta phrases with
+    equal-length spaces BEFORE transition/rate matching so deltas like
+    'by 0.5 percentage points' or '०.५ प्रतिशत बिन्दुले' never get read as rates (R2/S1)."""
     masked = re.sub(
         r"\bby\s+\d+(?:\.\d+)?\s*(?:percentage\s+points?|basis\s+points?|bps|pp)\b",
         lambda m: " " * len(m.group(0)),
@@ -222,17 +253,42 @@ def _extract_rate_value_with_span(segment: str) -> "tuple[float | None, int]":
         flags=re.IGNORECASE,
     )
     masked = re.sub(
-        r"\d+(?:\.\d+)?\s*(?:प्रतिशत\s*बिन्दु|आधार\s*बिन्दु)(?:ले)?",
+        r"\d+(?:\.\d+)?\s*(?:प्रतिशत\s*बिन्दु|आधार\s*बिन्दु)(?:ले|मा)?",
         lambda m: " " * len(m.group(0)),
         masked,
     )
+    return masked
 
-    # 4. Single rate value with % / percent / प्रतिशत
+
+def _extract_rate_value_with_span(segment: str) -> "tuple[float | None, int]":
+    """Extract a percentage rate and its end offset inside `segment` (R2/S1).
+
+    Handles:
+      - 'from 5.0% to 4.5%' / '5.0 प्रतिशतबाट घटाई 4.5%' / '5.0 प्रतिशतबाट घटाएर 4.5%' -> 4.5
+      - '5.0 प्रतिशतबाट 0.5 प्रतिशत बिन्दुले घटाई 4.5 प्रतिशत' -> ignores 0.5 delta, returns 4.5
+      - 'raised by 0.5 percentage points to 5.5 percent' -> ignores 0.5 delta, returns 5.5
+      - '4.25%' / '4.25 percent' / '4.25 प्रतिशत' / 'at 2.9' -> returns exact value & span end
+    """
+    # 1. Mask out English & Nepali percentage-point / bps deltas FIRST (preserving offsets!)
+    masked = _mask_delta_phrases(segment)
+
+    # 2. Explicit transition: "5.0% to 4.5%", "5.0 प्रतिशतबाट घटाई/घटाएर/बढाई/बढाएर 4.5 प्रतिशत"
+    trans_re = re.compile(
+        r"(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत)?\s*"
+        r"(?:\bto\b|बाट\s*(?:घटाई|घटाइ|घटाएर|बढाई|बढाइ|बढाएर|कम\s*गरी|वृद्धि\s*गरी)?)\s*"
+        r"(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत)?",
+        re.IGNORECASE,
+    )
+    m_tr = trans_re.search(masked)
+    if m_tr:
+        return float(m_tr.group(2)), m_tr.end()
+
+    # 3. Single rate value with % / percent / प्रतिशत
     m_single = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत)", masked, re.IGNORECASE)
     if m_single:
         return float(m_single.group(1)), m_single.end()
 
-    # 5. Fallback when label says "at 2.9" / "is 4.25" without trailing %
+    # 4. Fallback when label says "at 2.9" / "is 4.25" / "to 5.5" without trailing %
     m_at = re.search(r"(?:\bat\b|\bis\b|\bto\b|=|:)\s*(\d+(?:\.\d+)?)\b", masked, re.IGNORECASE)
     if m_at:
         val = float(m_at.group(1))
@@ -243,15 +299,55 @@ def _extract_rate_value_with_span(segment: str) -> "tuple[float | None, int]":
 
 def _extract_labeled_rate(text: str, label_pattern: str, window: int = 90) -> "tuple[float | None, tuple[int, int] | None]":
     """Find `label_pattern` and parse its rate within `window` chars, stopping at
-    clause/sentence boundaries AND returning the exact matched (start, end) span (R2)."""
+    clause/sentence boundaries AND at any subsequent rate/macro indicator label (R2/S1)."""
     for m in re.finditer(label_pattern, text, re.IGNORECASE):
         tail = text[m.end() : m.end() + window]
-        # Stop at sentence break (newline, danda, semicolon, period) or another rate label
+        # Stop at sentence/line break (newline, danda, semicolon, period)
         tail = re.split(r"[\n।;]|(?<!\d)\.(?!\d)", tail)[0]
+        # S1: Stop at the next rate or macro indicator label so rates never leak across labels
+        m_next = _INDICATOR_LABEL_RE.search(tail)
+        if m_next:
+            tail = tail[: m_next.start()]
         val, rel_end = _extract_rate_value_with_span(tail)
         if val is not None:
             return val, (m.start(), m.end() + rel_end)
     return None, None
+
+
+def _parse_respectively_sentence(sent: str) -> dict:
+    """Parse ordered indicator lists containing 'respectively' or 'क्रमशः' (S1).
+
+    Matches labels to percentages 1-to-1 ONLY when the count of listed indicator
+    labels equals the count of trailing rate numbers; otherwise returns {} so
+    ambiguous lists yield None rather than cross-assigning rates.
+    """
+    out = {}
+    if not re.search(r"\brespectively\b|क्रमशः", sent, re.IGNORECASE):
+        return out
+    labels = []
+    for m in _INDICATOR_LABEL_RE.finditer(sent):
+        lbl = m.group(0).lower()
+        if re.search(r"inter[\s-]*bank|अन्तर[\s-]*बैंक", lbl):
+            labels.append(("interbank_rate_pct", m.start(), m.end()))
+        elif re.search(r"policy\s+rate|नीतिगत\s+दर", lbl):
+            labels.append(("policy_rate_pct", m.start(), m.end()))
+        elif re.search(r"bank\s+rate|बैंक\s+दर", lbl):
+            labels.append(("bank_rate_pct", m.start(), m.end()))
+        else:
+            labels.append((None, m.start(), m.end()))
+    if len(labels) < 2:
+        return out
+    after_labels = _mask_delta_phrases(sent[labels[-1][2] :])
+    nums = [
+        float(x)
+        for x in re.findall(r"(?<!\d)(\d+(?:\.\d+)?)(?!\d)", after_labels)
+        if 0.0 <= float(x) <= 30.0
+    ]
+    if len(nums) == len(labels):
+        for (key, _, _), val in zip(labels, nums):
+            if key is not None:
+                out[key] = val
+    return out
 
 
 def deterministic_parse_nrb(nrb_docs: list) -> dict:
@@ -274,22 +370,40 @@ def deterministic_parse_nrb(nrb_docs: list) -> dict:
     primary = nrb_docs[0]
     text = _normalize_rate_text(primary.get("text") or "")
 
+    # 0. Handle 'respectively' / 'क्रमशः' sentences explicitly and exclude them from
+    #    single-label scanning so the last listed label can never steal the first number (S1).
+    resp_rates = {}
+    non_resp_sentences = []
+    for sent in re.split(r"(?<=[\n।;])|(?<!\d)\.(?!\d)", text):
+        if re.search(r"\brespectively\b|क्रमशः", sent, re.IGNORECASE):
+            parsed_resp = _parse_respectively_sentence(sent)
+            for k, v in parsed_resp.items():
+                if k not in resp_rates:
+                    resp_rates[k] = v
+            non_resp_sentences.append("\n")
+        else:
+            non_resp_sentences.append(sent)
+    scan_text = "".join(non_resp_sentences)
+
     # 1. Policy rate (handles wrapped lines, 'percent', 'from X to Y', 'by X percentage points to Y')
-    policy_rate, _ = _extract_labeled_rate(text, r"(?:\bpolicy\s+rate\b|नीतिगत\s+दर)")
+    policy_rate, _ = _extract_labeled_rate(scan_text, r"(?:\bpolicy\s+rate\b|नीतिगत\s+दर)")
+    if policy_rate is None:
+        policy_rate = resp_rates.get("policy_rate_pct")
 
     # 2. Interbank rate FIRST, stripping ONLY the exact matched interbank label+value spans
-    #    so 'Interbank rate 2.9% and bank rate 5.75%' preserves 'bank rate 5.75%' (R2).
-    interbank_label = r"(?:\binter[\s-]*bank\s+rate\b|अन्तर[\s-]*बैंक\s+दर)"
-    interbank_rate, _ = _extract_labeled_rate(text, interbank_label)
+    #    so 'Interbank rate 2.9% and bank rate 5.75%' preserves 'bank rate 5.75%' (R2/S1).
+    interbank_label = r"(?:\binter[\s-]*bank(?:\s+interest)?\s+rate\b|अन्तर[\s-]*बैंक(?:\s+ब्याज)?\s+दर)"
+    interbank_rate, _ = _extract_labeled_rate(scan_text, interbank_label)
+    if interbank_rate is None:
+        interbank_rate = resp_rates.get("interbank_rate_pct")
 
     # Remove every interbank label + its own numeric value span (never blind 60-char deletion!)
-    text_without_interbank = text
+    text_without_interbank = scan_text
     while True:
         _, span = _extract_labeled_rate(text_without_interbank, interbank_label)
         if span is None:
-            # Also strip bare interbank label mentions without numbers so 'bank rate' inside 'interbank rate' can't match
-            cleaned = re.sub(interbank_label, " ", text_without_interbank, flags=re.IGNORECASE)
-            text_without_interbank = cleaned
+            # Strip bare interbank label mentions without numbers so 'bank rate' inside 'interbank rate' can't match
+            text_without_interbank = re.sub(interbank_label, " ", text_without_interbank, flags=re.IGNORECASE)
             break
         s_idx, e_idx = span
         text_without_interbank = (
@@ -298,6 +412,8 @@ def deterministic_parse_nrb(nrb_docs: list) -> dict:
 
     # 3. Bank rate (strictly separate from interbank rate)
     bank_rate, _ = _extract_labeled_rate(text_without_interbank, r"(?:\bbank\s+rate\b|बैंक\s+दर)")
+    if bank_rate is None:
+        bank_rate = resp_rates.get("bank_rate_pct")
 
     # 4. Sentence-scoped, word-bounded easing/tightening cues (M13)
     sentences = [s.strip() for s in re.split(r"[\n।;]+|(?<!\d)\.(?!\d)", text) if s.strip()]

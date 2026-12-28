@@ -116,20 +116,21 @@ function parsePortfolioCSV(text) {
   const qtyIdx = headers.findIndex(h => h === "current balance" || h === "quantity" || h === "units");
   if (scripIdx === -1 || qtyIdx === -1) return [];
 
-  // C9: Optional cost-basis (WACC) & holding-period columns for live sell CGT
+  // C9/S2: Optional cost-basis (WACC) & holding-period columns (strip thousands commas before parseFloat)
   const waccIdx = headers.findIndex(h => ["wacc", "avg cost", "avg_cost", "buy price", "buy_price", "purchase price", "cost basis"].includes(h));
   const daysIdx = headers.findIndex(h => ["holding days", "holding_days", "days held", "days_held"].includes(h));
+  const parseNum = raw => parseFloat(String(raw ?? "").replace(/,/g, "").trim());
 
   return lines.slice(1)
     .map(l => {
       const cols = parseCSVLine(l);
-      const item = { symbol: cols[scripIdx]?.toUpperCase(), quantity: parseFloat(cols[qtyIdx]) };
+      const item = { symbol: cols[scripIdx]?.toUpperCase(), quantity: parseNum(cols[qtyIdx]) };
       if (waccIdx !== -1) {
-        const w = parseFloat(cols[waccIdx]);
+        const w = parseNum(cols[waccIdx]);
         if (Number.isFinite(w) && w > 0) item.wacc = w;
       }
       if (daysIdx !== -1) {
-        const d = parseFloat(cols[daysIdx]);
+        const d = parseNum(cols[daysIdx]);
         if (Number.isFinite(d) && d >= 0) item.holdingDays = d;
       }
       return item;
@@ -222,15 +223,18 @@ function shouldRefreshFundamentals(maxAgeDays = 7) {
   }
 }
 
-function _spawnPythonStep(scriptPath, label) {
+function _spawnPythonStep(scriptPath, label, acceptedCodes = [0]) {
   return new Promise(resolve => {
     ensureDataDir();
     const py = spawn("python3", [scriptPath], { cwd: DATA_DIR });
     py.stdout.on("data", d => process.stdout.write(d.toString()));
     py.stderr.on("data", d => process.stderr.write(d.toString()));
     py.on("close", code => {
-      if (code !== 0) console.warn(`[filings] ${label} exited with code ${code}`);
-      resolve(code === 0);
+      const ok = acceptedCodes.includes(code);
+      if (code !== 0) {
+        console.warn(`[filings] ${label} exited with code ${code}${ok ? " (partial outage — continuing with carried-forward data)" : ""}`);
+      }
+      resolve(ok);
     });
     py.on("error", err => {
       console.warn(`[filings] ${label} failed to start:`, err.message);
@@ -249,9 +253,10 @@ async function runFilingsRefresh() {
   filingsRunning = true;
   try {
     console.log("[filings] Scraping NRB PDFs & Merolagani announcements...");
-    const scraped = await _spawnPythonStep(FILINGS_SCRAPER, "scrape_filings.py");
+    // S3/M11: Exit code 2 means partial outage where last good data was carried forward
+    const scraped = await _spawnPythonStep(FILINGS_SCRAPER, "scrape_filings.py", [0, 2]);
     if (scraped) {
-      await _spawnPythonStep(FEATURES_EXTRACTOR, "extract_features.py");
+      await _spawnPythonStep(FEATURES_EXTRACTOR, "extract_features.py", [0]);
       _filingFeatures = null;
     }
     return scraped ? "ok" : "error";

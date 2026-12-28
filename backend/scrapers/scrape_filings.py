@@ -114,28 +114,51 @@ def tag_tickers(text: str, symbols: set, aliases: dict) -> list:
     return sorted(found)
 
 
-def _extract_iso_date(text: str) -> "str | None":
+def _extract_iso_date(text: str, max_date: "str | None" = None) -> "str | None":
+    """Extract an ISO YYYY-MM-DD date from text (R4/S5).
+
+    Supports ISO, slash, and English month-name dates including 'Sept 22, 2026'.
+    When `max_date` (YYYY-MM-DD) is supplied, dates strictly after `max_date`
+    (such as future AGM/event dates in titles) are ignored.
+    """
     if not text:
         return None
-    m = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
-    if m:
-        return m.group(1)
-    m2 = re.search(r"\b(20\d{2})/(\d{1,2})/(\d{1,2})\b", text)
-    if m2:
-        return f"{m2.group(1)}-{int(m2.group(2)):02d}-{int(m2.group(3)):02d}"
-    # R4: Handle English text dates like "Dec 27, 2026", "December 27, 2026", "27 Dec 2026"
+    # S5: Normalize 'Sept.'/'Sept' and dotted 3-letter month abbreviations for strptime
+    norm = re.sub(r"\bSept\.?(?=\s)", "Sep", text, flags=re.IGNORECASE)
+    norm = re.sub(r"\b(Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.(?=\s)", r"\1", norm, flags=re.IGNORECASE)
+
+    def _accept(iso_str: str) -> "str | None":
+        if max_date and iso_str > max_date:
+            return None
+        return iso_str
+
+    for m in re.finditer(r"\b(20\d{2}-\d{2}-\d{2})\b", norm):
+        cand = _accept(m.group(1))
+        if cand:
+            return cand
+    for m2 in re.finditer(r"\b(20\d{2})/(\d{1,2})/(\d{1,2})\b", norm):
+        try:
+            iso = datetime(int(m2.group(1)), int(m2.group(2)), int(m2.group(3))).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+        cand = _accept(iso)
+        if cand:
+            return cand
+    # R4/S5: Handle English text dates like "Dec 27, 2026", "Sept 22, 2026", "27 Dec 2026"
     for pat, fmts in [
         (r"\b([A-Za-z]{3,9}\s+\d{1,2},?\s+20\d{2})\b", ("%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y")),
         (r"\b(\d{1,2}\s+[A-Za-z]{3,9}\s+20\d{2})\b", ("%d %b %Y", "%d %B %Y")),
     ]:
-        mt = re.search(pat, text)
-        if mt:
+        for mt in re.finditer(pat, norm):
             raw_d = re.sub(r"\s+", " ", mt.group(1).strip())
             for fmt in fmts:
                 try:
-                    return datetime.strptime(raw_d, fmt).strftime("%Y-%m-%d")
+                    iso = datetime.strptime(raw_d, fmt).strftime("%Y-%m-%d")
                 except ValueError:
                     continue
+                cand = _accept(iso)
+                if cand:
+                    return cand
     return None
 
 
@@ -143,7 +166,9 @@ def scrape_merolagani_announcements(symbols: set, aliases: dict, max_items: int 
     """Fetch recent corporate announcements from Merolagani AnnouncementList.aspx."""
     items = []
     seen_urls = set()
-    now_npt = datetime.now(NPT_TZ).isoformat()
+    now_dt = datetime.now(NPT_TZ)
+    now_npt = now_dt.isoformat()
+    today_npt = now_dt.strftime("%Y-%m-%d")
     try:
         resp = requests.get(MEROLAGANI_ANNOUNCEMENTS_URL, headers=HEADERS, timeout=20)
         resp.raise_for_status()
@@ -158,10 +183,10 @@ def scrape_merolagani_announcements(symbols: set, aliases: dict, max_items: int 
                 continue
             seen_urls.add(href)
 
-            # Leave published_at as None when date is unknown (never fabricate today — M10)
+            # Leave published_at as None when date is unknown; reject future title event dates (M10/S5)
             date_el = block.find("small") or block.find("span", class_=re.compile(r"date|time", re.I))
             raw_date = date_el.get_text(" ", strip=True) if date_el else ""
-            published_at = _extract_iso_date(raw_date) or _extract_iso_date(title)
+            published_at = _extract_iso_date(raw_date, max_date=today_npt) or _extract_iso_date(title, max_date=today_npt)
 
             tickers = tag_tickers(title, symbols, aliases)
             doc_id = hashlib.sha1(f"{href}|{title[:120]}".encode("utf-8")).hexdigest()[:16]
@@ -212,7 +237,9 @@ def scrape_nrb_macro_documents() -> "tuple[list, bool]":
     """Discover and parse recent NRB Monetary Policy & Macroeconomic PDFs."""
     docs = []
     os.makedirs(PDF_CACHE_DIR, exist_ok=True)
-    now_npt = datetime.now(NPT_TZ).isoformat()
+    now_dt = datetime.now(NPT_TZ)
+    now_npt = now_dt.isoformat()
+    today_npt = now_dt.strftime("%Y-%m-%d")
     try:
         resp = requests.get(NRB_HOME_URL, headers=HEADERS, timeout=20)
         resp.raise_for_status()
@@ -276,7 +303,7 @@ def scrape_nrb_macro_documents() -> "tuple[list, bool]":
                 with open(cache_path, "wb") as f:
                     f.write(pdf_bytes)
 
-            published_at = _extract_iso_date(title) or _extract_iso_date(href)
+            published_at = _extract_iso_date(title, max_date=today_npt) or _extract_iso_date(href, max_date=today_npt)
             doc_id = hashlib.sha1(href.encode("utf-8")).hexdigest()[:16]
             docs.append({
                 "id": doc_id,
@@ -296,6 +323,30 @@ def scrape_nrb_macro_documents() -> "tuple[list, bool]":
     except Exception as e:
         print(f"  Warning: NRB macro discovery failed: {e}")
         return docs, False
+
+
+def preserve_first_seen_timestamps(items: list, prev_items: "list | None") -> list:
+    """Keep the earliest first_seen_at timestamp when an item id already existed
+    in the previous scrape payload so undated notices naturally expire (S4/M10)."""
+    if not prev_items:
+        return items
+    prev_by_id = {}
+    for p in prev_items:
+        pid = p.get("id")
+        pfs = p.get("first_seen_at")
+        if pid and pfs:
+            if pid not in prev_by_id or pfs < prev_by_id[pid]:
+                prev_by_id[pid] = pfs
+    out = []
+    for it in items:
+        iid = it.get("id")
+        old_fs = prev_by_id.get(iid)
+        cur_fs = it.get("first_seen_at")
+        if old_fs and (not cur_fs or old_fs < cur_fs):
+            out.append({**it, "first_seen_at": old_fs})
+        else:
+            out.append(it)
+    return out
 
 
 def merge_with_previous_on_partial_outage(
@@ -358,6 +409,10 @@ def main():
     announcements, nrb_docs, stale_sources = merge_with_previous_on_partial_outage(
         announcements, ann_ok, nrb_docs, nrb_ok, prev_raw
     )
+    # S4/M10: Preserve original first_seen_at for already-seen items so undated notices expire properly
+    if prev_raw:
+        announcements = preserve_first_seen_timestamps(announcements, prev_raw.get("announcements"))
+        nrb_docs = preserve_first_seen_timestamps(nrb_docs, prev_raw.get("nrb_documents"))
     if stale_sources:
         print(f"  Warning: Carried forward previous good data for stale source(s): {stale_sources}")
 

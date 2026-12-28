@@ -29,7 +29,7 @@ function activeMaskAt(rets, te, lookback = 60, minObs = 15) {
   });
 }
 
-function ensembleSignal(rets, te, dA, dS, corrCache = null) {
+function ensembleSignal(rets, te, dA, dS, corrCache = null, dates = null) {
   const windows = [{ win: 10, w: 0.45 }, { win: 30, w: 0.35 }, { win: 90, w: 0.20 }];
   const nS = rets.length;
   const combined = new Array(nS).fill(0);
@@ -41,7 +41,7 @@ function ensembleSignal(rets, te, dA, dS, corrCache = null) {
     if (corrCache && corrCache[cacheKey]) {
       C = corrCache[cacheKey];
     } else {
-      C = corrMatEWMA(rets, ts, te, EWMA_LAMBDA);
+      C = corrMatEWMA(rets, ts, te, EWMA_LAMBDA, dates);
       if (corrCache) corrCache[cacheKey] = C;
     }
     const L = buildL(corrMatFromFlat(C, nS));

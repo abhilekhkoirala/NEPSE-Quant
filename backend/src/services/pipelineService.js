@@ -29,7 +29,7 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
   const winSize = Math.max(20, Math.min(p.win, Math.floor(raw.nD * 0.25)));
   const rebalStep = Math.max(10, Math.min(80, Math.round(p.emb || 60)));
 
-  const regimeSeries = await rollingRegime(raw.returns, winSize, 20);
+  const regimeSeries = await rollingRegime(raw.returns, winSize, 20, raw.dates || null);
   const regimeMap = buildRegimeMap(regimeSeries, raw.nD);
 
   // NOTE: walkForward NEVER receives live fundamentals or live filings — guarantees zero lookahead bias!
@@ -54,11 +54,11 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
   const corrEnd2 = raw.nD;
   const activeFinal = activeMaskAt(raw.returns, corrEnd2, Math.min(60, winSize), 15);
   const liquidFinal = turnoverLiquidityMask(raw.turnover || null, raw.returns, corrEnd2, activeFinal, { lookback: 20, floorPct: 0.15 });
-  const Cfinal = corrMatEWMA(raw.returns, Math.max(0, corrEnd2 - winSize), corrEnd2, EWMA_LAMBDA);
+  const Cfinal = corrMatEWMA(raw.returns, Math.max(0, corrEnd2 - winSize), corrEnd2, EWMA_LAMBDA, raw.dates || null);
   const lowVolFinal = lowVolSignal(raw.returns, corrEnd2, raw.sectors, raw.sectorNames.length);
   const near52wFinal = near52wHighSignal(raw.returns, corrEnd2, 252);
   const sectorMomFinal = sectorMomentumSignal(raw.returns, raw.sectors, raw.sectorNames.length, corrEnd2, 60);
-  const topoSig = ensembleSignal(raw.returns, corrEnd2, p.diffAlpha, p.diffSteps);
+  const topoSig = ensembleSignal(raw.returns, corrEnd2, p.diffAlpha, p.diffSteps, null, raw.dates || null);
   const lastRegime = regimeSeries[regimeSeries.length - 1]?.regime || "calm";
 
   const wLV = factorWeights?.lowVol ?? 0.25;

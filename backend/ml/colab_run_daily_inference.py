@@ -115,6 +115,19 @@ class LocalHFInklingClient:
         return parse_json_object(text)
 
 
+def run_filings_scraper(scraper_path: str, data_dir: str) -> int:
+    """Run scrape_filings.py and accept exit code 2 (partial outage carry-forward — S3/M11)."""
+    res = subprocess.run([sys.executable, scraper_path], cwd=data_dir, check=False)
+    if res.returncode == 0:
+        return 0
+    if res.returncode == 2:
+        print(
+            "Warning: scrape_filings.py exited with code 2 (partial outage — continuing with carried-forward data)."
+        )
+        return 2
+    raise subprocess.CalledProcessError(res.returncode, res.args)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Daily Colab L4/A100 batch Inkling-2-Mini extraction")
     parser.add_argument("--data-dir", default="backend/data")
@@ -128,7 +141,7 @@ def main():
     os.makedirs(args.data_dir, exist_ok=True)
     if not args.skip_scrape:
         scraper = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scrapers", "scrape_filings.py"))
-        subprocess.run([sys.executable, scraper], cwd=args.data_dir, check=True)
+        run_filings_scraper(scraper, args.data_dir)
 
     raw_path = os.path.join(args.data_dir, "nepse_filings_raw.json")
     with open(raw_path, "r", encoding="utf-8") as f:

@@ -344,6 +344,98 @@ class AuditRegressionTests(unittest.TestCase):
         tricky = '<|content_thinking|>Let {x=1}.<|end_message|><|message_model|><|content_text|>{"adjusted_price": 382.35}<|end_message|>'
         self.assertEqual(ic.parse_json_object(tricky), {"adjusted_price": 382.35})
 
+    def test_s1_no_cross_label_rate_leakage_and_respectively(self):
+        self.assertGreaterEqual(ef.PARSER_VERSION, 3)
+
+        cases = [
+            ("The policy rate remains unchanged and the bank rate is 5.75 percent.", None, None, 5.75),
+            ("Policy Rate\nBank Rate 5.75%", None, None, 5.75),
+            ("Policy rate: unchanged\nInflation 4.5%", None, None, None),
+            ("The interbank rate stayed below the bank rate of 5.75%.", None, None, 5.75),
+            ("नीतिगत दर यथावत राखी बैंक दर ५.७५ प्रतिशत कायम गरिएको छ।", None, None, 5.75),
+            ("नीतिगत दर ५.० प्रतिशतबाट ०.५ प्रतिशत बिन्दुले घटाई ४.५ प्रतिशत", 4.5, None, None),
+            ("नीतिगत दरलाई ५.० प्रतिशतबाट घटाएर ४.५ प्रतिशत", 4.5, None, None),
+            (
+                "bank rate, policy rate and deposit collection rate are 5.75, 4.25 and 2.75 percent respectively",
+                4.25,
+                None,
+                5.75,
+            ),
+            (
+                "बैंक दर, नीतिगत दर र निक्षेप संकलन दर क्रमशः ५.७५, ४.२५ र २.७५ प्रतिशत कायम गरिएको छ।",
+                4.25,
+                None,
+                5.75,
+            ),
+            # Mismatched count in a 'respectively' sentence must return None rather than cross-assigning
+            (
+                "bank rate, policy rate and deposit collection rate are 5.75 and 4.25 percent respectively",
+                None,
+                None,
+                None,
+            ),
+        ]
+        for text, exp_policy, exp_ib, exp_bank in cases:
+            with self.subTest(text=text):
+                parsed = ef.deterministic_parse_nrb([{"title": "NRB", "text": text}])
+                self.assertEqual(parsed["policy_rate_pct"], exp_policy)
+                self.assertEqual(parsed["interbank_rate_pct"], exp_ib)
+                self.assertEqual(parsed["bank_rate_pct"], exp_bank)
+
+    def test_s3_colab_inference_accepts_partial_outage_exit_code_2(self):
+        import colab_run_daily_inference as crdi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sc_ok = os.path.join(tmp, "exit2.py")
+            with open(sc_ok, "w", encoding="utf-8") as f:
+                f.write("import sys; sys.exit(2)\n")
+            self.assertEqual(crdi.run_filings_scraper(sc_ok, tmp), 2)
+
+            sc_fail = os.path.join(tmp, "exit1.py")
+            with open(sc_fail, "w", encoding="utf-8") as f:
+                f.write("import sys; sys.exit(1)\n")
+            with self.assertRaises(subprocess.CalledProcessError):
+                crdi.run_filings_scraper(sc_fail, tmp)
+
+    def test_s4_preserve_first_seen_timestamps_across_repeated_scrapes(self):
+        prev_anns = [
+            {"id": "a1", "first_seen_at": "2026-10-01T10:00:00+05:45", "published_at": None},
+            {"id": "a2", "first_seen_at": "2026-12-20T10:00:00+05:45", "published_at": "2026-12-20"},
+        ]
+        new_anns = [
+            {"id": "a1", "first_seen_at": "2026-12-28T10:00:00+05:45", "published_at": None},
+            {"id": "a3", "first_seen_at": "2026-12-28T10:00:00+05:45", "published_at": None},
+        ]
+        merged = sf.preserve_first_seen_timestamps(new_anns, prev_anns)
+        self.assertEqual(merged[0]["first_seen_at"], "2026-10-01T10:00:00+05:45")
+        self.assertEqual(merged[1]["first_seen_at"], "2026-12-28T10:00:00+05:45")
+
+    def test_s5_ignore_future_title_event_dates_and_parse_sept(self):
+        self.assertEqual(sf._extract_iso_date("Gazette published Sept 22, 2026", max_date="2026-12-28"), "2026-09-22")
+        self.assertEqual(sf._extract_iso_date("Updated Sept. 22, 2026", max_date="2026-12-28"), "2026-09-22")
+        # Future AGM event date in title must be ignored as publication date
+        self.assertIsNone(sf._extract_iso_date("AGM to be held on Jan 15, 2027", max_date="2026-12-28"))
+        # If both a valid past date and a future event date exist, pick the non-future one
+        self.assertEqual(
+            sf._extract_iso_date("Notice dated Dec 27, 2026: AGM to be held on Jan 15, 2027", max_date="2026-12-28"),
+            "2026-12-27",
+        )
+
+    def test_s6_long_text_without_full_stops_preserves_rate_at_every_position(self):
+        filler = "macroeconomic review liquidity operations across commercial banks "
+        rate_phrase = " the policy rate is 4.25 percent "
+        # Sweep 160 positions across chunk boundaries in a >3000-char text with NO periods/dandas
+        lost = 0
+        for pos in range(0, 1600, 10):
+            prefix = (filler * 40)[:pos]
+            suffix = (filler * 60)[: (3000 - pos)]
+            doc_text = prefix + rate_phrase + suffix
+            excerpt = ef.select_nrb_excerpt(doc_text, max_chars=2400)
+            parsed = ef.deterministic_parse_nrb([{"title": "NRB", "text": excerpt}])
+            if parsed["policy_rate_pct"] != 4.25:
+                lost += 1
+        self.assertEqual(lost, 0, f"Overlapping chunking must preserve rate at all 160 positions (lost {lost})")
+
 
 if __name__ == "__main__":
     unittest.main()
