@@ -187,7 +187,7 @@ function BacktestResults({ result, sidePanel = null }) {
 
             {halves.length > 0 && (
               <div>
-                <SL>Split-Half OOS Stability</SL>
+                <SL>Subperiod Stability (Shared Params)</SL>
                 <div style={{ display: "flex", flexDirection: "column", gap: SP.sm }}>
                   {halves.map(h => (
                     <div key={h.label} style={{ padding: "10px 12px", border: `1px solid ${K.border}`, borderRadius: 6 }}>
@@ -208,6 +208,9 @@ function BacktestResults({ result, sidePanel = null }) {
                 </div>
               </div>
             )}
+          </div>
+          <div style={{ marginTop: SP.md, fontSize: 11.5, color: K.textMuted, lineHeight: 1.55 }}>
+            Note (Survivorship &amp; Subperiod Stability): The scraped NEPSE stock list reflects currently listed equities (omitting historical delistings/mergers), and both halves share the same parameters — treat backtest figures as survivorship-biased stability diagnostics rather than pure out-of-sample returns.
           </div>
         </>
       )}

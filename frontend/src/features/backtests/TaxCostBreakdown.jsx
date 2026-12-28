@@ -60,7 +60,7 @@ function TaxCostBreakdown({ result }) {
       </table>
     </div>
     <div style={{ marginTop: SP.md, fontSize: 12, color: K.textMuted, lineHeight: 1.6 }}>
-      Transaction cost is the modeled per-rebalance charge actually applied in the walk-forward run. CGT is an illustrative overlay ({(cgtRate * 100).toFixed(1)}% short-term, sellers-only-on-profit) — not itself deducted from the reported backtest equity curve above.
+      Both transaction costs and realized WACC-based sell CGT (dated Nepal resident schedule: 7.5%/5% prior to Jul 2026, 10%/7.5% Jul–Sep 2026, 5.0%/3.75% from 22 Sep 2026) are deducted directly from the walk-forward equity curve above.
     </div>
   </div>);
 }

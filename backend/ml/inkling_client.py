@@ -62,7 +62,10 @@ class InklingClient:
             return True
         try:
             resp = requests.get(f"{self.base_url}/models", headers=self._headers(), timeout=4)
-            return resp.status_code < 500
+            if resp.status_code in (401, 403):
+                print(f"  [inkling] Auth error ({resp.status_code}) reaching {self.base_url}/models — check API key.")
+                return False
+            return 200 <= resp.status_code < 300
         except Exception:
             return False
 
@@ -134,21 +137,60 @@ class InklingClient:
         return None
 
 
+def _strip_reasoning_spans(text: str) -> str:
+    """Isolate the final visible answer span from Inkling-2 or <think> reasoning tags."""
+    s = text.strip()
+    # Inkling-2 chat template emits <|content_thinking|>...<|end_message|><|message_model|><|content_text|>ANSWER
+    if "<|content_text|>" in s:
+        s = s.rsplit("<|content_text|>", 1)[-1]
+    else:
+        s = re.sub(r"<\|content_thinking\|>.*?(?:<\|end_message\|>|$)", "", s, flags=re.DOTALL)
+    # Also handle standard <think>...</think> reasoning wrappers
+    s = re.sub(r"<think>.*?</think>", "", s, flags=re.DOTALL | re.IGNORECASE)
+    # Strip trailing Inkling control tokens
+    s = re.sub(r"<\|(?:end_message|content_model_end_sampling|message_model|end_of_text)\|>", "", s)
+    return s.strip()
+
+
 def parse_json_object(text: str) -> Optional[dict]:
-    """Robustly parse a JSON object from an LLM response (handles markdown code fences)."""
+    """Robustly parse the final JSON object from an LLM response.
+
+    Handles Inkling-2 `<|content_thinking|>` / `<|content_text|>` spans, `<think>`
+    blocks, markdown code fences, and stray `{...}` braces inside reasoning text.
+    """
     if not text or not isinstance(text, str):
         return None
-    cleaned = text.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
-    if fence:
-        cleaned = fence.group(1)
-    else:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end > start:
-            cleaned = cleaned[start : end + 1]
+    cleaned = _strip_reasoning_spans(text)
+    if not cleaned:
+        return None
+
+    # 1. Direct parse
     try:
         parsed = json.loads(cleaned)
-        return parsed if isinstance(parsed, dict) else None
+        if isinstance(parsed, dict):
+            return parsed
     except Exception:
-        return None
+        pass
+
+    # 2. Last markdown JSON fence
+    fences = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
+    for block in reversed(fences):
+        try:
+            parsed = json.loads(block)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+
+    # 3. Scan with JSONDecoder from each '{' (preferring the last valid dict so
+    #    braces inside prose or reasoning before the answer cannot corrupt parsing)
+    decoder = json.JSONDecoder()
+    brace_positions = [m.start() for m in re.finditer(r"\{", cleaned)]
+    for pos in reversed(brace_positions):
+        try:
+            obj, _ = decoder.raw_decode(cleaned, pos)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            continue
+    return None

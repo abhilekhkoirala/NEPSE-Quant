@@ -4,17 +4,11 @@ Colab L4 / A100 Daily Unattended Batch Inference for Inkling-2-Mini
 Designed for Colab L4 (24 GB VRAM, `< 1 CU/day`):
   1. Scrapes today's live NRB Monetary Policy PDFs & Merolagani announcements
      (via `scrape_filings.py`).
-  2. Loads `unsloth/Inkling-2-Mini` via Unsloth `FastModel` in 4-bit (~14.5 GiB
-     VRAM, fitting comfortably on an L4 24 GB!) + optional SFT/GRPO LoRA adapter
-     saved on Google Drive.
-  3. Runs local in-process extraction producing `nepse_filing_features.json`
-     and copies the fresh JSON + dated snapshot to Google Drive so your
-     local NEPSEQuant dashboard can sync it immediately.
-
-Colab Usage:
-    python3 backend/ml/colab_run_daily_inference.py \
-      --adapter-dir /content/drive/MyDrive/nepse-inkling2/grpo-adapter/final \
-      --drive-out /content/drive/MyDrive/nepse-inkling2/latest_filing_features.json
+  2. Loads `unsloth/Inkling-2-Mini` (or a trained SFT LoRA adapter dir directly
+     via Unsloth `FastModel.from_pretrained`, ~14.5 GiB VRAM on L4 24 GB).
+  3. Decodes with `skip_special_tokens=False` so `parse_json_object()` cleanly
+     isolates Inkling-2's `<|content_text|>` span after `<|content_thinking|>`
+     (M19), and syncs fresh features to Google Drive.
 """
 
 import argparse
@@ -24,7 +18,6 @@ import shutil
 import subprocess
 import sys
 
-# Import Unsloth BEFORE transformers/peft when available so 4-bit MoE inference fits on L4 24GB.
 try:
     from unsloth import FastModel
     HAS_UNSLOTH = True
@@ -37,22 +30,31 @@ from inkling_client import parse_json_object
 
 
 class LocalHFInklingClient:
-    """Drop-in InklingClient adapter backed by Unsloth FastModel (4-bit on L4/A100) or AutoModelForMultimodalLM."""
+    """Drop-in InklingClient adapter backed by Unsloth FastModel (4-bit on L4/A100)."""
 
     def __init__(self, model_id: str, adapter_dir: str = "", reasoning_effort: str = "low"):
         import torch
 
-        self.model = model_id
+        if adapter_dir:
+            cfg_file = os.path.join(adapter_dir, "adapter_config.json")
+            if not os.path.exists(cfg_file):
+                raise FileNotFoundError(
+                    f"Explicit --adapter-dir '{adapter_dir}' does not contain adapter_config.json (M23)."
+                )
+
+        self.model = adapter_dir if adapter_dir else model_id
         self.reasoning_effort = reasoning_effort
 
         if HAS_UNSLOTH:
-            print(f"Loading {model_id} via Unsloth FastModel (4-bit MoE) on {torch.cuda.get_device_name(0)}...")
-            base, self.processor = FastModel.from_pretrained(
-                model_name=model_id,
+            target = adapter_dir if adapter_dir else model_id
+            print(f"Loading {target} via Unsloth FastModel (4-bit MoE) on {torch.cuda.get_device_name(0)}...")
+            self.hf_model, self.processor = FastModel.from_pretrained(
+                model_name=target,
                 max_seq_length=4096,
                 load_in_4bit=True,
                 full_finetuning=False,
             )
+            FastModel.for_inference(self.hf_model)
         else:
             from transformers import AutoModelForMultimodalLM, AutoProcessor
 
@@ -63,20 +65,14 @@ class LocalHFInklingClient:
                 dtype=torch.bfloat16,
                 device_map="auto",
             )
+            if adapter_dir:
+                from peft import PeftModel
+                self.hf_model = PeftModel.from_pretrained(base, adapter_dir)
+            else:
+                self.hf_model = base
+            self.hf_model.eval()
 
         self.tokenizer = getattr(self.processor, "tokenizer", self.processor)
-
-        if adapter_dir and os.path.exists(adapter_dir):
-            from peft import PeftModel
-            print(f"Attaching trained LoRA adapter from {adapter_dir}...")
-            self.hf_model = PeftModel.from_pretrained(base, adapter_dir)
-        else:
-            self.hf_model = base
-
-        if HAS_UNSLOTH:
-            FastModel.for_inference(self.hf_model)
-        else:
-            self.hf_model.eval()
 
     def is_configured(self) -> bool:
         return True
@@ -84,7 +80,7 @@ class LocalHFInklingClient:
     def is_reachable(self) -> bool:
         return True
 
-    def extract_json(self, system_prompt: str, user_prompt: str, max_tokens: int = 800, **kwargs):
+    def extract_json(self, system_prompt: str, user_prompt: str, max_tokens: int = 1200, **kwargs):
         import torch
 
         messages = [
@@ -114,7 +110,8 @@ class LocalHFInklingClient:
                 pad_token_id=self.tokenizer.eos_token_id,
             )
         gen_ids = out_ids[0][inputs["input_ids"].shape[1] :]
-        text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
+        # Keep special tokens so parse_json_object() cleanly splits on <|content_text|> (M19)
+        text = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
         return parse_json_object(text)
 
 
@@ -122,7 +119,7 @@ def main():
     parser = argparse.ArgumentParser(description="Daily Colab L4/A100 batch Inkling-2-Mini extraction")
     parser.add_argument("--data-dir", default="backend/data")
     parser.add_argument("--model", default="unsloth/Inkling-2-Mini")
-    parser.add_argument("--adapter-dir", default="", help="Optional Drive path to trained SFT/GRPO LoRA adapter")
+    parser.add_argument("--adapter-dir", default="", help="Optional Drive path to trained SFT LoRA adapter")
     parser.add_argument("--drive-out", default="/content/drive/MyDrive/nepse-inkling2/latest_filing_features.json")
     parser.add_argument("--reasoning-effort", default="low")
     parser.add_argument("--skip-scrape", action="store_true")
@@ -159,7 +156,10 @@ def main():
         shutil.copy2(out_path, args.drive_out)
         print(f"Synced daily features to Google Drive -> {args.drive_out}")
 
-    print(f"Daily Inkling-2-Mini extraction complete ({features['ticker_count']} tickers). Exiting cleanly.")
+    print(
+        f"Daily Inkling-2-Mini extraction complete ({features['ticker_count']} tickers; "
+        f"counts={features.get('extractor_counts')}). Exiting cleanly."
+    )
 
 
 if __name__ == "__main__":

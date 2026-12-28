@@ -35,9 +35,10 @@ function withTaxBreakdown(periods, curve, dates) {
   const rows = periods.map(p => {
     const eStart = equityAtOrBefore(curve, p.startDay);
     const eEnd = equityAtOrBefore(curve, p.endDay);
-    const net = (eEnd.equity / eStart.equity - 1) * 100;
-    const cgt = net > 0 ? net * CGT_SHORT_TERM_RATE : 0;
-    const netOfTax = net - cgt;
+    // Curve equity is now net of BOTH txCost AND realized sell CGT (C9)
+    const netOfTax = (eEnd.equity / eStart.equity - 1) * 100;
+    const cgt = Number.isFinite(p.cgtFrac) ? +(p.cgtFrac * 100).toFixed(4) : 0;
+    const net = netOfTax + cgt;
     const startDate = dateFor(p.startDay);
     const endDate = dateFor(p.endDay);
     return { ...p, net, cgt, netOfTax, startDate, endDate };
@@ -101,6 +102,7 @@ function shapeBacktestResponse(result) {
     combinedScale: result.combinedScale ?? null,
     trendGateState: result.trendGateState ?? null,
     benchmarkLabel: result.benchmarkLabel ?? "Equal-Weight",
+    survivorshipBiasWarning: result.survivorshipBiasWarning ?? null,
     yearlyBreakdown: result.yearlyBreakdown ?? [],
     splitHalfMetrics: result.splitHalfMetrics ?? [],
     curve: result.curve,

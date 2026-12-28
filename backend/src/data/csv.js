@@ -111,15 +111,27 @@ function parseCSVData(csvText, sectorMeta = null) {
     }
   });
 
-  const MAX_ABS_LOG_RET = 0.115; // NEPSE circuit is ±10% (ln(0.90)≈-0.1054, ln(1.10)≈+0.0953); guards unadjusted splits/glitches
+  // Date-based NEPSE daily price limits (M2, N10):
+  //   - Before 2026-04-20: ±10% (ln(0.90)≈-0.1054, ln(1.10)≈+0.0953)
+  //   - From   2026-04-20: ±15% (ln(0.85)≈-0.1625, ln(1.15)≈+0.1398)
+  // Flag moves beyond the single-session circuit for corporate-action review rather than
+  // clipping legitimate 15% sessions or multi-day moves across trading halts.
   const nD = prices[0].length - 1;
-  const returns = prices.map(col =>
+  const corporateActionFlags = [];
+  const returns = prices.map((col, sIdx) =>
     Array.from({ length: nD }, (_, t) => {
       const p0 = col[t], p1 = col[t + 1];
       if (p0 === null || p1 === null || p0 <= 0 || p1 <= 0) return NaN;
       const ret = Math.log(p1 / p0);
       if (!Number.isFinite(ret)) return NaN;
-      return Math.max(-MAX_ABS_LOG_RET, Math.min(MAX_ABS_LOG_RET, ret));
+      const dt = dates[t + 1] || "";
+      const loLim = dt >= "2026-04-20" ? Math.log(0.85) - 0.005 : Math.log(0.90) - 0.005;
+      const hiLim = dt >= "2026-04-20" ? Math.log(1.15) + 0.005 : Math.log(1.10) + 0.005;
+      if (ret < loLim || ret > hiLim) {
+        corporateActionFlags.push({ ticker: tickers[sIdx], date: dt, logRet: +ret.toFixed(4) });
+      }
+      // Guard only extreme data-corruption spikes (> ±60% single-day)
+      return Math.max(-0.92, Math.min(0.47, ret));
     })
   );
 
@@ -133,7 +145,7 @@ function parseCSVData(csvText, sectorMeta = null) {
 
   // dates[i] is the calendar date of price row i (length nD+1).
   // returns[stock][t] = log(price[t+1]/price[t]) realized on dates[t+1].
-  return { tickers, sectors, sectorNames, returns, nD, lastPrices, dates };
+  return { tickers, sectors, sectorNames, returns, nD, lastPrices, dates, corporateActionFlags };
 }
 
 function parseIndexCSV(csvText, targetDates) {
@@ -163,7 +175,6 @@ function parseIndexCSV(csvText, targetDates) {
     }
   }
 
-  const MAX_ABS_LOG_RET = 0.115;
   const nD = targetDates.length - 1;
   const benchmarkReturns = new Array(nD);
   let validCount = 0;
@@ -171,8 +182,11 @@ function parseIndexCSV(csvText, targetDates) {
     const p0 = aligned[t], p1 = aligned[t + 1];
     if (p0 !== null && p1 !== null && p0 > 0 && p1 > 0) {
       const r = Math.log(p1 / p0);
+      const dt = targetDates[t + 1] || "";
+      const loLim = dt >= "2026-04-20" ? Math.log(0.85) - 0.005 : Math.log(0.90) - 0.005;
+      const hiLim = dt >= "2026-04-20" ? Math.log(1.15) + 0.005 : Math.log(1.10) + 0.005;
       benchmarkReturns[t] = Number.isFinite(r)
-        ? Math.max(-MAX_ABS_LOG_RET, Math.min(MAX_ABS_LOG_RET, r))
+        ? Math.max(loLim, Math.min(hiLim, r))
         : 0;
       validCount++;
     } else {

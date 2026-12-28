@@ -7,16 +7,16 @@ Collects real, point-in-time unstructured NEPSE documents:
   1. Merolagani Corporate Announcements (AGMs, bonus/cash dividends,
      right shares, promoter lock-in expiries, quarterly/annual reports).
   2. Nepal Rastra Bank (NRB) official Monetary Policy Reviews &
-     Macroeconomic PDFs (downloads & extracts UTF-8 Devanagari/English
-     text via pypdf, caching PDFs locally to avoid repeat downloads).
+     Macroeconomic PDFs (downloads & validates `%PDF` magic bytes + non-empty
+     pypdf extraction BEFORE caching to disk — M12).
 
-Outputs (written to current working directory, normally backend/data/):
-  - nepse_filings_raw.json
-  - filings_history/YYYY-MM-DD.json   (append-only point-in-time archive)
-  - filings_pdfs/*.pdf                (cached official NRB PDFs)
-
-Usage:
-    cd backend/data && python3 ../scrapers/scrape_filings.py
+Safety guarantees:
+  - M9: Matches ticker symbols ONLY in original uppercase (never uppercases prose),
+    and matches full company names longest-first consuming matched spans.
+  - M10: Records `published_at` (null if unknown) and `first_seen_at` (Nepal Time)
+    separately, and archives unique timestamped history files.
+  - M11: Never overwrites good data with an empty payload on network failure;
+    exits non-zero when all sources fail.
 """
 
 import csv
@@ -25,7 +25,8 @@ import io
 import json
 import os
 import re
-from datetime import datetime
+import sys
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urljoin
 
 import requests
@@ -47,6 +48,7 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+NPT_TZ = timezone(timedelta(hours=5, minutes=45))
 NRB_HOME_URL = "https://www.nrb.org.np/"
 MEROLAGANI_ANNOUNCEMENTS_URL = "https://merolagani.com/AnnouncementList.aspx"
 RAW_OUT = "nepse_filings_raw.json"
@@ -57,17 +59,14 @@ MAX_PDF_PAGES = 12
 
 
 def load_ticker_aliases(sectors_csv: str = "nepse_sectors.csv"):
-    """Build symbol set and normalized company-name -> symbol map from nepse_sectors.csv."""
+    """Build symbol set and normalized full company-name -> symbol map from nepse_sectors.csv.
+    Does NOT strip sector nouns like 'bank'/'insurance' into ambiguous single words (M9)."""
     symbols = set()
     aliases = {}
     if not os.path.exists(sectors_csv):
         return symbols, aliases
 
-    stop_suffixes = re.compile(
-        r"\b(?:limited|ltd\.?|company|co\.?|nepal|nepal\s+ltd|bittiya\s+sanstha|"
-        r"laghubitta|jalbidhyut|jalvidhyut|hydropower|bank|insurance)\b",
-        re.IGNORECASE,
-    )
+    legal_suffix = re.compile(r"\b(?:limited|ltd\.?|company|co\.?)\b", re.IGNORECASE)
     with open(sectors_csv, "r", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             sym = (row.get("symbol") or "").strip().upper()
@@ -79,27 +78,34 @@ def load_ticker_aliases(sectors_csv: str = "nepse_sectors.csv"):
                 norm_full = re.sub(r"\s+", " ", name.lower()).strip()
                 if len(norm_full) >= 6:
                     aliases[norm_full] = sym
-                # Also index without trailing "limited"/"ltd"
-                short = re.sub(r"\b(?:limited|ltd\.?)\b", "", norm_full).strip(" ,.-")
+                short = re.sub(r"\s+", " ", legal_suffix.sub("", norm_full)).strip(" ,.-")
                 if len(short) >= 6:
                     aliases[short] = sym
-                core = re.sub(r"\s+", " ", stop_suffixes.sub("", norm_full)).strip(" ,.-")
-                if len(core) >= 8:
-                    aliases.setdefault(core, sym)
     return symbols, aliases
 
 
 def tag_tickers(text: str, symbols: set, aliases: dict) -> list:
-    """Word-bounded ticker + longest-first company-name matcher (avoids nested
-    name false positives like 'Nepal Life' matching inside 'Sun Nepal Life')."""
+    """Case-sensitive ticker + longest-first full company-name matcher (M9).
+
+    - Ticker symbols are matched ONLY against original uppercase tokens in `text`
+      so lowercase English words like 'upper' or 'shine' never trigger `UPPER`/`SHINE`.
+    - Company names are matched longest-first and consumed from the working string
+      so 'Sun Nepal Life Insurance' cannot also tag `NLIC` and 'Himalayan Life
+      Insurance' cannot tag `HBL`.
+    """
+    if not text:
+        return []
     found = set()
-    upper = text.upper()
+
+    # 1. Exact original-case uppercase ticker symbols
     for sym in symbols:
-        if len(sym) >= 2 and re.search(r"\b" + re.escape(sym) + r"\b", upper):
+        if len(sym) >= 2 and re.search(r"\b" + re.escape(sym) + r"\b", text):
             found.add(sym)
+
+    # 2. Longest-first full company names consuming matched spans
     remaining = re.sub(r"\s+", " ", text.lower())
     for alias, sym in sorted(aliases.items(), key=lambda kv: len(kv[0]), reverse=True):
-        if len(alias) < 7:
+        if len(alias) < 6:
             continue
         pat = r"(?<!\w)" + re.escape(alias) + r"(?!\w)"
         if re.search(pat, remaining):
@@ -108,10 +114,23 @@ def tag_tickers(text: str, symbols: set, aliases: dict) -> list:
     return sorted(found)
 
 
-def scrape_merolagani_announcements(symbols: set, aliases: dict, max_items: int = 50) -> list:
+def _extract_iso_date(text: str) -> "str | None":
+    if not text:
+        return None
+    m = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"\b(20\d{2})/(\d{1,2})/(\d{1,2})\b", text)
+    if m2:
+        return f"{m2.group(1)}-{int(m2.group(2)):02d}-{int(m2.group(3)):02d}"
+    return None
+
+
+def scrape_merolagani_announcements(symbols: set, aliases: dict, max_items: int = 50) -> "tuple[list, bool]":
     """Fetch recent corporate announcements from Merolagani AnnouncementList.aspx."""
     items = []
     seen_urls = set()
+    now_npt = datetime.now(NPT_TZ).isoformat()
     try:
         resp = requests.get(MEROLAGANI_ANNOUNCEMENTS_URL, headers=HEADERS, timeout=20)
         resp.raise_for_status()
@@ -126,9 +145,10 @@ def scrape_merolagani_announcements(symbols: set, aliases: dict, max_items: int 
                 continue
             seen_urls.add(href)
 
-            # Extract date if present inside small/span tags
+            # Leave published_at as None when date is unknown (never fabricate today — M10)
             date_el = block.find("small") or block.find("span", class_=re.compile(r"date|time", re.I))
-            date_str = date_el.get_text(" ", strip=True) if date_el else datetime.now().strftime("%Y-%m-%d")
+            raw_date = date_el.get_text(" ", strip=True) if date_el else ""
+            published_at = _extract_iso_date(raw_date) or _extract_iso_date(title)
 
             tickers = tag_tickers(title, symbols, aliases)
             doc_id = hashlib.sha1(f"{href}|{title[:120]}".encode("utf-8")).hexdigest()[:16]
@@ -139,19 +159,27 @@ def scrape_merolagani_announcements(symbols: set, aliases: dict, max_items: int 
                 "title": title[:300],
                 "text": title,
                 "url": href,
-                "date": date_str,
+                "published_at": published_at,
+                "first_seen_at": now_npt,
+                "date": published_at,
                 "tickers": tickers,
             })
             if len(items) >= max_items:
                 break
+        return items, True
     except Exception as e:
         print(f"  Warning: Merolagani announcements scrape failed: {e}")
-    return items
+        return items, False
+
+
+def _is_valid_pdf_bytes(pdf_bytes: bytes) -> bool:
+    """Require genuine %PDF header signature (prevents caching HTML error pages — M12)."""
+    return bool(pdf_bytes and len(pdf_bytes) >= 1024 and pdf_bytes[:5] == b"%PDF-")
 
 
 def _extract_pdf_text(pdf_bytes: bytes, max_pages: int = MAX_PDF_PAGES) -> tuple:
     """Return (text, page_count) extracted via pypdf."""
-    if not HAS_PYPDF:
+    if not HAS_PYPDF or not _is_valid_pdf_bytes(pdf_bytes):
         return "", 0
     try:
         reader = PdfReader(io.BytesIO(pdf_bytes))
@@ -167,10 +195,11 @@ def _extract_pdf_text(pdf_bytes: bytes, max_pages: int = MAX_PDF_PAGES) -> tuple
         return "", 0
 
 
-def scrape_nrb_macro_documents() -> list:
+def scrape_nrb_macro_documents() -> "tuple[list, bool]":
     """Discover and parse recent NRB Monetary Policy & Macroeconomic PDFs."""
     docs = []
     os.makedirs(PDF_CACHE_DIR, exist_ok=True)
+    now_npt = datetime.now(NPT_TZ).isoformat()
     try:
         resp = requests.get(NRB_HOME_URL, headers=HEADERS, timeout=20)
         resp.raise_for_status()
@@ -191,14 +220,7 @@ def scrape_nrb_macro_documents() -> list:
             )
             if is_policy_pdf:
                 seen_urls.add(href)
-                # Prioritize quarterly review & monetary policy over older notices
-                priority = 0
-                if "review" in low_h or "review" in low_t:
-                    priority = 3
-                elif "monetary" in low_h or "मौद्रिक" in title:
-                    priority = 2
-                else:
-                    priority = 1
+                priority = 3 if ("review" in low_h or "review" in low_t) else (2 if ("monetary" in low_h or "मौद्रिक" in title) else 1)
                 candidates.append((priority, title, href))
 
         candidates.sort(key=lambda x: x[0], reverse=True)
@@ -206,21 +228,42 @@ def scrape_nrb_macro_documents() -> list:
             fname = os.path.basename(href.split("?")[0]) or f"nrb_{hashlib.md5(href.encode()).hexdigest()[:10]}.pdf"
             cache_path = os.path.join(PDF_CACHE_DIR, fname)
             pdf_bytes = None
-            if os.path.exists(cache_path) and os.path.getsize(cache_path) > 1024:
+            from_cache = False
+
+            if os.path.exists(cache_path):
                 with open(cache_path, "rb") as f:
-                    pdf_bytes = f.read()
-            else:
+                    cached = f.read()
+                if _is_valid_pdf_bytes(cached):
+                    pdf_bytes = cached
+                    from_cache = True
+                else:
+                    print(f"  Warning: Removing invalid cached non-PDF file {cache_path}")
+                    os.remove(cache_path)
+
+            if pdf_bytes is None:
                 try:
                     pr = requests.get(href, headers=HEADERS, timeout=30)
                     pr.raise_for_status()
-                    pdf_bytes = pr.content
-                    with open(cache_path, "wb") as f:
-                        f.write(pdf_bytes)
+                    candidate_bytes = pr.content
+                    if not _is_valid_pdf_bytes(candidate_bytes):
+                        print(f"  Warning: Skipping non-PDF response for {href} (missing %PDF signature)")
+                        continue
+                    pdf_bytes = candidate_bytes
                 except Exception as e:
                     print(f"  Warning: Could not download NRB PDF {href}: {e}")
                     continue
 
             text, n_pages = _extract_pdf_text(pdf_bytes)
+            if not text.strip():
+                print(f"  Warning: Skipping unparseable/empty NRB PDF {href} (not caching)")
+                continue
+
+            # M12: Cache to disk ONLY after %PDF signature and successful text extraction
+            if not from_cache:
+                with open(cache_path, "wb") as f:
+                    f.write(pdf_bytes)
+
+            published_at = _extract_iso_date(title) or _extract_iso_date(href)
             doc_id = hashlib.sha1(href.encode("utf-8")).hexdigest()[:16]
             docs.append({
                 "id": doc_id,
@@ -230,35 +273,45 @@ def scrape_nrb_macro_documents() -> list:
                 "url": href,
                 "pdf_path": cache_path,
                 "pages": n_pages,
-                "date": datetime.now().strftime("%Y-%m-%d"),
-                "text": text[:28000],  # bounded excerpt for LLM context & JSON storage
+                "published_at": published_at,
+                "first_seen_at": now_npt,
+                "date": published_at,
+                "text": text[:28000],
             })
             print(f"  Parsed NRB PDF: {fname} ({n_pages} pages, {len(text)} chars)")
+        return docs, True
     except Exception as e:
         print(f"  Warning: NRB macro discovery failed: {e}")
-    return docs
+        return docs, False
 
 
 def main():
+    now_npt = datetime.now(NPT_TZ)
     print("=" * 60)
     print("  NEPSE Filings & NRB Macro PDF Scraper")
-    print(f"  Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  |  pypdf={'yes' if HAS_PYPDF else 'no'}")
+    print(f"  Started (NPT): {now_npt.strftime('%Y-%m-%d %H:%M:%S %Z')}  |  pypdf={'yes' if HAS_PYPDF else 'no'}")
     print("=" * 60)
 
     symbols, aliases = load_ticker_aliases()
     print(f"  Loaded {len(symbols)} equity symbols ({len(aliases)} company-name aliases)")
 
-    announcements = scrape_merolagani_announcements(symbols, aliases, max_items=50)
+    announcements, ann_ok = scrape_merolagani_announcements(symbols, aliases, max_items=50)
     tagged_cnt = sum(1 for a in announcements if a["tickers"])
     print(f"  Merolagani announcements: {len(announcements)} scraped ({tagged_cnt} ticker-tagged)")
 
-    nrb_docs = scrape_nrb_macro_documents()
+    nrb_docs, nrb_ok = scrape_nrb_macro_documents()
     print(f"  NRB macro/policy PDFs:    {len(nrb_docs)} parsed")
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    # M11: Never overwrite last good file with an empty payload; exit non-zero on complete failure
+    if len(announcements) == 0 and len(nrb_docs) == 0:
+        print("  ERROR: Both Merolagani and NRB scrapes returned 0 items. Keeping previous good file untouched.")
+        sys.exit(1)
+
+    today_str = now_npt.strftime("%Y-%m-%d")
     payload = {
-        "scraped_at": datetime.now().isoformat(),
+        "scraped_at": now_npt.isoformat(),
         "date": today_str,
+        "stale_sources": [s for s, ok, cnt in [("merolagani", ann_ok, len(announcements)), ("nrb", nrb_ok, len(nrb_docs))] if not ok or cnt == 0],
         "announcement_count": len(announcements),
         "nrb_doc_count": len(nrb_docs),
         "nrb_documents": nrb_docs,
@@ -269,13 +322,16 @@ def main():
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
     os.makedirs(HISTORY_DIR, exist_ok=True)
-    hist_path = os.path.join(HISTORY_DIR, f"{today_str}.json")
+    # M10: Unique timestamped filename so same-day reruns never overwrite archive history
+    hist_path = os.path.join(HISTORY_DIR, f"{now_npt.strftime('%Y-%m-%d_%H%M%S')}.json")
     with open(hist_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
     print(f"\n  Saved: {RAW_OUT}")
     print(f"  Archived point-in-time snapshot: {hist_path}")
     print("=" * 60)
+    if not ann_ok or not nrb_ok:
+        sys.exit(2)
 
 
 if __name__ == "__main__":

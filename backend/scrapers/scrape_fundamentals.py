@@ -4,28 +4,32 @@ NEPSE Fundamental Snapshot Scraper — Merolagani CompanyDetail
 Scrapes live fundamental metrics (P/E, EPS, ROE, Book Value, P/B, Paid-up /
 Market Cap) for every ordinary equity in nepse_sectors.csv.
 
-Outputs:
-  - nepse_fundamentals.json               (latest live snapshot)
-  - fundamentals_history/YYYY-MM-DD.json  (append-only point-in-time archive)
-
-Note: Live fundamentals are used ONLY as a live portfolio overlay — never
-leaked backward into historical price backtests (zero lookahead bias).
+Safety guarantees:
+  - M16: Parses table rows (`<tr><th>...</th><td>...</td></tr>`) via BeautifulSoup
+    so a blank cell returns None instead of bleeding into the next metric's value,
+    and cross-checks `P/E * EPS ≈ Price`.
+  - M11: Never overwrites last good `nepse_fundamentals.json` on failure; exits
+    non-zero if fewer than `MIN_PROFILES` are scraped.
 """
 
 import csv
 import json
 import os
 import re
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 import requests
+from bs4 import BeautifulSoup
 
 SECTORS_FILE = "nepse_sectors.csv"
 OUTPUT_FILE = "nepse_fundamentals.json"
 HISTORY_DIR = "fundamentals_history"
+MIN_PROFILES = 10
+NPT_TZ = timezone(timedelta(hours=5, minutes=45))
 
 HEADERS = {
     "User-Agent": (
@@ -49,20 +53,76 @@ def _get_session() -> requests.Session:
     return sess
 
 
-def _extract_number(clean_html: str, *labels: str):
-    for label in labels:
-        pattern = re.compile(
-            label + r"[\s\S]{0,800}?>\s*(?:Rs\.?\s*)?(-?[\d][\d,]*\.?\d*)\s*%?\s*<",
-            re.IGNORECASE,
-        )
-        m = pattern.search(clean_html)
-        if m:
-            try:
-                val = float(m.group(1).replace(",", ""))
-                return val
-            except ValueError:
-                pass
-    return None
+def _parse_cell_number(text: str) -> "float | None":
+    """Parse the first numeric value strictly inside a single table cell.
+    Returns None for blank cells, dashes, 'N/A', etc. (M16)."""
+    if not text:
+        return None
+    s = text.replace("&nbsp;", " ").strip()
+    if not s or s in ("-", "--", "N/A", "NA", "n/a"):
+        return None
+    m = re.search(r"(?:Rs\.?\s*)?(-?\d[\d,]*(?:\.\d+)?)", s, re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        return float(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def parse_fundamentals_html(symbol: str, html: str) -> "dict | None":
+    """Row-scoped HTML table parser for Merolagani CompanyDetail (M16)."""
+    if not html:
+        return None
+    soup = BeautifulSoup(html, "html.parser")
+    rows = []
+    for tr in soup.find_all("tr"):
+        th = tr.find("th")
+        td = tr.find("td")
+        if th and td:
+            label = " ".join(th.get_text(" ", strip=True).split())
+            val_txt = " ".join(td.get_text(" ", strip=True).split())
+            rows.append((label, val_txt))
+
+    def lookup(*patterns: str) -> "float | None":
+        for pat in patterns:
+            rx = re.compile(pat, re.IGNORECASE)
+            for label, val_txt in rows:
+                if rx.search(label):
+                    return _parse_cell_number(val_txt)
+        return None
+
+    price = lookup(r"\bMarket\s+Price\b")
+    pe = lookup(r"\bP/E\s+Ratio\b", r"\bPE\s+Ratio\b", r"\bPrice\s+Earnings\b")
+    eps = lookup(r"\bEPS\b", r"\bEarnings\s+Per\s+Share\b")
+    roe = lookup(r"\bReturn\s+on\s+Equity\b", r"\bROE\b")
+    pb = lookup(r"\bP/B\s+Ratio\b", r"\bPB\s+Ratio\b", r"\bPrice\s+to\s+Book\b")
+    bv = lookup(r"\bBook\s+Value\b")
+    shares = lookup(r"\bShares\s+Outstanding\b", r"\bListed\s+Shares\b")
+
+    # M16 consistency check: P/E * EPS should approximate Market Price
+    if price and pe and eps and price > 0 and pe > 0 and eps > 0:
+        implied = pe * eps
+        if abs(implied - price) / price > 0.35:
+            # Drop suspicious P/E rather than poisoning downstream fundamentals/GRPO prompts
+            pe = None
+
+    mcap = (price * shares) if (price and shares and price > 0 and shares > 0) else None
+    if pb is None and price and bv and bv > 0:
+        pb = round(price / bv, 2)
+    if price is None and pe is None and roe is None and eps is None:
+        return None
+    return {
+        "symbol": symbol,
+        "price": price,
+        "pe": pe,
+        "eps": eps,
+        "roe": roe,
+        "pb": pb,
+        "bookValue": bv,
+        "sharesOutstanding": shares,
+        "marketCap": mcap,
+    }
 
 
 def fetch_fundamentals(symbol: str) -> "dict | None":
@@ -71,30 +131,7 @@ def fetch_fundamentals(symbol: str) -> "dict | None":
         resp = _get_session().get(url, timeout=15)
         if not resp.ok:
             return None
-        clean = resp.text.replace("&nbsp;", " ")
-        price = _extract_number(clean, r"Market\s+Price")
-        pe = _extract_number(clean, r"P/E\s+Ratio", r"PE\s+Ratio", r"Price\s+Earnings\s+Ratio")
-        eps = _extract_number(clean, r"\bEPS\b", r"Earnings\s+Per\s+Share")
-        roe = _extract_number(clean, r"Return\s+on\s+Equity", r"\bROE\b")
-        pb = _extract_number(clean, r"P/B\s+Ratio", r"PB\s+Ratio", r"Price\s+to\s+Book")
-        bv = _extract_number(clean, r"Book\s+Value")
-        shares = _extract_number(clean, r"Shares\s+Outstanding", r"Listed\s+Shares")
-        mcap = (price * shares) if (price and shares and price > 0 and shares > 0) else None
-        if pb is None and price and bv and bv > 0:
-            pb = round(price / bv, 2)
-        if price is None and pe is None and roe is None and eps is None:
-            return None
-        return {
-            "symbol": symbol,
-            "price": price,
-            "pe": pe,
-            "eps": eps,
-            "roe": roe,
-            "pb": pb,
-            "bookValue": bv,
-            "sharesOutstanding": shares,
-            "marketCap": mcap,
-        }
+        return parse_fundamentals_html(symbol, resp.text)
     except Exception:
         return None
 
@@ -115,7 +152,7 @@ def main():
     symbols = load_symbols()
     if not symbols:
         print(f"[fundamentals] No symbols found in {SECTORS_FILE} — run scrape_nepse.py first.")
-        return
+        sys.exit(1)
 
     print("=" * 60)
     print(f"  NEPSE Fundamentals Scraper — {len(symbols)} symbols")
@@ -138,9 +175,14 @@ def main():
             if idx % 50 == 0 or idx == len(symbols):
                 print(f"  [{idx:3d}/{len(symbols)}] parsed={ok}", flush=True)
 
-    now_iso = datetime.now(timezone.utc).isoformat()
+    # M11: Preserve last good file and exit non-zero on scrape failure
+    if len(items) < min(MIN_PROFILES, len(symbols)):
+        print(f"  ERROR: Only {len(items)} fundamental profiles parsed. Keeping previous {OUTPUT_FILE} untouched.")
+        sys.exit(1)
+
+    now_npt = datetime.now(NPT_TZ)
     payload = {
-        "scraped_at": now_iso,
+        "scraped_at": now_npt.isoformat(),
         "count": len(items),
         "bySymbol": items,
     }
@@ -148,7 +190,7 @@ def main():
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
     os.makedirs(HISTORY_DIR, exist_ok=True)
-    snap_path = os.path.join(HISTORY_DIR, f"{now_iso[:10]}.json")
+    snap_path = os.path.join(HISTORY_DIR, f"{now_npt.strftime('%Y-%m-%d_%H%M%S')}.json")
     with open(snap_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False)
 

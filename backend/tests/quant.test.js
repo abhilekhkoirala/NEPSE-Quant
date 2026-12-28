@@ -38,13 +38,16 @@ test("Filter multipliers and news overlay never invert negative z-scores", () =>
   assert.ok(penalized[3] < z[3], "penalizing a negative z-score must lower it, not raise it");
   assert.ok(penalized[4] <= z[4] + 1e-12, "floor element stays at floor");
 
+  const today = new Date().toISOString().slice(0, 10);
   const news = [
-    { title: "Bad news for NEG", tickers_mentioned: ["NEG"], sentiment_hint: "negative" },
-    { title: "Good news for POS", tickers_mentioned: ["POS"], sentiment_hint: "positive" },
+    { title: "Bad news for NEG", tickers_mentioned: ["NEG"], sentiment_hint: "negative", date: today },
+    { title: "Good news for POS", tickers_mentioned: ["POS"], sentiment_hint: "positive", date: today },
+    { title: "Undated rumor for POS", tickers_mentioned: ["UNDATED"], sentiment_hint: "negative" },
   ];
-  const overlaid = applyNewsSentimentOverlay([-1.5, -1.5], ["NEG", "POS"], news);
+  const overlaid = applyNewsSentimentOverlay([-1.5, -1.5, -1.5], ["NEG", "POS", "UNDATED"], news);
   assert.ok(overlaid[0] < -1.5, "negative news must lower even a negative z-score");
   assert.ok(overlaid[1] > -1.5, "positive news must raise even a negative z-score");
+  assert.equal(overlaid[2], -1.5, "undated news must not count as recent (M10)");
 });
 
 test("rollingRegime is strictly causal (future data never changes past regimes)", async () => {
@@ -208,7 +211,7 @@ test("parseCSVData does not backfill pre-IPO nulls, winsorizes >±11.5% glitches
   const parsed = parseCSVData(lines.join("\n"));
   assert.ok(Number.isNaN(parsed.returns[1][0]), "pre-IPO return must be NaN, not 0 from future backfill");
   assert.ok(Number.isFinite(parsed.returns[1][10]), "post-IPO return must be finite");
-  assert.ok(Math.abs(parsed.returns[0][4]) <= 0.115 + 1e-12, "extreme single-day glitch must be winsorized at ±0.115");
+  assert.ok(parsed.corporateActionFlags.length >= 1, "unadjusted 50% jump must be flagged in corporateActionFlags (M2)");
 
   const bench = parseIndexCSV(idxLines.join("\n"), parsed.dates);
   assert.ok(bench && bench.length === parsed.nD && bench.every(Number.isFinite), "parseIndexCSV must align NEPSE returns");
@@ -275,20 +278,89 @@ test("scheduler shouldScrapeNow uses drift-safe 15-minute window at 4 PM NPT", (
   assert.equal(shouldScrapeNow(new Date("2026-12-20T10:35:00Z")), false);
 });
 
-test("filingCatalystOverlay and computeNrbMacroScale stay bounded and penalize lock-in/dilution", () => {
+import { getCgtRates } from "../src/config/constants.js";
+
+test("filingCatalystOverlay and computeNrbMacroScale stay bounded, expire stale records (M10), and penalize lock-in/dilution", () => {
+  const today = new Date().toISOString().slice(0, 10);
   const features = {
-    nrbMacro: { stance: "tightening", margin_lending_stance: "tightening", macro_exposure_scale: 0.40 },
+    date: today,
+    nrbMacro: { stance: "tightening", margin_lending_stance: "tightening", macro_exposure_scale: 0.40, published_at: today },
     bySymbol: {
-      DIVCO: { catalyst_score: 0.55, lockin_expiry_warning: false, dilution_pressure: 0 },
-      LOCKCO: { catalyst_score: 0.10, lockin_expiry_warning: true, dilution_pressure: 0.7 },
+      DIVCO: { catalyst_score: 0.55, lockin_expiry_warning: false, dilution_pressure: 0, date: today },
+      LOCKCO: { catalyst_score: 0.10, lockin_expiry_warning: true, dilution_pressure: 0.7, date: today },
+      STALECO: { catalyst_score: 0.80, lockin_expiry_warning: false, dilution_pressure: 0, date: "2020-01-01" },
     },
   };
-  const adj = filingCatalystOverlay(["DIVCO", "LOCKCO", "NONE"], features);
+  const adj = filingCatalystOverlay(["DIVCO", "LOCKCO", "STALECO", "NONE"], features);
   assert.ok(adj[0] > 0.4 && adj[0] <= 0.65, `DIVCO should receive bounded positive overlay (got ${adj[0]})`);
   assert.ok(adj[1] <= -0.55 && adj[1] >= -0.85, `LOCKCO lock-in expiry must receive strong negative overlay (got ${adj[1]})`);
-  assert.equal(adj[2], 0, "untagged stock stays neutral");
+  assert.equal(adj[2], 0, "stale filing (>30d old) must expire to 0 (M10)");
+  assert.equal(adj[3], 0, "untagged stock stays neutral");
 
   const macro = computeNrbMacroScale(features);
   assert.equal(macro.stance, "tightening");
   assert.equal(macro.scale, 0.75, "macro scale must clamp conservatively to [0.75, 1.0]");
+});
+
+test("C9 dated NEPSE CGT rates (5%/3.75% from 2026-09-22, 10%/7.5% Jul-Sep 2026, 7.5%/5% prior) and sell tax handling", () => {
+  assert.deepEqual(getCgtRates("2026-06-01"), { shortTerm: 0.075, longTerm: 0.05 });
+  assert.deepEqual(getCgtRates("2026-08-01"), { shortTerm: 0.10, longTerm: 0.075 });
+  assert.deepEqual(getCgtRates("2026-10-01"), { shortTerm: 0.05, longTerm: 0.0375 });
+  assert.deepEqual(getCgtRates("2026-10-01", "institutional"), { shortTerm: 0.10, longTerm: 0.10 });
+
+  // Sell with unknown cost basis flags cgtIncluded=false explicitly
+  const noBasis = calcNEPSECost(100_000, { isSell: true });
+  assert.equal(noBasis.cgt, 0);
+  assert.equal(noBasis.cgtIncluded, false);
+  assert.ok(noBasis.cgtNote && noBasis.cgtNote.includes("CGT not included"));
+
+  // Sell with profit charges 5.0% short-term / 3.75% long-term on profit
+  const stSell = calcNEPSECost(100_000, { isSell: true, profitRs: 20_000, longTerm: false, tradeDate: "2026-10-01" });
+  const ltSell = calcNEPSECost(100_000, { isSell: true, profitRs: 20_000, longTerm: true, tradeDate: "2026-10-01" });
+  assert.equal(stSell.cgt, 1000);
+  assert.equal(ltSell.cgt, 750);
+  assert.equal(stSell.cgtIncluded, true);
+
+  // buildBridgeTrades passes WACC cost basis when present
+  const bridgeOut = buildBridgeTrades({
+    signalData: [{ ticker: "NABIL", weight: 0.0, signal: -1.0, sector: "Commercial Bank" }],
+    tickers: ["NABIL"],
+    lastPrices: [600],
+    userPortfolio: [{ symbol: "NABIL", quantity: 100, wacc: 400 }],
+  });
+  assert.ok(bridgeOut.bridge[0].costData.cgt > 0, "SELL bridge trade with WACC must include CGT");
+});
+
+test("M2 date-based NEPSE ±15% circuit limit from 2026-04-20 preserves 27.75% 2-day loss without ±11.5% clipping", () => {
+  const lines = ["Date,STK"];
+  for (let d = 10; d <= 19; d++) lines.push(`2026-04-${d},100`);
+  lines.push("2026-04-20,85");
+  lines.push("2026-04-21,72.25");
+  const parsed = parseCSVData(lines.join("\n"));
+  const nD = parsed.returns[0].length;
+  const twoDayRet = Math.exp(parsed.returns[0][nD - 2] + parsed.returns[0][nD - 1]) - 1;
+  assert.ok(Math.abs(twoDayRet - (-0.2775)) < 1e-4, `Expected -27.75% 2-day move preserved, got ${(twoDayRet * 100).toFixed(2)}%`);
+  assert.equal(parsed.corporateActionFlags.length, 0, "Legitimate -15% sessions from 2026-04-20 must not be flagged");
+});
+
+test("M4 & C9 walkForward charges CGT on profitable sells and period-table txCost matches headline txDrag", async () => {
+  const nD = 180;
+  // Uptrending stocks for 100 days (generating unrealized profit), then bear drop triggering bear-gate exit
+  const rets = Array.from({ length: 4 }, () =>
+    Array.from({ length: nD }, (_, d) => (d < 110 ? 0.004 : -0.008))
+  );
+  const sectors = [0, 0, 1, 1];
+  const regimeMap = new Array(nD).fill("calm");
+  const dates = Array.from({ length: nD + 1 }, (_, i) => new Date(Date.UTC(2026, 0, 1) + i * 86400000).toISOString().slice(0, 10));
+  const out = await walkForward(rets, sectors, 2, regimeMap, 40, 30, 10, 0.15, 4, 0.0045, 0.55, 0.45, 0.95, 0.25, 0.28, 0.35, 0.30, {
+    dates, topN: 4, trendMA: 20, bearFloor: 0.0, cashYield: 0.0,
+  });
+
+  const periodTxSum = out.periods.reduce((a, p) => a + p.txCostFrac * 100, 0);
+  assert.ok(
+    Math.abs(periodTxSum - out.m.txDrag) <= 0.02,
+    `M4: period-table txCost (${periodTxSum.toFixed(3)}%) must match headline txDrag (${out.m.txDrag}%)`
+  );
+  assert.ok(out.m.cgtDrag > 0, `C9: profitable sells must incur positive CGT drag (got ${out.m.cgtDrag}%)`);
+  assert.ok(typeof out.survivorshipBiasWarning === "string" && out.survivorshipBiasWarning.includes("survivorship"));
 });

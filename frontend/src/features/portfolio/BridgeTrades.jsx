@@ -174,9 +174,11 @@ function BridgeTrades({ result, userPortfolioCount, refreshKey }) {
             </div>
             {tradesWithCost.some(t => t.action === "SELL") && (
               <div style={{ marginTop: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.negative}14`, border: `1px solid ${K.negative}33`, borderRadius: RADIUS.sm, fontSize: 12, color: K.textSecondary, lineHeight: 1.7 }}>
-                <span style={{ color: K.negative, fontWeight: 600 }}>Capital gains tax (sellers)</span><br />
-                Individual investors: <span style={{ color: K.text }}>5%</span> if held &gt;365 days · <span style={{ color: K.text }}>7.5%</span> if held ≤365 days<br />
-                CGT is on <em>net profit</em>, not turnover — enter buy prices to calculate.
+                <span style={{ color: K.negative, fontWeight: 600 }}>Capital gains tax (sellers — effective 22 Sept 2026)</span><br />
+                Resident individuals: <span style={{ color: K.text }}>3.75%</span> if held &gt;365 days · <span style={{ color: K.text }}>5.0%</span> if held ≤365 days · Institutional: <span style={{ color: K.text }}>10%</span><br />
+                {tradesWithCost.some(t => t.action === "SELL" && t.cost?.cgtIncluded === false)
+                  ? <em>Tax not included in totals above — upload buy cost basis (WACC) to compute sell CGT.</em>
+                  : <span>CGT included above from uploaded cost basis.</span>}
               </div>
             )}
             <div style={{ marginTop: SP.sm, fontSize: 11, color: K.textMuted, lineHeight: 1.6 }}>

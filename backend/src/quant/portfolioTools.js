@@ -220,7 +220,17 @@ function buildBridgeTrades({ signalData, tickers, lastPrices, userPortfolio, fal
   const bridgeWithCosts = bridge.map(b => {
     const tradeUnits = (b.action !== "HOLD" && b.units !== null) ? Math.abs(b.units) : null;
     const turnover = (b.price && tradeUnits) ? b.price * tradeUnits : null;
-    const costData = turnover ? calcNEPSECost(turnover, { isSell: b.action === "SELL" }) : null;
+    const userPos = portfolioByTicker[b.ticker];
+    const costBasis = userPos
+      ? (userPos.wacc ?? userPos.avgCost ?? userPos.buyPrice ?? userPos.purchasePrice ?? null)
+      : null;
+    const profitRs = (b.action === "SELL" && b.price && tradeUnits && Number.isFinite(costBasis) && costBasis > 0)
+      ? (b.price - costBasis) * tradeUnits
+      : null;
+    const longTerm = Boolean(userPos && Number.isFinite(userPos.holdingDays) && userPos.holdingDays > 365);
+    const costData = turnover
+      ? calcNEPSECost(turnover, { isSell: b.action === "SELL", profitRs, longTerm })
+      : null;
     return { ...b, costData };
   });
 

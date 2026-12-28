@@ -38,7 +38,7 @@ python3 ../ml/generate_gold_sft.py --max-notices 200
 ```
 
 ### 2. SFT Fine-Tuning of `Inkling-2-Mini` on Colab (`--gpu A100`)
-Install Colab dependencies inside your Colab session (`pip install -q torch transformers peft trl bitsandbytes datasets accelerate`), mount Google Drive (`colab drivemount`), and **always run `--dry-run` first**:
+Install Colab dependencies inside your Colab session (`pip install -q -U unsloth "google-genai>=3.8.0" pypdf requests beautifulsoup4 && pip install -q --no-deps --upgrade "transformers>=5.24.0"`), mount Google Drive (`colab drivemount`), and **always run `--dry-run` first**:
 ```bash
 # 5-example, 1-step dry run (< 0.5 CU) to verify VRAM & Drive checkpointing
 colab run --gpu A100 "python3 backend/ml/train_sft_colab.py \

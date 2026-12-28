@@ -181,18 +181,23 @@ def build_company_name_map(tickers: "set[str]") -> "dict[str, str]":
 _DYNAMIC_NAME_MAP: "dict[str, str]" = dict(COMPANY_NAME_MAP)
 
 def tag_tickers(text: str, tickers: "set[str]", name_map: "dict[str, str] | None" = None) -> "list[str]":
-    upper = text.upper()
-    lower = text.lower()
+    if not text:
+        return []
     found = set()
-    # 1. Direct ticker symbol match (word-bounded)
+    # 1. Direct ticker symbol match ONLY in original uppercase (M9: 'upper'/'shine' prose != UPPER/SHINE)
     for t in tickers:
-        if len(t) >= 2 and re.search(r"\b" + re.escape(t) + r"\b", upper):
+        if len(t) >= 2 and re.search(r"\b" + re.escape(t) + r"\b", text):
             found.add(t)
-    # 2. Company name match (word-bounded to avoid substring false positives like "nim" in "minimum")
+    # 2. Longest-first company name match consuming matched spans (M9: 'Sun Nepal Life' != NLIC)
     active_map = name_map if name_map is not None else _DYNAMIC_NAME_MAP
-    for name, ticker in active_map.items():
-        if ticker in tickers and re.search(r"\b" + re.escape(name) + r"\b", lower):
+    remaining = re.sub(r"\s+", " ", text.lower())
+    for name, ticker in sorted(active_map.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if ticker not in tickers or len(name) < 6:
+            continue
+        pat = r"(?<!\w)" + re.escape(name) + r"(?!\w)"
+        if re.search(pat, remaining):
             found.add(ticker)
+            remaining = re.sub(pat, " ", remaining)
     return sorted(found)
 
 
@@ -556,6 +561,11 @@ def main():
     neg = sum(1 for i in all_items if i["sentiment_hint"] == "negative")
     neu = sum(1 for i in all_items if i["sentiment_hint"] == "neutral")
     tagged = sum(1 for i in all_items if i["tickers_mentioned"])
+
+    # M11: Preserve last good news file if scrape failed or returned too few items
+    if len(all_items) < 5:
+        print(f"  ERROR: Only {len(all_items)} news items scraped. Keeping previous {OUTPUT_FILE} untouched.")
+        raise SystemExit(1)
 
     output = {
         "scraped_at":  datetime.now(timezone.utc).isoformat(),

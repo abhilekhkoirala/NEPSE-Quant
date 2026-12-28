@@ -129,27 +129,24 @@ INDEX_SYMBOLS = {
 }
 
 _NON_EQUITY_NAME_RE = re.compile(
-    r"\b(?:mutual\s+fund|index\s+fund|growth\s+fund|equity\s+fund|balanced\s+fund|"
-    r"select\s+fund|closed[\s-]*end|open[\s-]*end|investment\s+growth\s+scheme|scheme|"
-    r"debenture|bond|promoter|preference|stock\s+exchange|sub[\s-]*index|index)\b",
+    r"\b(?:fund|closed[\s-]*end|open[\s-]*end|scheme|yojana|"
+    r"debenture|bond|promot[eo]r|preference|stock\s+exchange|sub[\s-]*index|index)\b",
     re.IGNORECASE,
 )
-# Nepali mutual fund schemes end in "Yojana" (but NOT "Pariyojana" = hydro project)
-_MF_YOJANA_RE = re.compile(r"\byojana\b", re.IGNORECASE)
 _DEBENTURE_SYM_RE = re.compile(r"^[A-Z]{1,6}D?\d{2,4}[A-Z]?$")
 
 
 def is_ordinary_equity(symbol: str, name: str) -> bool:
     """Return True only for ordinary tradeable NEPSE equities (exclude indices,
-    debentures/bonds, promoter shares, and closed-end mutual funds)."""
+    debentures/bonds, promoter/promotor shares, preference shares, and mutual funds).
+    Note (C8): Merolagani's live listing omits historical delisted/merged companies,
+    so backtest results on this scraped universe carry survivorship bias."""
     sym = symbol.upper().strip()
     if sym in INDEX_SYMBOLS:
         return False
     if sym.endswith("PO") or _DEBENTURE_SYM_RE.match(sym):
         return False
-    if _NON_EQUITY_NAME_RE.search(name):
-        return False
-    if _MF_YOJANA_RE.search(name):
+    if _NON_EQUITY_NAME_RE.search(name or ""):
         return False
     return True
 
@@ -175,7 +172,7 @@ def fetch_all_tickers() -> "list[dict]":
     raw = resp.json()
 
     companies = []
-    skipped_non_eq = 0
+    excluded = []
     for item in raw:
         # Format: "ADBL (Agriculture Development Bank Limited)"
         text = list(item.values())[0] if isinstance(item, dict) else str(item)
@@ -184,12 +181,15 @@ def fetch_all_tickers() -> "list[dict]":
             symbol = match.group(1).strip()
             name   = match.group(2).strip()
             if not is_ordinary_equity(symbol, name) and symbol not in PORTFOLIO_TICKERS:
-                skipped_non_eq += 1
+                excluded.append(f"{symbol} ({name})")
                 continue
             sector = classify_sector(name, symbol)
             companies.append({"symbol": symbol, "name": name, "sector": sector})
 
-    print(f" {len(companies)} ordinary equities found ({skipped_non_eq} indices/MFs/debentures/promoters excluded)")
+    print(f" {len(companies)} ordinary equities found ({len(excluded)} non-equities excluded)")
+    if excluded:
+        sample = ", ".join(excluded[:10])
+        print(f"  Excluded sample: {sample}" + (" ..." if len(excluded) > 10 else ""))
     return companies
 
 

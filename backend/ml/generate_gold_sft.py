@@ -6,21 +6,19 @@ default model `gemini-helium`) with native PDF understanding and strict
 JSON Schema output to draft high-accuracy "gold" SFT training worksheets
 from raw official NRB Monetary Policy PDFs and Merolagani announcements.
 
-Key design choice (tool-assisted / zero-hallucination math):
-  - Gemini reads raw messy Nepali/English PDFs & notices and extracts
-    strictly grounded raw fields (`policy_rate_pct`, `interbank_rate_pct`,
-    `bonus_pct`, `cash_div_pct`, `right_share_ratio`, `bs_date`).
-  - Deterministic Python (`compute_dilution_ground_truth` & citation
-    grounding verifier) double-checks every numeric claim before writing
-    the example to `ml_datasets/nepse_sft_gold.jsonl`.
-
-Requirements:
-    pip install -U google-genai
+Safety guardrails:
+  - `--dry-run` writes strictly to `ml_datasets/nepse_sft_gold.dry_run.jsonl`
+    and NEVER overwrites the real `ml_datasets/nepse_sft_gold.jsonl` (C4).
+  - Uses the exact same bounded NRB/corporate prompt builders as SFT training
+    and production inference (`NRB_EXCERPT_MAX_CHARS=2400`) so answers are
+    never truncated and every extracted number is verified 100% present in
+    the saved prompt excerpt (C6, M20, M22).
+  - Rejects empty-text documents rather than bypassing grounding checks (M20).
 
 Usage:
     export GEMINI_API_KEY="your_key"
     cd backend/data
-    python3 ../ml/generate_gold_sft.py --dry-run      # 1 PDF + 3 notices (~$0.01)
+    python3 ../ml/generate_gold_sft.py --dry-run      # 1 PDF + 3 notices -> nepse_sft_gold.dry_run.jsonl
     python3 ../ml/generate_gold_sft.py --max-notices 200
 """
 
@@ -31,8 +29,17 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from extract_features import CORP_SYSTEM_PROMPT, NRB_SYSTEM_PROMPT
+from extract_features import (
+    CORP_SYSTEM_PROMPT,
+    NRB_EXCERPT_MAX_CHARS,
+    NRB_SYSTEM_PROMPT,
+    build_corp_user_prompt,
+    build_nrb_user_prompt,
+)
 from sft_grpo_pipeline import reward_citation_grounding
+
+DEFAULT_OUT = "ml_datasets/nepse_sft_gold.jsonl"
+DEFAULT_DRY_RUN_OUT = "ml_datasets/nepse_sft_gold.dry_run.jsonl"
 
 NRB_JSON_SCHEMA = {
     "type": "object",
@@ -50,6 +57,7 @@ NRB_JSON_SCHEMA = {
         "stance",
         "margin_lending_stance",
         "policy_rate_pct",
+        "interbank_rate_pct",
         "bank_rate_pct",
         "macro_exposure_scale",
         "summary",
@@ -95,7 +103,27 @@ CORP_JSON_SCHEMA = {
 }
 
 
-def generate_nrb_worksheet(client, model: str, doc: dict) -> dict | None:
+def resolve_output_path(out_arg: str, dry_run: bool) -> str:
+    """Never allow --dry-run to overwrite the real gold SFT file (C4)."""
+    if not dry_run:
+        return out_arg
+    if out_arg == DEFAULT_OUT:
+        return DEFAULT_DRY_RUN_OUT
+    if ".dry_run" in out_arg:
+        return out_arg
+    base, ext = os.path.splitext(out_arg)
+    return f"{base}.dry_run{ext or '.jsonl'}"
+
+
+def generate_nrb_worksheet(client, model: str, doc: dict) -> "dict | None":
+    doc_text = (doc.get("text") or "").strip()
+    if not doc_text:
+        print(f"  [skip] Empty extracted text for NRB doc: {doc.get('title')}")
+        return None
+
+    # Saved SFT prompt uses the exact bounded excerpt Inkling-2-Mini sees at inference (M22)
+    saved_user_prompt = build_nrb_user_prompt(doc.get("title") or "", doc_text, max_chars=NRB_EXCERPT_MAX_CHARS)
+
     pdf_path = doc.get("pdf_path")
     parts = []
     if pdf_path and os.path.exists(pdf_path) and os.path.getsize(pdf_path) < 20 * 1024 * 1024:
@@ -105,17 +133,13 @@ def generate_nrb_worksheet(client, model: str, doc: dict) -> dict | None:
         parts.append({
             "type": "text",
             "text": (
-                f"Document Title: {doc.get('title')}\n"
-                "Read this official Nepal Rastra Bank PDF (English or Devanagari Nepali) carefully. "
-                "Extract exact policy rate, interbank rate, bank rate, margin-lending stance, and overall macro stance. "
-                "Never guess or invent numbers not explicitly printed in the PDF."
+                f"{saved_user_prompt}\n\n"
+                "Extract exact policy_rate_pct, interbank_rate_pct, bank_rate_pct, margin_lending_stance, "
+                "and overall stance strictly grounded in the excerpt above. Never invent numbers not present in the excerpt."
             ),
         })
     else:
-        parts.append({
-            "type": "text",
-            "text": f"Document Title: {doc.get('title')}\nExcerpt:\n{(doc.get('text') or '')[:14000]}",
-        })
+        parts.append({"type": "text", "text": saved_user_prompt})
 
     interaction = client.interactions.create(
         model=model,
@@ -131,10 +155,11 @@ def generate_nrb_worksheet(client, model: str, doc: dict) -> dict | None:
     if not raw_out:
         return None
     parsed = json.loads(raw_out)
-    # Guardrail: verify extracted numbers appear in PDF text when text is available
-    grounding = reward_citation_grounding(raw_out, doc.get("text") or "")
-    if grounding < 0.5 and doc.get("text"):
-        print(f"  [skip] NRB grounding check low ({grounding}) for {doc.get('title')}")
+
+    # Strict 100% grounding against the EXACT excerpt saved into the SFT user message (M20)
+    grounding = reward_citation_grounding(raw_out, saved_user_prompt)
+    if grounding < 1.0:
+        print(f"  [skip] NRB grounding check failed ({grounding} < 1.0) against saved excerpt for {doc.get('title')}")
         return None
 
     return {
@@ -143,19 +168,19 @@ def generate_nrb_worksheet(client, model: str, doc: dict) -> dict | None:
         "grounding_score": grounding,
         "messages": [
             {"role": "system", "content": NRB_SYSTEM_PROMPT},
-            {"role": "user", "content": f"Document Title: {doc.get('title')}\nExcerpt:\n{(doc.get('text') or '')[:8000]}"},
+            {"role": "user", "content": saved_user_prompt},
             {"role": "assistant", "content": json.dumps(parsed, ensure_ascii=False)},
         ],
     }
 
 
-def generate_corp_worksheet(client, model: str, ann: dict) -> dict | None:
+def generate_corp_worksheet(client, model: str, ann: dict) -> "dict | None":
     tickers = ann.get("tickers") or []
-    notice_text = ann.get("text") or ann.get("title") or ""
+    notice_text = (ann.get("text") or ann.get("title") or "").strip()
     if not notice_text:
         return None
 
-    user_msg = f"Tickers: {', '.join(tickers) if tickers else 'UNKNOWN'}\nNotice: {notice_text}"
+    user_msg = build_corp_user_prompt(tickers, notice_text)
     interaction = client.interactions.create(
         model=model,
         system_instruction=CORP_SYSTEM_PROMPT,
@@ -170,9 +195,9 @@ def generate_corp_worksheet(client, model: str, ann: dict) -> dict | None:
     if not raw_out:
         return None
     parsed = json.loads(raw_out)
-    grounding = reward_citation_grounding(raw_out, notice_text)
+    grounding = reward_citation_grounding(raw_out, user_msg)
     if grounding < 1.0:
-        print(f"  [skip] Hallucinated number caught (grounding={grounding}) on {tickers}")
+        print(f"  [skip] Ungrounded number caught (grounding={grounding}) on {tickers}")
         return None
 
     return {
@@ -190,11 +215,13 @@ def generate_corp_worksheet(client, model: str, ann: dict) -> dict | None:
 def main():
     parser = argparse.ArgumentParser(description="Draft verified gold SFT worksheets via Gemini Interactions API")
     parser.add_argument("--raw-in", default="nepse_filings_raw.json")
-    parser.add_argument("--out", default="ml_datasets/nepse_sft_gold.jsonl")
+    parser.add_argument("--out", default=DEFAULT_OUT)
     parser.add_argument("--model", default="gemini-helium", help="Current Gemini model (e.g. gemini-helium or gemini-4-neon)")
     parser.add_argument("--max-notices", type=int, default=100)
-    parser.add_argument("--dry-run", action="store_true", help="Process only 1 NRB PDF + 3 notices to verify before scaling")
+    parser.add_argument("--dry-run", action="store_true", help="Process only 1 NRB PDF + 3 notices into isolated .dry_run.jsonl")
     args = parser.parse_args()
+
+    out_path = resolve_output_path(args.out, args.dry_run)
 
     if not os.environ.get("GEMINI_API_KEY"):
         print("Error: GEMINI_API_KEY is not set in environment.")
@@ -214,13 +241,13 @@ def main():
     anns = anns[: (3 if args.dry_run else args.max_notices)]
 
     rows = []
-    print(f"Generating gold SFT worksheets with {args.model} ({len(nrb_docs)} NRB PDFs, {len(anns)} notices)...")
+    print(f"Generating gold SFT worksheets with {args.model} ({len(nrb_docs)} NRB PDFs, {len(anns)} notices) -> {out_path}")
     for doc in nrb_docs:
         try:
             row = generate_nrb_worksheet(client, args.model, doc)
             if row:
                 rows.append(row)
-                print(f"  [OK] NRB: {doc.get('title')[:60]}")
+                print(f"  [OK] NRB: {(doc.get('title') or '')[:60]}")
         except Exception as e:
             print(f"  [ERR] NRB {doc.get('title')}: {e}")
 
@@ -232,12 +259,12 @@ def main():
         except Exception as e:
             print(f"  [ERR] Notice {ann.get('tickers')}: {e}")
 
-    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-    with open(args.out, "w", encoding="utf-8") as f:
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    print(f"Saved {len(rows)} verified gold SFT worksheets -> {args.out}")
+    print(f"Saved {len(rows)} verified gold SFT worksheets -> {out_path}")
 
 
 if __name__ == "__main__":

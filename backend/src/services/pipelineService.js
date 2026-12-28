@@ -34,7 +34,7 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
 
   // NOTE: walkForward NEVER receives live fundamentals or live filings — guarantees zero lookahead bias!
   const {
-    curve, periods, yearlyBreakdown, splitHalfMetrics, trendGate, m, factorWeights,
+    curve, periods, yearlyBreakdown, splitHalfMetrics, survivorshipBiasWarning, trendGate, m, factorWeights,
   } = await walkForward(
     raw.returns, raw.sectors, raw.sectorNames.length, regimeMap,
     winSize, rebalStep, p.emb, p.diffAlpha, p.diffSteps, p.txCost,
@@ -191,6 +191,7 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
     periods,
     yearlyBreakdown,
     splitHalfMetrics,
+    survivorshipBiasWarning,
     trendGateState: liveTrendGate,
     nrbMacro,
     benchmarkLabel,
