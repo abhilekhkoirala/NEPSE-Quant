@@ -421,20 +421,102 @@ class AuditRegressionTests(unittest.TestCase):
             "2026-12-27",
         )
 
-    def test_s6_long_text_without_full_stops_preserves_rate_at_every_position(self):
+    def test_s6_t5_long_text_without_full_stops_preserves_exact_rate_at_all_1600_positions(self):
         filler = "macroeconomic review liquidity operations across commercial banks "
         rate_phrase = " the policy rate is 4.25 percent "
-        # Sweep 160 positions across chunk boundaries in a >3000-char text with NO periods/dandas
-        lost = 0
-        for pos in range(0, 1600, 10):
+        # T5: Sweep ALL 1,600 single-character positions across chunk boundaries to guarantee
+        # whitespace-only slicing NEVER truncates '4.25' to '4' or loses the rate.
+        wrong = []
+        for pos in range(0, 1600):
             prefix = (filler * 40)[:pos]
             suffix = (filler * 60)[: (3000 - pos)]
             doc_text = prefix + rate_phrase + suffix
             excerpt = ef.select_nrb_excerpt(doc_text, max_chars=2400)
             parsed = ef.deterministic_parse_nrb([{"title": "NRB", "text": excerpt}])
             if parsed["policy_rate_pct"] != 4.25:
-                lost += 1
-        self.assertEqual(lost, 0, f"Overlapping chunking must preserve rate at all 160 positions (lost {lost})")
+                wrong.append((pos, parsed["policy_rate_pct"]))
+        self.assertEqual(wrong, [], f"Whitespace-bounded chunking must preserve 4.25 at all 1,600 positions (wrong={wrong[:5]})")
+
+    def test_t1_t2_t3_t4_sentence_boundaries_unchanged_brackets_paired_lists_and_v4_cache(self):
+        self.assertGreaterEqual(ef.PARSER_VERSION, 4)
+
+        cases = [
+            # T1: Full stops preserved across sentences
+            ("The policy rate was left unchanged. Remittance inflows rose 12.5 percent.", None, None, None),
+            ("NRB kept the policy rate unchanged. Deposits grew by 7.2 percent.", None, None, None),
+            ("The Bank reviewed the bank rate. Lending rose 8 percent.", None, None, None),
+            (
+                "The policy rate was kept unchanged. Total deposits reached Rs. 7,200 billion, up 7.2 percent. The policy rate is 4.25 percent.",
+                4.25,
+                None,
+                None,
+            ),
+            # T2: Same-sentence unrelated topic & year-ending full stop, while preserving explicit 'unchanged at 4.25%'
+            ("The policy rate was unchanged while remittances rose 12.5 percent.", None, None, None),
+            ("The policy rate was unchanged in 2026. Remittances rose 12.5 percent.", None, None, None),
+            ("The policy rate was kept unchanged at 4.25 percent.", 4.25, None, None),
+            ("नीतिगत दर ४.२५ प्रतिशत यथावत राखिएको छ।", 4.25, None, None),
+            # T3: Parenthetical alias and 'interest rate corridor' must NOT cut off the stated rate
+            ("The policy rate (repo rate) is 4.25 percent.", 4.25, None, None),
+            ("The policy rate under the interest rate corridor is 4.25 percent.", 4.25, None, None),
+            # T4: Paired lists without 'respectively', trailing comparisons after 'respectively', and one-word अन्तरबैंक ब्याजदर
+            ("Policy rate and bank rate are 4.25 percent and 5.75 percent.", 4.25, None, 5.75),
+            ("Policy rate and bank rate remained unchanged while remittances rose 12.5 percent and exports grew 8.0 percent.", None, None, None),
+            (
+                "bank rate, policy rate and deposit collection rate are 5.75, 4.25 and 2.75 percent respectively, against 3.1 last year.",
+                4.25,
+                None,
+                5.75,
+            ),
+            ("अन्तरबैंक ब्याजदर २.९ प्रतिशत रहेको छ।", None, 2.9, None),
+        ]
+        for text, exp_policy, exp_ib, exp_bank in cases:
+            with self.subTest(text=text):
+                parsed = ef.deterministic_parse_nrb([{"title": "NRB", "text": text}])
+                self.assertEqual(parsed["policy_rate_pct"], exp_policy)
+                self.assertEqual(parsed["interbank_rate_pct"], exp_ib)
+                self.assertEqual(parsed["bank_rate_pct"], exp_bank)
+
+        # Verify v3 feature cache is rejected and re-parsed now that PARSER_VERSION == 4
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "filings_history"))
+            raw = {
+                "date": "2026-12-28",
+                "nrb_documents": [
+                    {
+                        "id": "nrb_t1",
+                        "title": "NRB Review",
+                        "text": "The policy rate was left unchanged. Remittance inflows rose 12.5 percent.",
+                        "url": "https://nrb.org.np/t1.pdf",
+                    }
+                ],
+                "announcements": [],
+            }
+            v3_bad_cache = {
+                "parser_version": 3,
+                "date": "2026-12-28",
+                "nrbMacro": {
+                    "stance": "neutral",
+                    "margin_lending_stance": "neutral",
+                    "policy_rate_pct": 12.5,
+                    "interbank_rate_pct": None,
+                    "bank_rate_pct": None,
+                    "macro_exposure_scale": 1.0,
+                    "summary": "bad v3",
+                    "cited_signals": [],
+                },
+                "announcementsExtracted": [],
+            }
+            with open(os.path.join(tmp, "filings_history", "2026-12-28.json"), "w", encoding="utf-8") as f:
+                json.dump(raw, f)
+            with open(os.path.join(tmp, "nepse_filing_features.json"), "w", encoding="utf-8") as f:
+                json.dump(v3_bad_cache, f)
+
+            sft_path, _ = sgp.build_datasets(tmp)
+            with open(sft_path, "r", encoding="utf-8") as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+            nrb_lbl = json.loads(rows[0]["messages"][2]["content"])
+            self.assertIsNone(nrb_lbl["policy_rate_pct"], "v3 cache with leaked policy_rate=12.5 must be ignored and re-parsed as None")
 
 
 if __name__ == "__main__":
