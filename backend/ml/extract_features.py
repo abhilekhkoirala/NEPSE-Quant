@@ -28,7 +28,7 @@ from datetime import datetime, timezone, timedelta
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from inkling_client import InklingClient
 
-PARSER_VERSION = 4  # Bump whenever extraction/label semantics change (R3/S1/T1)
+PARSER_VERSION = 5  # Bump whenever extraction/label semantics change (R3/S1/T1/Preeti)
 RAW_IN = "nepse_filings_raw.json"
 FEATURES_OUT = "nepse_filing_features.json"
 HISTORY_DIR = "filing_features_history"
@@ -67,6 +67,43 @@ Never invent figures not present in the notice."""
 
 
 _DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+
+# Legacy non-Unicode Nepali font (Preeti / Kantipur / Sagarmatha) signature tokens & mid-word glyph patterns
+_PREETI_TOKENS = (
+    "sf]", "df}", "gLlt", "cfly{s", "jif{", "k|lt", "a}+s",
+    "/fi6", "sfof{no", "ul/Psf", "ePsf", "d'b|f", "Aofhb/", "t/ntf",
+)
+_PREETI_WEIRD_WORD_RE = re.compile(
+    r"[A-Za-z][{}\[\]|\\+~`][A-Za-z]|[A-Za-z][\]}](?:\s|$)|[A-Za-z]{2,}/[A-Za-z]{2,}"
+)
+
+
+def is_garbled_preeti_text(text: str) -> bool:
+    """Detect legacy non-Unicode Nepali font encodings (Preeti/Kantipur/Sagarmatha)
+    whose raw PDF text extraction produces ASCII gibberish like
+    'cfly{s jif{ @)*@÷*# sf] df}lb|s gLlt'.
+
+    Returns False for clean English, clean Unicode Devanagari, or mixed text.
+    """
+    s = (text or "").strip()
+    if len(s) < 40:
+        return False
+    sample = s[:8000]
+    dev_chars = sum(1 for c in sample if "\u0900" <= c <= "\u097f")
+    if dev_chars >= 30 and (dev_chars / max(1, len(sample))) >= 0.05:
+        return False
+
+    token_hits = sum(sample.count(tok) for tok in _PREETI_TOKENS)
+    words = sample.split()
+    n_words = max(1, len(words))
+    weird_ratio = len(_PREETI_WEIRD_WORD_RE.findall(sample)) / n_words
+
+    if token_hits >= 3 and weird_ratio >= 0.05:
+        return True
+    if weird_ratio >= 0.18 and n_words >= 15:
+        return True
+    return False
+
 
 # T4: Support one-word 'अन्तरबैंक ब्याजदर' as well as spaced/hyphenated variants
 _INTERBANK_LABEL_PAT = r"(?:\binter[\s-]*bank(?:\s+interest)?\s+rate\b|अन्तर[\s-]*बैंक(?:\s*ब्याज)?[\s-]*दर)"
@@ -479,7 +516,9 @@ def _parse_paired_rate_list(sent: str) -> "tuple[bool, dict]":
 
 def deterministic_parse_nrb(nrb_docs: list) -> dict:
     """Deterministic Nepali + English parser for official NRB Monetary Policy PDFs."""
-    if not nrb_docs:
+    clean_docs = [d for d in (nrb_docs or []) if not is_garbled_preeti_text(d.get("text") or "")]
+    if not clean_docs:
+        had_preeti = bool(nrb_docs)
         return {
             "stance": "neutral",
             "margin_lending_stance": "neutral",
@@ -487,14 +526,18 @@ def deterministic_parse_nrb(nrb_docs: list) -> dict:
             "interbank_rate_pct": None,
             "bank_rate_pct": None,
             "macro_exposure_scale": 1.0,
-            "summary": "No NRB monetary policy PDFs parsed yet — neutral default stance.",
+            "summary": (
+                "All scraped NRB PDFs used legacy Preeti font encoding — skipped garbled text."
+                if had_preeti
+                else "No NRB monetary policy PDFs parsed yet — neutral default stance."
+            ),
             "cited_signals": [],
             "source_title": None,
             "source_url": None,
             "extractor": "deterministic",
         }
 
-    primary = nrb_docs[0]
+    primary = clean_docs[0]
     text = _normalize_rate_text(primary.get("text") or "")
 
     # 0. Handle 'respectively' / 'क्रमशः' AND compound-subject paired lists explicitly,
@@ -742,8 +785,14 @@ def extract_all(raw_payload: dict, client: InklingClient) -> dict:
     mode_label = f"inkling-2 ({client.model})" if use_llm else "deterministic"
     print(f"  Extraction engine: {mode_label}")
 
-    # 1. NRB Macro extraction (shared prompt builder with SFT — M22, null-safe — C7)
-    nrb_docs = raw_payload.get("nrb_documents") or []
+    # 1. NRB Macro extraction (shared prompt builder with SFT — M22, null-safe — C7, skip Preeti gibberish)
+    raw_nrb_docs = raw_payload.get("nrb_documents") or []
+    nrb_docs = []
+    for d in raw_nrb_docs:
+        if is_garbled_preeti_text(d.get("text") or ""):
+            print(f"  [skip] Skipping legacy Preeti-encoded NRB PDF: {d.get('title')}")
+            continue
+        nrb_docs.append(d)
     nrb_macro = None
     if use_llm and nrb_docs:
         primary = nrb_docs[0]

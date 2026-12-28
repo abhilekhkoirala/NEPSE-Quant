@@ -16,7 +16,7 @@ NEPSE-Quant runs all quantitative modeling, scraping, and AI orchestration serve
   - IPO scoring against live sector signals and market regime
 - **Brain 2 — Document & Catalyst Intelligence (`backend/ml/`)**:
   - Scrapes official NRB Monetary Policy / Review PDFs and Merolagani corporate announcements with point-in-time archiving
-  - Extracts structured NRB macro rates (`policy_rate_pct`, `interbank_rate_pct`, `bank_rate_pct`, stance, margin-lending stance) and per-ticker corporate catalysts (bonus share, cash dividend, right-share dilution, lock-in expiry, red flags) via **Inkling-2-Mini** (Unsloth QLoRA on Google Colab) or deterministic offline Nepali/English parsing (`PARSER_VERSION = 4`)
+  - Extracts structured NRB macro rates (`policy_rate_pct`, `interbank_rate_pct`, `bank_rate_pct`, stance, margin-lending stance) and per-ticker corporate catalysts (bonus share, cash dividend, right-share dilution, lock-in expiry, red flags) via **Inkling-2-Mini** (Unsloth QLoRA on Google Colab) or deterministic offline Nepali/English parsing (`PARSER_VERSION = 5`)
   - Applies filings, fundamentals, and news overlays **strictly to the live portfolio** (never injected into historical walk-forward backtests to prevent lookahead bias)
 - **AI Analyst & Scheduler**:
   - Gemini-powered AI analyst with full backend quant/regime/news context

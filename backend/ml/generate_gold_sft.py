@@ -35,6 +35,7 @@ from extract_features import (
     NRB_SYSTEM_PROMPT,
     build_corp_user_prompt,
     build_nrb_user_prompt,
+    is_garbled_preeti_text,
 )
 from sft_grpo_pipeline import reward_citation_grounding
 
@@ -119,6 +120,9 @@ def generate_nrb_worksheet(client, model: str, doc: dict) -> "dict | None":
     doc_text = (doc.get("text") or "").strip()
     if not doc_text:
         print(f"  [skip] Empty extracted text for NRB doc: {doc.get('title')}")
+        return None
+    if is_garbled_preeti_text(doc_text):
+        print(f"  [skip] Legacy Preeti-encoded NRB PDF text cannot be grounded in saved excerpt: {doc.get('title')}")
         return None
 
     # Saved SFT prompt uses the exact bounded excerpt Inkling-2-Mini sees at inference (M22)

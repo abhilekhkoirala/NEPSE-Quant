@@ -1,6 +1,6 @@
 # Inkling-2-Mini Hybrid Intelligence & Colab SFT Workflow
 
-This folder implements **Brain 2 (Unstructured Document & Event Intelligence)** for NEPSE-Quant — built around **Unsloth QLoRA (`unsloth/Inkling-2-Mini`, `26.4B` MoE)** on **Google Colab (`A100` / `H100` / `L4`)**, optional **Gemini API** teacher worksheet generation, and an offline deterministic Nepali/English parser (`PARSER_VERSION = 4`).
+This folder implements **Brain 2 (Unstructured Document & Event Intelligence)** for NEPSE-Quant — built around **Unsloth QLoRA (`unsloth/Inkling-2-Mini`, `26.4B` MoE)** on **Google Colab (`A100` / `H100` / `L4`)**, optional **Gemini API** teacher worksheet generation, and an offline deterministic Nepali/English parser (`PARSER_VERSION = 5`).
 
 > **Quickest way to run**: Open [`NEPSE_Inkling2_Mini_SFT_GRPO.ipynb`](NEPSE_Inkling2_Mini_SFT_GRPO.ipynb) in Google Colab on an **A100** runtime.
 
@@ -13,7 +13,7 @@ This folder implements **Brain 2 (Unstructured Document & Event Intelligence)** 
 | `NEPSE_Inkling2_Mini_SFT_GRPO.ipynb` | End-to-end Google Colab notebook (Drive sync, dataset build, dry-run smoke test, SFT training, daily L4 inference) | Colab `A100` (train) / `L4` (inference) |
 | `../scrapers/scrape_filings.py` | Scrapes official NRB Monetary Policy PDFs & Merolagani announcements with `%PDF-` validation, partial-outage carry-forward (exit code `2`), and `first_seen_at` preservation | Local CPU or Colab |
 | `inkling_client.py` | OpenAI-compatible client (local Inkling-2-Mini or hosted Inkling-2-Small via NVIDIA NIM / Tinker) with `<|content_text|>` reply extraction | Local / Cloud API |
-| `extract_features.py` | Structured `nrbMacro` + per-announcement `announcementsExtracted` + merged `bySymbol` corporate catalysts (`PARSER_VERSION = 4`, shared prompt builders, offline deterministic fallback) | Local CPU or API |
+| `extract_features.py` | Structured `nrbMacro` + per-announcement `announcementsExtracted` + merged `bySymbol` corporate catalysts (`PARSER_VERSION = 5`, shared prompt builders, offline deterministic fallback) | Local CPU or API |
 | `sft_grpo_pipeline.py` | Builds per-announcement ChatML SFT JSONL + verifiable dilution-math GRPO prompts + typed reward verifiers (auto-ignores cached features older than `PARSER_VERSION`) | Local CPU |
 | `generate_gold_sft.py` | Optional Gemini (`gemini-helium`) teacher with native PDF reading, 100% excerpt grounding checks, isolated `--dry-run` (`.dry_run.jsonl`), and `.bak` backup guard | Local CPU + `GEMINI_API_KEY` |
 | `train_sft_colab.py` | Unsloth `FastModel` 4-bit NF4 QLoRA SFT trainer (`UNSLOTH_NF4_HYBRID_EXPERTS_ONLY=1`, reply-header unmasking, full-dataset mask verification, `--resume-from-checkpoint`, isolated `-dry-run/` output, peak VRAM 90% guard, live JSON generation check) | Colab `--gpu A100` / `--gpu H100` |

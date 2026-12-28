@@ -38,6 +38,7 @@ from extract_features import (
     build_nrb_user_prompt,
     deterministic_parse_announcement,
     deterministic_parse_nrb,
+    is_garbled_preeti_text,
 )
 
 _DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
@@ -330,18 +331,23 @@ def build_datasets(data_dir: str = "."):
             else:
                 print(f"  [re-parse] Ignoring outdated feature cache {os.path.basename(fp)} (parser_version={loaded_feat.get('parser_version')!r} < {PARSER_VERSION})")
 
-        # NRB macro extraction SFT pairs (bounded excerpt <= 2400 chars, verified 100% grounded)
+        # NRB macro extraction SFT pairs (bounded excerpt <= 2400 chars, verified 100% grounded, skip Preeti gibberish)
         nrb_docs = raw.get("nrb_documents") or []
         nrb_macro = feat.get("nrbMacro")
-        for idx, doc in enumerate(nrb_docs):
+        clean_nrb_idx = 0
+        for doc in nrb_docs:
             doc_text = (doc.get("text") or "").strip()
             if not doc_text:
+                continue
+            if is_garbled_preeti_text(doc_text):
+                print(f"  [skip] Skipping legacy Preeti-encoded NRB doc from SFT: {doc.get('title')}")
                 continue
             user_prompt = build_nrb_user_prompt(doc.get("title") or "", doc_text, max_chars=NRB_EXCERPT_MAX_CHARS)
             dedup_key = ("nrb", doc.get("id") or doc.get("url") or doc.get("title"))
             if dedup_key in seen_sft_keys:
                 continue
-            target_json = _build_nrb_target_from_excerpt(doc, user_prompt, nrb_macro if idx == 0 else None)
+            target_json = _build_nrb_target_from_excerpt(doc, user_prompt, nrb_macro if clean_nrb_idx == 0 else None)
+            clean_nrb_idx += 1
             if not target_json:
                 continue
             seen_sft_keys.add(dedup_key)

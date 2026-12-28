@@ -518,6 +518,53 @@ class AuditRegressionTests(unittest.TestCase):
             nrb_lbl = json.loads(rows[0]["messages"][2]["content"])
             self.assertIsNone(nrb_lbl["policy_rate_pct"], "v3 cache with leaked policy_rate=12.5 must be ignored and re-parsed as None")
 
+    def test_preeti_legacy_font_detection_and_filtering(self):
+        self.assertGreaterEqual(ef.PARSER_VERSION, 5)
+        preeti_sample = (
+            "cfly{s jif{ @)*@÷*# sf] df}lb|s gLltsf] jflif{s dLIff k|ltj]bg "
+            "g]kfn /fi6« a}+s s]Gb|Lo sfof{no afn'jf6f/, sf7df8f}+ t/ntf Joj:yfkg tyf Aofhb/ "
+            "df}lb|s gLltsf] sfof{Gjog l:ylt d'b|f:kmLlt ul/Psf] 5 ePsf] 5"
+        )
+        unicode_nepali = (
+            "आर्थिक वर्ष २०८३/८४ को मौद्रिक नीतिको पहिलो त्रैमासिक समीक्षा। "
+            "हालको नीतिगत दरलाई ४.२५ प्रतिशतमा यथावत् राखिएको छ।"
+        )
+        english_nrb = (
+            "Monetary Policy Review FY 2083/84: Nepal Rastra Bank kept the policy rate at 4.25 percent "
+            "and bank rate at 5.75 percent while foreign exchange reserves remained adequate (P/E 18.5)."
+        )
+        self.assertTrue(ef.is_garbled_preeti_text(preeti_sample))
+        self.assertFalse(ef.is_garbled_preeti_text(unicode_nepali))
+        self.assertFalse(ef.is_garbled_preeti_text(english_nrb))
+
+        # deterministic_parse_nrb must skip Preeti Doc 0 and parse clean Doc 1
+        parsed = ef.deterministic_parse_nrb([
+            {"id": "p1", "title": "Preeti PDF", "text": preeti_sample},
+            {"id": "u1", "title": "Unicode PDF", "text": unicode_nepali},
+        ])
+        self.assertEqual(parsed["policy_rate_pct"], 4.25)
+        self.assertEqual(parsed["source_title"], "Unicode PDF")
+
+        # build_datasets must exclude Preeti NRB doc from nepse_sft.jsonl
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "filings_history"))
+            raw = {
+                "date": "2026-12-28",
+                "nrb_documents": [
+                    {"id": "p1", "title": "Preeti PDF", "text": preeti_sample, "url": "https://nrb.org.np/p.pdf"},
+                    {"id": "u1", "title": "Unicode PDF", "text": unicode_nepali, "url": "https://nrb.org.np/u.pdf"},
+                ],
+                "announcements": [],
+            }
+            with open(os.path.join(tmp, "filings_history", "2026-12-28.json"), "w", encoding="utf-8") as f:
+                json.dump(raw, f)
+            sft_path, _ = sgp.build_datasets(tmp)
+            with open(sft_path, "r", encoding="utf-8") as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertIn("Unicode PDF", rows[0]["messages"][1]["content"])
+            self.assertEqual(json.loads(rows[0]["messages"][2]["content"])["policy_rate_pct"], 4.25)
+
 
 if __name__ == "__main__":
     unittest.main()
