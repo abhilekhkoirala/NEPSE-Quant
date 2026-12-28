@@ -33,6 +33,7 @@ from extract_features import (
     CORP_SYSTEM_PROMPT,
     NRB_EXCERPT_MAX_CHARS,
     NRB_SYSTEM_PROMPT,
+    PARSER_VERSION,
     build_corp_user_prompt,
     build_nrb_user_prompt,
     deterministic_parse_announcement,
@@ -225,9 +226,11 @@ def reward_fundamental_brier(prob_pred: float, actual_outcome: int) -> float:
 # ── Dataset Builders (SFT ChatML + Verifiable GRPO Prompts) ──────────────────
 
 def _build_nrb_target_from_excerpt(doc: dict, excerpt_prompt: str, feat_macro: dict = None) -> "dict | None":
-    """Build an NRB target JSON strictly grounded in `excerpt_prompt` (C2/C6/M20)."""
-    # Re-parse strictly on the excerpt shown to the model if feat_macro fails grounding on excerpt
+    """Build an NRB target JSON strictly grounded in `excerpt_prompt` (C2/C3/R3/M20).
+    Rejects any candidate label that omits a rate explicitly present in `excerpt_prompt`."""
     excerpt_only_doc = {**doc, "text": excerpt_prompt}
+    reparsed = deterministic_parse_nrb([excerpt_only_doc])
+
     candidate = None
     if feat_macro and isinstance(feat_macro, dict):
         cand = {
@@ -240,11 +243,15 @@ def _build_nrb_target_from_excerpt(doc: dict, excerpt_prompt: str, feat_macro: d
             "summary": feat_macro.get("summary", ""),
             "cited_signals": feat_macro.get("cited_signals", []),
         }
-        if reward_citation_grounding(json.dumps(cand, ensure_ascii=False), excerpt_prompt) == 1.0:
+        # R3: Reject candidate if it leaves any rate null when the excerpt states it
+        missing_rate = any(
+            reparsed.get(rk) is not None and cand.get(rk) is None
+            for rk in ("policy_rate_pct", "interbank_rate_pct", "bank_rate_pct")
+        )
+        if not missing_rate and reward_citation_grounding(json.dumps(cand, ensure_ascii=False), excerpt_prompt) == 1.0:
             candidate = cand
 
     if candidate is None:
-        reparsed = deterministic_parse_nrb([excerpt_only_doc])
         candidate = {
             "stance": reparsed["stance"],
             "margin_lending_stance": reparsed["margin_lending_stance"],
@@ -315,7 +322,13 @@ def build_datasets(data_dir: str = "."):
         feat = {}
         if fp and os.path.exists(fp):
             with open(fp, "r", encoding="utf-8") as f:
-                feat = json.load(f)
+                loaded_feat = json.load(f)
+            # C3/R3: Ignore cached feature files generated before PARSER_VERSION so stale/buggy
+            # Drive labels (e.g. null policy rates or 'no default' red flags) are never reused.
+            if (loaded_feat.get("parser_version") or 0) >= PARSER_VERSION:
+                feat = loaded_feat
+            else:
+                print(f"  [re-parse] Ignoring outdated feature cache {os.path.basename(fp)} (parser_version={loaded_feat.get('parser_version')!r} < {PARSER_VERSION})")
 
         # NRB macro extraction SFT pairs (bounded excerpt <= 2400 chars, verified 100% grounded)
         nrb_docs = raw.get("nrb_documents") or []

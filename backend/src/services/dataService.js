@@ -111,14 +111,28 @@ function parsePortfolioCSV(text) {
   const lines = text.trim().split(/\r?\n/);
   if (lines.length < 2) return [];
   const parseCSVLine = line => line.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/).map(c => c.trim().replace(/^"|"$/g, ""));
-  const headers = parseCSVLine(lines[0]);
-  const scripIdx = headers.findIndex(h => h.toLowerCase() === "scrip");
-  const qtyIdx = headers.findIndex(h => h.toLowerCase() === "current balance");
+  const headers = parseCSVLine(lines[0]).map(h => h.toLowerCase());
+  const scripIdx = headers.findIndex(h => h === "scrip" || h === "symbol");
+  const qtyIdx = headers.findIndex(h => h === "current balance" || h === "quantity" || h === "units");
   if (scripIdx === -1 || qtyIdx === -1) return [];
+
+  // C9: Optional cost-basis (WACC) & holding-period columns for live sell CGT
+  const waccIdx = headers.findIndex(h => ["wacc", "avg cost", "avg_cost", "buy price", "buy_price", "purchase price", "cost basis"].includes(h));
+  const daysIdx = headers.findIndex(h => ["holding days", "holding_days", "days held", "days_held"].includes(h));
+
   return lines.slice(1)
     .map(l => {
       const cols = parseCSVLine(l);
-      return { symbol: cols[scripIdx]?.toUpperCase(), quantity: parseFloat(cols[qtyIdx]) };
+      const item = { symbol: cols[scripIdx]?.toUpperCase(), quantity: parseFloat(cols[qtyIdx]) };
+      if (waccIdx !== -1) {
+        const w = parseFloat(cols[waccIdx]);
+        if (Number.isFinite(w) && w > 0) item.wacc = w;
+      }
+      if (daysIdx !== -1) {
+        const d = parseFloat(cols[daysIdx]);
+        if (Number.isFinite(d) && d >= 0) item.holdingDays = d;
+      }
+      return item;
     })
     .filter(p => p.symbol && p.symbol !== "TOTAL :" && !isNaN(p.quantity) && p.quantity > 0);
 }

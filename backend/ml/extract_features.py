@@ -3,7 +3,7 @@ Stage 1B — Inkling-2 Structured Feature Extractor for NEPSE & NRB Filings
 =========================================================================
 Reads raw filings (`nepse_filings_raw.json`) and live fundamentals
 (`nepse_fundamentals.json`) and produces strictly structured, point-in-time
-features (`nepse_filing_features.json` + `filing_features_history/YYYY-MM-DD.json`):
+features (`nepse_filing_features.json` + `filing_features_history/YYYY-MM-DD_HHMMSS.json`):
 
   1. `nrbMacro`: Nepal Rastra Bank monetary/liquidity regime parsed from
      official NRB Monetary Policy & Review PDFs:
@@ -12,18 +12,14 @@ features (`nepse_filing_features.json` + `filing_features_history/YYYY-MM-DD.jso
        - margin_lending_stance: "easing" | "neutral" | "tightening"
        - macro_exposure_scale: float in [0.75, 1.00] (long-only cash account)
        - cited_signals: list[str]
-  2. `announcementsExtracted`: Per-announcement extracted records (used as
-     uncorrupted 1-to-1 labels by SFT dataset builders — never merged across
-     different notices of the same ticker!).
+  2. `announcementsExtracted`: Per-announcement extracted records (1-to-1
+     uncorrupted labels for SFT dataset building).
   3. `bySymbol`: Per-ticker date-ordered merged corporate catalysts for live
-     portfolio overlay.
-
-Uses Inkling-2 (`INKLING_BASE_URL` / `INKLING_MODEL`) whenever reachable,
-and falls back cleanly to a domain-calibrated deterministic NEPSE/NRB parser
-when offline so the platform always stays operational.
+     portfolio overlay (preserves newest-first listing order for undated notices).
 """
 
 import json
+import math
 import os
 import re
 import sys
@@ -32,13 +28,13 @@ from datetime import datetime, timezone, timedelta
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from inkling_client import InklingClient
 
+PARSER_VERSION = 2  # Bump whenever extraction/label semantics change (R3)
 RAW_IN = "nepse_filings_raw.json"
 FEATURES_OUT = "nepse_filing_features.json"
 HISTORY_DIR = "filing_features_history"
 NPT_TZ = timezone(timedelta(hours=5, minutes=45))
 
 # Shared prompt budget across BOTH SFT training and production inference (M22)
-# 2400 chars fits comfortably inside 2048 tokens even for dense Devanagari UTF-8.
 NRB_EXCERPT_MAX_CHARS = 2400
 
 NRB_SYSTEM_PROMPT = """You are a Nepali quantitative macro analyst extracting structured monetary-policy features from official Nepal Rastra Bank (NRB) documents (English or Devanagari Nepali).
@@ -72,58 +68,108 @@ Never invent figures not present in the notice."""
 
 _DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 
-_NRB_SIGNAL_RE = re.compile(
-    r"(?:policy\s+rate|bank\s+rate|inter[\s-]*bank|standing\s+liquidity|deposit\s+collection|"
-    r"crr|slr|margin\s+lending|share\s+collateral|monetary\s+policy|inflation|foreign\s+exchange|"
-    r"नीतिगत\s+दर|बैंक\s+दर|अन्तर[\s-]*बैंक|शेयर\s+धितो|मार्जिन\s+कर्जा|तरलता|मौद्रिक\s+नीति)",
+_RATE_LABEL_RE = re.compile(
+    r"(?:\bpolicy\s+rate\b|\bbank\s+rate\b|\binter[\s-]*bank\s+rate\b|\bstanding\s+liquidity\b|"
+    r"\bdeposit\s+collection\b|\bcrr\b|\bslr\b|नीतिगत\s+दर|बैंक\s+दर|अन्तर[\s-]*बैंक\s+दर)",
     re.IGNORECASE,
 )
+
+_MACRO_CONTEXT_RE = re.compile(
+    r"(?:\bmargin\s+lending\b|\bshare\s+collateral\b|\bmonetary\s+policy\b|"
+    r"शेयर\s+धितो|मार्जिन\s+कर्जा|मौद्रिक\s+नीति|\bforeign\s+exchange\s+reserves?\b|विदेशी\s+विनिमय)",
+    re.IGNORECASE,
+)
+
+
+def _safe_float(val, default: float) -> float:
+    """Parse float safely without crashing on None, bool, or non-numeric strings (C7)."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        out = float(val)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _norm_digits(text: str) -> str:
     return (text or "").translate(_DEVANAGARI_DIGITS)
 
 
+def _normalize_rate_text(text: str) -> str:
+    """Normalize Devanagari digits, dashes, and wrapped single line breaks (R2)."""
+    s = _norm_digits(text)
+    s = re.sub(r"[\u2010-\u2015\u2212]", "-", s)
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    # Join wrapped single newlines inside a paragraph (PDF wrap: "नीतिगत दर\n4.25%")
+    # while preserving double-newline paragraph breaks.
+    s = re.sub(r"(?<!\n)\n(?!\n)", " ", s)
+    s = re.sub(r"[ \t]+", " ", s)
+    return s
+
+
 def select_nrb_excerpt(text: str, max_chars: int = NRB_EXCERPT_MAX_CHARS) -> str:
-    """Select the highest-signal NRB monetary policy paragraphs within `max_chars`
-    so training and inference prompts never exceed model context and never slice off
-    rate declarations or assistant JSON targets."""
+    """Rank sentences containing an explicit rate label + number FIRST (Tier 3),
+    then margin/policy context sentences (Tier 2), then opening context (Tier 1),
+    preserving original document order within `max_chars` (R1).
+
+    Prevents long page-1 boilerplate mentioning 'inflation'/'liquidity' from
+    crowding out policy/bank/interbank rate sentences on page 2+.
+    """
     raw = (text or "").strip()
     if len(raw) <= max_chars:
         return raw
 
-    # Split into paragraphs or line blocks
-    blocks = [b.strip() for b in re.split(r"\n{2,}", raw) if b.strip()]
-    if len(blocks) <= 1:
-        blocks = [b.strip() for b in raw.splitlines() if b.strip()]
-
-    selected = []
-    used = 0
-    # 1. Prioritize blocks containing explicit rate / policy / margin-lending keywords
-    picked_idx = set()
-    for idx, blk in enumerate(blocks):
-        if _NRB_SIGNAL_RE.search(blk):
-            chunk = blk[: max(200, max_chars - used)]
-            if used + len(chunk) + 2 <= max_chars:
-                selected.append((idx, chunk))
-                used += len(chunk) + 2
-                picked_idx.add(idx)
-            if used >= max_chars - 120:
-                break
-
-    # 2. Fill remaining budget with opening paragraphs in original order
-    for idx, blk in enumerate(blocks):
-        if idx in picked_idx:
+    norm = _normalize_rate_text(raw)
+    # Split into sentence-sized units so a single 2500-char page cannot eat the whole budget
+    units = []
+    for para in re.split(r"\n{2,}", norm):
+        para = para.strip()
+        if not para:
             continue
-        rem = max_chars - used - 2
-        if rem < 80:
-            break
-        chunk = blk[:rem]
-        selected.append((idx, chunk))
-        used += len(chunk) + 2
+        for sent in re.split(r"(?<=[।;])\s+|(?<!\d)\.\s+", para):
+            sent = sent.strip()
+            if not sent:
+                continue
+            # Cap oversized sentence chunks at 450 chars so multiple rate sentences always fit
+            if len(sent) > 450:
+                for i in range(0, len(sent), 450):
+                    units.append(sent[i : i + 450].strip())
+            else:
+                units.append(sent)
 
-    selected.sort(key=lambda pair: pair[0])
-    out = "\n\n".join(c for _, c in selected)
+    if not units:
+        return norm[:max_chars]
+
+    scored = []
+    for idx, u in enumerate(units):
+        has_rate_lbl = bool(_RATE_LABEL_RE.search(u))
+        has_num = bool(re.search(r"\d", u))
+        if has_rate_lbl and has_num:
+            tier = 3
+        elif has_rate_lbl or _MACRO_CONTEXT_RE.search(u):
+            tier = 2
+        else:
+            tier = 1
+        scored.append((tier, idx, u))
+
+    # Select highest-priority sentences first (within each tier, earliest first)
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    picked = []
+    used = 0
+    for tier, idx, u in scored:
+        sep = 2 if picked else 0
+        if used + len(u) + sep <= max_chars:
+            picked.append((idx, u))
+            used += len(u) + sep
+        elif tier == 3 and used + 120 <= max_chars:
+            # Always fit rate-bearing sentences even if slightly trimmed
+            rem = max_chars - used - sep
+            picked.append((idx, u[:rem]))
+            used += rem + sep
+
+    picked.sort(key=lambda pair: pair[0])
+    out = "\n\n".join(u for _, u in picked)
     return out[:max_chars]
 
 
@@ -139,50 +185,72 @@ def build_corp_user_prompt(tickers: list, notice_text: str, max_chars: int = 160
     return f"Tickers: {t_str}\nNotice: {(notice_text or '').strip()[:max_chars]}"
 
 
-def _normalize_rate_text(text: str) -> str:
-    """Normalize Devanagari digits, punctuation hyphens, and whitespace for rate extraction."""
-    s = _norm_digits(text)
-    s = re.sub(r"[\u2010-\u2015\u2212]", "-", s)  # normalize unicode dashes to ASCII hyphen
-    s = re.sub(r"[ \t]+", " ", s)
-    return s
+def _extract_rate_value_with_span(segment: str) -> "tuple[float | None, int]":
+    """Extract a percentage rate and its end offset inside `segment` (R2).
 
+    Handles:
+      - 'from 5.0% to 4.5%' / '5.0 प्रतिशतबाट घटाई 4.5%' -> returns 4.5
+      - 'raised by 0.5 percentage points to 5.5 percent' -> ignores 0.5 delta, returns 5.5
+      - '4.25%' / '4.25 percent' / '4.25 प्रतिशत' / 'at 2.9' -> returns exact value & span end
+    """
+    # 1. Explicit delta + target: "by 0.5 percentage points to 5.5 percent" / "50 bps to 5.5%"
+    delta_to_re = re.compile(
+        r"\bby\s+\d+(?:\.\d+)?\s*(?:percentage\s+points?|basis\s+points?|bps|pp)\s*"
+        r"(?:to|at)\s*(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत)?",
+        re.IGNORECASE,
+    )
+    m_dt = delta_to_re.search(segment)
+    if m_dt:
+        return float(m_dt.group(1)), m_dt.end()
 
-def _extract_rate_value(segment: str) -> "float | None":
-    """Extract a percentage rate from a short span after a rate label, handling
-    'from X% to Y%' / 'X प्रतिशतबाट घटाई Y%' updates by returning the NEW rate Y."""
-    # Explicit transition ("from 5.0% to 4.5%", "5.0 प्रतिशतबाट घटाई 4.5%", "5.0% बाट बढाई 6.0%")
+    # 2. Explicit transition: "5.0% to 4.5%", "5.0 प्रतिशतबाट घटाई 4.5 प्रतिशत"
     trans_re = re.compile(
         r"(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत)?\s*"
-        r"(?:to|बाट\s*(?:घटाई|घटाइ|बढाई|बढाइ|कम\s*गरी|वृद्धि\s*गरी)?)\s*"
+        r"(?:\bto\b|बाट\s*(?:घटाई|घटाइ|बढाई|बढाइ|कम\s*गरी|वृद्धि\s*गरी)?)\s*"
         r"(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत)?",
         re.IGNORECASE,
     )
     m_tr = trans_re.search(segment)
     if m_tr:
-        return float(m_tr.group(2))
+        return float(m_tr.group(2)), m_tr.end()
 
-    # Single rate value
-    m_single = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत)", segment, re.IGNORECASE)
+    # 3. Mask out standalone "by X percentage points / bps" deltas so they aren't misread as rates (R2)
+    masked = re.sub(
+        r"\bby\s+\d+(?:\.\d+)?\s*(?:percentage\s+points?|basis\s+points?|bps|pp)\b",
+        lambda m: " " * len(m.group(0)),
+        segment,
+        flags=re.IGNORECASE,
+    )
+    masked = re.sub(
+        r"\d+(?:\.\d+)?\s*(?:प्रतिशत\s*बिन्दु|आधार\s*बिन्दु)(?:ले)?",
+        lambda m: " " * len(m.group(0)),
+        masked,
+    )
+
+    # 4. Single rate value with % / percent / प्रतिशत
+    m_single = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|percent|प्रतिशत)", masked, re.IGNORECASE)
     if m_single:
-        return float(m_single.group(1))
-    # Fallback when label explicitly says "at 2.9" without trailing %
-    m_at = re.search(r"(?:at|is|to|=|:)\s*(\d+(?:\.\d+)?)\b", segment, re.IGNORECASE)
+        return float(m_single.group(1)), m_single.end()
+
+    # 5. Fallback when label says "at 2.9" / "is 4.25" without trailing %
+    m_at = re.search(r"(?:\bat\b|\bis\b|\bto\b|=|:)\s*(\d+(?:\.\d+)?)\b", masked, re.IGNORECASE)
     if m_at:
         val = float(m_at.group(1))
         if 0.0 <= val <= 30.0:
-            return val
-    return None
+            return val, m_at.end()
+    return None, 0
 
 
-def _extract_labeled_rate(text: str, label_pattern: str, window: int = 80) -> "tuple[float | None, tuple[int, int] | None]":
-    """Find label_pattern and parse the associated rate within `window` chars (stopping at sentence end)."""
+def _extract_labeled_rate(text: str, label_pattern: str, window: int = 90) -> "tuple[float | None, tuple[int, int] | None]":
+    """Find `label_pattern` and parse its rate within `window` chars, stopping at
+    clause/sentence boundaries AND returning the exact matched (start, end) span (R2)."""
     for m in re.finditer(label_pattern, text, re.IGNORECASE):
         tail = text[m.end() : m.end() + window]
-        # Stop at sentence break / newline so we don't bleed into unrelated figures
+        # Stop at sentence break (newline, danda, semicolon, period) or another rate label
         tail = re.split(r"[\n।;]|(?<!\d)\.(?!\d)", tail)[0]
-        val = _extract_rate_value(tail)
+        val, rel_end = _extract_rate_value_with_span(tail)
         if val is not None:
-            return val, (m.start(), m.end() + len(tail))
+            return val, (m.start(), m.end() + rel_end)
     return None, None
 
 
@@ -206,25 +274,32 @@ def deterministic_parse_nrb(nrb_docs: list) -> dict:
     primary = nrb_docs[0]
     text = _normalize_rate_text(primary.get("text") or "")
 
-    # 1. Policy rate (handles "policy rate 4.25%", "The policy rate is 4.25 percent.",
-    #    "नीतिगत दर ... ५.० प्रतिशतबाट घटाई ४.५ प्रतिशत")
+    # 1. Policy rate (handles wrapped lines, 'percent', 'from X to Y', 'by X percentage points to Y')
     policy_rate, _ = _extract_labeled_rate(text, r"(?:\bpolicy\s+rate\b|नीतिगत\s+दर)")
 
-    # 2. Interbank rate FIRST (handles interbank, inter-bank, inter bank, अन्तरबैंक, अन्तर-बैंक, अन्तर बैंक)
-    #    and strip matched interbank spans before searching for bank rate (C11).
+    # 2. Interbank rate FIRST, stripping ONLY the exact matched interbank label+value spans
+    #    so 'Interbank rate 2.9% and bank rate 5.75%' preserves 'bank rate 5.75%' (R2).
     interbank_label = r"(?:\binter[\s-]*bank\s+rate\b|अन्तर[\s-]*बैंक\s+दर)"
     interbank_rate, _ = _extract_labeled_rate(text, interbank_label)
-    text_without_interbank = re.sub(
-        interbank_label + r"[^\n।;]{0,60}",
-        " ",
-        text,
-        flags=re.IGNORECASE,
-    )
+
+    # Remove every interbank label + its own numeric value span (never blind 60-char deletion!)
+    text_without_interbank = text
+    while True:
+        _, span = _extract_labeled_rate(text_without_interbank, interbank_label)
+        if span is None:
+            # Also strip bare interbank label mentions without numbers so 'bank rate' inside 'interbank rate' can't match
+            cleaned = re.sub(interbank_label, " ", text_without_interbank, flags=re.IGNORECASE)
+            text_without_interbank = cleaned
+            break
+        s_idx, e_idx = span
+        text_without_interbank = (
+            text_without_interbank[:s_idx] + (" " * (e_idx - s_idx)) + text_without_interbank[e_idx:]
+        )
 
     # 3. Bank rate (strictly separate from interbank rate)
     bank_rate, _ = _extract_labeled_rate(text_without_interbank, r"(?:\bbank\s+rate\b|बैंक\s+दर)")
 
-    # 4. Sentence-scoped, word-bounded easing/tightening cues (M13: "executive" != "cut", "capital" != "cap")
+    # 4. Sentence-scoped, word-bounded easing/tightening cues (M13)
     sentences = [s.strip() for s in re.split(r"[\n।;]+|(?<!\d)\.(?!\d)", text) if s.strip()]
     rate_or_policy_ctx = re.compile(
         r"(?:\b(?:policy|bank|interest|repo|crr|slr|liquidity|monetary|credit|lending|rate|rates)\b|"
@@ -313,7 +388,8 @@ def deterministic_parse_nrb(nrb_docs: list) -> dict:
         "source_title": primary.get("title"),
         "source_url": primary.get("url"),
         "pages": primary.get("pages", 0),
-        "published_at": primary.get("published_at") or primary.get("date"),
+        "published_at": primary.get("published_at") if "published_at" in primary else primary.get("date"),
+        "first_seen_at": primary.get("first_seen_at"),
         "extractor": "deterministic",
     }
 
@@ -327,7 +403,6 @@ def deterministic_parse_announcement(ann: dict) -> dict:
     cash_div_pct = None
     right_ratio = None
 
-    # Bonus share: "15% bonus", "15 percent bonus", "bonus share of 15%", "bonus share of 15 percent"
     m_bonus = re.search(
         r"(\d+(?:\.\d+)?)\s*(?:%|percent)\s*bonus\b|\bbonus\s*(?:share)?\s*(?:of|at|@)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent)\b",
         low,
@@ -335,7 +410,6 @@ def deterministic_parse_announcement(ann: dict) -> dict:
     if m_bonus:
         bonus_pct = float(m_bonus.group(1) or m_bonus.group(2))
 
-    # Cash dividend: "10% cash dividend", "cash dividend of 10 percent"
     m_cash = re.search(
         r"(\d+(?:\.\d+)?)\s*(?:%|percent)\s*cash\s*dividend|\bcash\s*dividend\s*(?:of|at|@)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent)\b",
         low,
@@ -343,8 +417,6 @@ def deterministic_parse_announcement(ann: dict) -> dict:
     if m_cash:
         cash_div_pct = float(m_cash.group(1) or m_cash.group(2))
 
-    # Right share: "100% right share", "right share of 50 percent", "1:1 right share",
-    # "right share in the ratio of 10:4" (10 old -> 4 new => ratio 0.4)
     m_right_pct = re.search(
         r"(\d+(?:\.\d+)?)\s*(?:%|percent)\s*right(?:\s*share)?|\bright\s*share\s*(?:of|at|@)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent)\b",
         low,
@@ -367,7 +439,6 @@ def deterministic_parse_announcement(ann: dict) -> dict:
 
     lockin_warn = bool(re.search(r"\block[\s-]*in\s*(?:period|expir\w*|end\w*|unlock\w*)|\bpromoter\s+share\s+convert", low))
 
-    # Red flag with explicit negation guard (M14: "no default", "zero penalty", "not suspended")
     negated_rf = re.compile(
         r"\b(?:no|zero|without|not|never|free\s+of|nil)\s+(?:any\s+)?(?:suspend\w*|delist\w*|penalt\w*|default\w*|probe\w*|net\s+loss|negative\s+net\s+worth|sebon\s+action)\b"
     )
@@ -391,9 +462,7 @@ def deterministic_parse_announcement(ann: dict) -> dict:
         score = -0.60
     elif right_ratio is not None or re.search(r"\bright\s*shares?\b", low):
         ctype = "right_share_dilution"
-        # Leave right_share_ratio as None if unknown (M14); base dilution pressure conservatively
         dilution_pressure = min(1.0, right_ratio * 0.65) if right_ratio is not None else 0.35
-        # Keep catalyst_score neutral-to-mildly negative; filingsOverlay applies dilution penalty once (N6)
         score = -0.20
     elif bonus_pct is not None or cash_div_pct is not None or re.search(r"\bdividend\b", low):
         ctype = "bonus_share" if bonus_pct else "dividend"
@@ -406,6 +475,7 @@ def deterministic_parse_announcement(ann: dict) -> dict:
         ctype = "agm"
         score = 0.10
 
+    pub = ann.get("published_at") if "published_at" in ann else ann.get("date")
     return {
         "catalyst_type": ctype,
         "bonus_pct": bonus_pct,
@@ -415,8 +485,9 @@ def deterministic_parse_announcement(ann: dict) -> dict:
         "dilution_pressure": round(dilution_pressure, 3),
         "catalyst_score": round(max(-1.0, min(1.0, score)), 3),
         "summary": (ann.get("title") or "")[:200],
-        "published_at": ann.get("published_at") if "published_at" in ann else ann.get("date"),
-        "date": ann.get("published_at") or ann.get("date"),
+        "published_at": pub,
+        "first_seen_at": ann.get("first_seen_at"),
+        "date": pub,
         "source_url": ann.get("url"),
         "extractor": "deterministic",
     }
@@ -427,7 +498,7 @@ def extract_all(raw_payload: dict, client: InklingClient) -> dict:
     mode_label = f"inkling-2 ({client.model})" if use_llm else "deterministic"
     print(f"  Extraction engine: {mode_label}")
 
-    # 1. NRB Macro extraction (shared prompt builder with SFT — M22)
+    # 1. NRB Macro extraction (shared prompt builder with SFT — M22, null-safe — C7)
     nrb_docs = raw_payload.get("nrb_documents") or []
     nrb_macro = None
     if use_llm and nrb_docs:
@@ -435,52 +506,65 @@ def extract_all(raw_payload: dict, client: InklingClient) -> dict:
         user_prompt = build_nrb_user_prompt(primary.get("title") or "", primary.get("text") or "")
         llm_res = client.extract_json(NRB_SYSTEM_PROMPT, user_prompt, max_tokens=1200)
         if llm_res and llm_res.get("stance") in ("accommodative", "neutral", "tightening"):
-            scale = float(llm_res.get("macro_exposure_scale", 1.0))
+            scale = _safe_float(llm_res.get("macro_exposure_scale"), 1.0)
             nrb_macro = {
                 "stance": llm_res["stance"],
-                "margin_lending_stance": llm_res.get("margin_lending_stance", "neutral"),
-                "policy_rate_pct": llm_res.get("policy_rate_pct"),
-                "interbank_rate_pct": llm_res.get("interbank_rate_pct"),
-                "bank_rate_pct": llm_res.get("bank_rate_pct"),
+                "margin_lending_stance": llm_res.get("margin_lending_stance") or "neutral",
+                "policy_rate_pct": llm_res.get("policy_rate_pct") if isinstance(llm_res.get("policy_rate_pct"), (int, float)) and not isinstance(llm_res.get("policy_rate_pct"), bool) else None,
+                "interbank_rate_pct": llm_res.get("interbank_rate_pct") if isinstance(llm_res.get("interbank_rate_pct"), (int, float)) and not isinstance(llm_res.get("interbank_rate_pct"), bool) else None,
+                "bank_rate_pct": llm_res.get("bank_rate_pct") if isinstance(llm_res.get("bank_rate_pct"), (int, float)) and not isinstance(llm_res.get("bank_rate_pct"), bool) else None,
                 "macro_exposure_scale": round(max(0.75, min(1.0, scale)), 3),
                 "summary": str(llm_res.get("summary") or "")[:300],
                 "cited_signals": [str(x)[:160] for x in (llm_res.get("cited_signals") or [])[:5]],
                 "source_title": primary.get("title"),
                 "source_url": primary.get("url"),
                 "pages": primary.get("pages", 0),
-                "published_at": primary.get("published_at") or primary.get("date"),
+                "published_at": primary.get("published_at") if "published_at" in primary else primary.get("date"),
+                "first_seen_at": primary.get("first_seen_at"),
                 "extractor": f"inkling-2:{client.model}",
             }
     if nrb_macro is None:
         nrb_macro = deterministic_parse_nrb(nrb_docs)
 
-    # 2. Per-announcement extraction (preserved 1-to-1 in announcementsExtracted)
-    #    Sort announcements oldest -> newest before merging into bySymbol so newer notices win (M15).
-    raw_announcements = list(raw_payload.get("announcements") or [])
-    raw_announcements.sort(key=lambda a: str(a.get("published_at") or a.get("date") or ""))
+    # 2. Per-announcement extraction (1-to-1) & oldest->newest merge for bySymbol (R4, M15).
+    #    Listings arrive newest-first (index 0 = newest), so reversing ties via -orig_idx
+    #    guarantees newer notices always win even when dates are missing!
+    indexed_anns = list(enumerate(raw_payload.get("announcements") or []))
+    indexed_anns.sort(
+        key=lambda pair: (
+            1 if (pair[1].get("published_at") or pair[1].get("date")) else 0,
+            str(pair[1].get("published_at") or pair[1].get("date") or ""),
+            -pair[0],
+        )
+    )
 
     by_symbol = {}
     announcements_extracted = []
     recent_catalysts = []
 
-    for ann in raw_announcements:
+    for _, ann in indexed_anns:
         tickers = ann.get("tickers") or []
         parsed = None
         if use_llm and tickers:
             user_prompt = build_corp_user_prompt(tickers, ann.get("text") or ann.get("title") or "")
             llm_c = client.extract_json(CORP_SYSTEM_PROMPT, user_prompt, max_tokens=600)
             if llm_c and "catalyst_type" in llm_c:
+                # C7: Use _safe_float so null/malformed LLM numeric fields never abort extraction!
+                dil = _safe_float(llm_c.get("dilution_pressure"), 0.0)
+                cscore = _safe_float(llm_c.get("catalyst_score"), 0.0)
+                pub = ann.get("published_at") if "published_at" in ann else ann.get("date")
                 parsed = {
-                    "catalyst_type": str(llm_c.get("catalyst_type", "other")),
-                    "bonus_pct": llm_c.get("bonus_pct"),
-                    "cash_div_pct": llm_c.get("cash_div_pct"),
-                    "right_share_ratio": llm_c.get("right_share_ratio"),
+                    "catalyst_type": str(llm_c.get("catalyst_type") or "other"),
+                    "bonus_pct": llm_c.get("bonus_pct") if isinstance(llm_c.get("bonus_pct"), (int, float)) and not isinstance(llm_c.get("bonus_pct"), bool) else None,
+                    "cash_div_pct": llm_c.get("cash_div_pct") if isinstance(llm_c.get("cash_div_pct"), (int, float)) and not isinstance(llm_c.get("cash_div_pct"), bool) else None,
+                    "right_share_ratio": llm_c.get("right_share_ratio") if isinstance(llm_c.get("right_share_ratio"), (int, float)) and not isinstance(llm_c.get("right_share_ratio"), bool) else None,
                     "lockin_expiry_warning": bool(llm_c.get("lockin_expiry_warning", False)),
-                    "dilution_pressure": round(max(0.0, min(1.0, float(llm_c.get("dilution_pressure", 0.0)))), 3),
-                    "catalyst_score": round(max(-1.0, min(1.0, float(llm_c.get("catalyst_score", 0.0)))), 3),
+                    "dilution_pressure": round(max(0.0, min(1.0, dil)), 3),
+                    "catalyst_score": round(max(-1.0, min(1.0, cscore)), 3),
                     "summary": str(llm_c.get("summary") or ann.get("title") or "")[:200],
-                    "published_at": ann.get("published_at") if "published_at" in ann else ann.get("date"),
-                    "date": ann.get("published_at") or ann.get("date"),
+                    "published_at": pub,
+                    "first_seen_at": ann.get("first_seen_at"),
+                    "date": pub,
                     "source_url": ann.get("url"),
                     "extractor": f"inkling-2:{client.model}",
                 }
@@ -512,6 +596,7 @@ def extract_all(raw_payload: dict, client: InklingClient) -> dict:
                     "catalyst_score": parsed["catalyst_score"],
                     "summary": parsed["summary"],
                     "published_at": parsed["published_at"],
+                    "first_seen_at": parsed["first_seen_at"],
                     "date": parsed["date"],
                     "source_url": parsed["source_url"],
                     "extractor": parsed["extractor"],
@@ -529,20 +614,19 @@ def extract_all(raw_payload: dict, client: InklingClient) -> dict:
                 existing["catalyst_score"] = round(
                     max(-1.0, min(1.0, existing["catalyst_score"] + 0.5 * parsed["catalyst_score"])), 3
                 )
-                # Newer notice overwrites per-field while recording provenance (M15)
                 for field in ("bonus_pct", "cash_div_pct", "right_share_ratio"):
                     if parsed[field] is not None:
                         existing[field] = parsed[field]
                         existing["field_sources"][field] = parsed["source_url"]
-                if parsed["date"] and (not existing["date"] or str(parsed["date"]) >= str(existing["date"])):
-                    existing["date"] = parsed["date"]
-                    existing["published_at"] = parsed["published_at"]
-                    existing["summary"] = parsed["summary"]
-                    existing["source_url"] = parsed["source_url"]
+                # Later item in oldest->newest order is newer (dated OR reversed undated listing)
+                existing["date"] = parsed["date"] or existing["date"]
+                existing["published_at"] = parsed["published_at"] or existing["published_at"]
+                existing["first_seen_at"] = parsed["first_seen_at"] or existing["first_seen_at"]
+                existing["summary"] = parsed["summary"]
+                existing["source_url"] = parsed["source_url"]
                 if parsed["extractor"] != existing["extractor"]:
                     existing["extractor"] = "mixed"
 
-    # Keep recentCatalysts newest-first for UI display
     recent_catalysts.reverse()
 
     now_npt = datetime.now(NPT_TZ)
@@ -551,6 +635,7 @@ def extract_all(raw_payload: dict, client: InklingClient) -> dict:
     det_count = len(announcements_extracted) - llm_count
 
     return {
+        "parser_version": PARSER_VERSION,
         "extracted_at": now_npt.isoformat(),
         "date": today_str,
         "extractor_mode": mode_label,
@@ -580,7 +665,6 @@ def main():
         json.dump(features, f, ensure_ascii=False, indent=2)
 
     os.makedirs(HISTORY_DIR, exist_ok=True)
-    # Unique timestamped archive + latest daily pointer so same-day reruns never erase history (M10)
     ts_tag = datetime.now(NPT_TZ).strftime("%Y-%m-%d_%H%M%S")
     hist_path = os.path.join(HISTORY_DIR, f"{ts_tag}.json")
     with open(hist_path, "w", encoding="utf-8") as f:

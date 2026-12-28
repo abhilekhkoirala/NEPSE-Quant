@@ -162,6 +162,14 @@ def generate_nrb_worksheet(client, model: str, doc: dict) -> "dict | None":
         print(f"  [skip] NRB grounding check failed ({grounding} < 1.0) against saved excerpt for {doc.get('title')}")
         return None
 
+    # R3: Reject null rates when the saved excerpt explicitly contains a rate
+    from extract_features import deterministic_parse_nrb
+    ref = deterministic_parse_nrb([{"title": doc.get("title") or "", "text": saved_user_prompt}])
+    for rk in ("policy_rate_pct", "interbank_rate_pct", "bank_rate_pct"):
+        if ref.get(rk) is not None and parsed.get(rk) is None:
+            print(f"  [skip] NRB missing {rk}={ref[rk]} present in saved excerpt for {doc.get('title')}")
+            return None
+
     return {
         "task": "nrb_macro_extraction_gold",
         "teacher_model": model,
@@ -212,16 +220,36 @@ def generate_corp_worksheet(client, model: str, ann: dict) -> "dict | None":
     }
 
 
+def save_gold_rows_safely(out_path: str, rows: list, min_rows: int) -> bool:
+    """Write gold SFT rows ONLY when >= min_rows succeeded; back up any existing file first (R5)."""
+    if len(rows) < min_rows:
+        print(f"ERROR: Only {len(rows)} gold rows succeeded (minimum required: {min_rows}). Keeping existing {out_path} untouched.")
+        return False
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+        import shutil
+        bak_path = f"{out_path}.bak"
+        shutil.copy2(out_path, bak_path)
+        print(f"Backed up previous gold file -> {bak_path}")
+    with open(out_path, "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    print(f"Saved {len(rows)} verified gold SFT worksheets -> {out_path}")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description="Draft verified gold SFT worksheets via Gemini Interactions API")
     parser.add_argument("--raw-in", default="nepse_filings_raw.json")
     parser.add_argument("--out", default=DEFAULT_OUT)
     parser.add_argument("--model", default="gemini-helium", help="Current Gemini model (e.g. gemini-helium or gemini-4-neon)")
     parser.add_argument("--max-notices", type=int, default=100)
+    parser.add_argument("--min-rows", type=int, default=0, help="Minimum rows required to write output (default: 1 dry-run, 10 full)")
     parser.add_argument("--dry-run", action="store_true", help="Process only 1 NRB PDF + 3 notices into isolated .dry_run.jsonl")
     args = parser.parse_args()
 
     out_path = resolve_output_path(args.out, args.dry_run)
+    min_rows = args.min_rows if args.min_rows > 0 else (1 if args.dry_run else 10)
 
     if not os.environ.get("GEMINI_API_KEY"):
         print("Error: GEMINI_API_KEY is not set in environment.")
@@ -259,12 +287,8 @@ def main():
         except Exception as e:
             print(f"  [ERR] Notice {ann.get('tickers')}: {e}")
 
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        for r in rows:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-
-    print(f"Saved {len(rows)} verified gold SFT worksheets -> {out_path}")
+    if not save_gold_rows_safely(out_path, rows, min_rows=min_rows):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -123,6 +123,19 @@ def _extract_iso_date(text: str) -> "str | None":
     m2 = re.search(r"\b(20\d{2})/(\d{1,2})/(\d{1,2})\b", text)
     if m2:
         return f"{m2.group(1)}-{int(m2.group(2)):02d}-{int(m2.group(3)):02d}"
+    # R4: Handle English text dates like "Dec 27, 2026", "December 27, 2026", "27 Dec 2026"
+    for pat, fmts in [
+        (r"\b([A-Za-z]{3,9}\s+\d{1,2},?\s+20\d{2})\b", ("%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y")),
+        (r"\b(\d{1,2}\s+[A-Za-z]{3,9}\s+20\d{2})\b", ("%d %b %Y", "%d %B %Y")),
+    ]:
+        mt = re.search(pat, text)
+        if mt:
+            raw_d = re.sub(r"\s+", " ", mt.group(1).strip())
+            for fmt in fmts:
+                try:
+                    return datetime.strptime(raw_d, fmt).strftime("%Y-%m-%d")
+                except ValueError:
+                    continue
     return None
 
 
@@ -285,6 +298,29 @@ def scrape_nrb_macro_documents() -> "tuple[list, bool]":
         return docs, False
 
 
+def merge_with_previous_on_partial_outage(
+    announcements: list,
+    ann_ok: bool,
+    nrb_docs: list,
+    nrb_ok: bool,
+    prev_raw: "dict | None",
+) -> "tuple[list, list, list]":
+    """Carry forward last good source payload if one source fails so partial outages
+    never wipe good NRB PDFs or corporate announcements (M11)."""
+    stale = []
+    out_anns = announcements
+    out_nrb = nrb_docs
+    if not ann_ok or len(out_anns) == 0:
+        stale.append("merolagani")
+        if prev_raw and prev_raw.get("announcements"):
+            out_anns = prev_raw["announcements"]
+    if not nrb_ok or len(out_nrb) == 0:
+        stale.append("nrb")
+        if prev_raw and prev_raw.get("nrb_documents"):
+            out_nrb = prev_raw["nrb_documents"]
+    return out_anns, out_nrb, stale
+
+
 def main():
     now_npt = datetime.now(NPT_TZ)
     print("=" * 60)
@@ -293,7 +329,19 @@ def main():
     print("=" * 60)
 
     symbols, aliases = load_ticker_aliases()
+    # C6: Fail loudly instead of silently tagging zero tickers on a fresh Colab/VM
+    if not symbols:
+        print("  ERROR: Loaded 0 symbols — nepse_sectors.csv is missing or empty! Copy nepse_sectors.csv or run scrape_nepse.py first.")
+        sys.exit(1)
     print(f"  Loaded {len(symbols)} equity symbols ({len(aliases)} company-name aliases)")
+
+    prev_raw = None
+    if os.path.exists(RAW_OUT):
+        try:
+            with open(RAW_OUT, "r", encoding="utf-8") as f:
+                prev_raw = json.load(f)
+        except Exception:
+            prev_raw = None
 
     announcements, ann_ok = scrape_merolagani_announcements(symbols, aliases, max_items=50)
     tagged_cnt = sum(1 for a in announcements if a["tickers"])
@@ -307,11 +355,17 @@ def main():
         print("  ERROR: Both Merolagani and NRB scrapes returned 0 items. Keeping previous good file untouched.")
         sys.exit(1)
 
+    announcements, nrb_docs, stale_sources = merge_with_previous_on_partial_outage(
+        announcements, ann_ok, nrb_docs, nrb_ok, prev_raw
+    )
+    if stale_sources:
+        print(f"  Warning: Carried forward previous good data for stale source(s): {stale_sources}")
+
     today_str = now_npt.strftime("%Y-%m-%d")
     payload = {
         "scraped_at": now_npt.isoformat(),
         "date": today_str,
-        "stale_sources": [s for s, ok, cnt in [("merolagani", ann_ok, len(announcements)), ("nrb", nrb_ok, len(nrb_docs))] if not ok or cnt == 0],
+        "stale_sources": stale_sources,
         "announcement_count": len(announcements),
         "nrb_doc_count": len(nrb_docs),
         "nrb_documents": nrb_docs,
@@ -322,7 +376,6 @@ def main():
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
     os.makedirs(HISTORY_DIR, exist_ok=True)
-    # M10: Unique timestamped filename so same-day reruns never overwrite archive history
     hist_path = os.path.join(HISTORY_DIR, f"{now_npt.strftime('%Y-%m-%d_%H%M%S')}.json")
     with open(hist_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)

@@ -145,9 +145,12 @@ def main():
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(features, f, ensure_ascii=False, indent=2)
 
+    from datetime import datetime, timezone, timedelta
+
     hist_dir = os.path.join(args.data_dir, "filing_features_history")
     os.makedirs(hist_dir, exist_ok=True)
-    hist_path = os.path.join(hist_dir, f"{features['date']}.json")
+    ts_tag = datetime.now(timezone(timedelta(hours=5, minutes=45))).strftime("%Y-%m-%d_%H%M%S")
+    hist_path = os.path.join(hist_dir, f"{ts_tag}.json")
     with open(hist_path, "w", encoding="utf-8") as f:
         json.dump(features, f, ensure_ascii=False, indent=2)
 

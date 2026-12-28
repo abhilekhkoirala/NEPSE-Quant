@@ -212,6 +212,7 @@ test("parseCSVData does not backfill pre-IPO nulls, winsorizes >±11.5% glitches
   assert.ok(Number.isNaN(parsed.returns[1][0]), "pre-IPO return must be NaN, not 0 from future backfill");
   assert.ok(Number.isFinite(parsed.returns[1][10]), "post-IPO return must be finite");
   assert.ok(parsed.corporateActionFlags.length >= 1, "unadjusted 50% jump must be flagged in corporateActionFlags (M2)");
+  assert.ok(Number.isNaN(parsed.returns[0][4]), "extreme unadjusted 50% split must be excluded as NaN (R6)");
 
   const bench = parseIndexCSV(idxLines.join("\n"), parsed.dates);
   assert.ok(bench && bench.length === parsed.nD && bench.every(Number.isFinite), "parseIndexCSV must align NEPSE returns");
@@ -280,7 +281,7 @@ test("scheduler shouldScrapeNow uses drift-safe 15-minute window at 4 PM NPT", (
 
 import { getCgtRates } from "../src/config/constants.js";
 
-test("filingCatalystOverlay and computeNrbMacroScale stay bounded, expire stale records (M10), and penalize lock-in/dilution", () => {
+test("filingCatalystOverlay and computeNrbMacroScale stay bounded, expire stale/undated records (M10), and penalize lock-in/dilution", () => {
   const today = new Date().toISOString().slice(0, 10);
   const features = {
     date: today,
@@ -289,24 +290,37 @@ test("filingCatalystOverlay and computeNrbMacroScale stay bounded, expire stale 
       DIVCO: { catalyst_score: 0.55, lockin_expiry_warning: false, dilution_pressure: 0, date: today },
       LOCKCO: { catalyst_score: 0.10, lockin_expiry_warning: true, dilution_pressure: 0.7, date: today },
       STALECO: { catalyst_score: 0.80, lockin_expiry_warning: false, dilution_pressure: 0, date: "2020-01-01" },
+      UNDATEDCO: { catalyst_score: 0.80, lockin_expiry_warning: false, dilution_pressure: 0, date: null },
     },
   };
-  const adj = filingCatalystOverlay(["DIVCO", "LOCKCO", "STALECO", "NONE"], features);
+  const adj = filingCatalystOverlay(["DIVCO", "LOCKCO", "STALECO", "UNDATEDCO", "NONE"], features);
   assert.ok(adj[0] > 0.4 && adj[0] <= 0.65, `DIVCO should receive bounded positive overlay (got ${adj[0]})`);
   assert.ok(adj[1] <= -0.55 && adj[1] >= -0.85, `LOCKCO lock-in expiry must receive strong negative overlay (got ${adj[1]})`);
   assert.equal(adj[2], 0, "stale filing (>30d old) must expire to 0 (M10)");
-  assert.equal(adj[3], 0, "untagged stock stays neutral");
+  assert.equal(adj[3], 0, "undated filing must not inherit snapshot date forever (M10)");
+  assert.equal(adj[4], 0, "untagged stock stays neutral");
 
   const macro = computeNrbMacroScale(features);
   assert.equal(macro.stance, "tightening");
   assert.equal(macro.scale, 0.75, "macro scale must clamp conservatively to [0.75, 1.0]");
+
+  const undatedMacro = computeNrbMacroScale({ date: today, nrbMacro: { stance: "tightening", macro_exposure_scale: 0.8, published_at: null } });
+  assert.equal(undatedMacro.stale, true, "undated NRB macro doc must revert to neutral rather than inheriting scrape date");
+  assert.equal(undatedMacro.scale, 1.0);
 });
 
-test("C9 dated NEPSE CGT rates (5%/3.75% from 2026-09-22, 10%/7.5% Jul-Sep 2026, 7.5%/5% prior) and sell tax handling", () => {
+test("C9 dated NEPSE CGT rates, WACC CSV upload parsing, and sell tax handling", () => {
   assert.deepEqual(getCgtRates("2026-06-01"), { shortTerm: 0.075, longTerm: 0.05 });
   assert.deepEqual(getCgtRates("2026-08-01"), { shortTerm: 0.10, longTerm: 0.075 });
   assert.deepEqual(getCgtRates("2026-10-01"), { shortTerm: 0.05, longTerm: 0.0375 });
   assert.deepEqual(getCgtRates("2026-10-01", "institutional"), { shortTerm: 0.10, longTerm: 0.10 });
+
+  // Portfolio CSV upload parses optional WACC and Holding Days columns (C9)
+  const uploaded = setPortfolioFromCSV("Scrip,Current Balance,WACC,Holding Days\nNABIL,100,400,400\nNICA,50,300,120\n");
+  assert.equal(uploaded[0].wacc, 400);
+  assert.equal(uploaded[0].holdingDays, 400);
+  assert.equal(uploaded[1].wacc, 300);
+  assert.equal(uploaded[1].holdingDays, 120);
 
   // Sell with unknown cost basis flags cgtIncluded=false explicitly
   const noBasis = calcNEPSECost(100_000, { isSell: true });

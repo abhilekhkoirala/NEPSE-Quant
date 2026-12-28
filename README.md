@@ -96,7 +96,7 @@ The blended signal is re-normalised and filtered through quality (skew/volatilit
 
 ### Walk-Forward Backtest
 
-The backtest engine evaluates strategy performance out-of-sample with:
+The backtest engine evaluates walk-forward subperiod stability (noting survivorship bias on the currently listed universe and shared parameters across halves) with:
 
 - **Regime-gated position scaling**: Calm (1.0x), Stress (0.9x), Crisis (0.3x)
 - **Drawdown shield**: Progressive scaling at 26%, 47%, 74%, and 100% of the drawdown floor

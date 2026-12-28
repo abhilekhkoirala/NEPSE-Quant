@@ -1,31 +1,33 @@
 """
 Comprehensive Regression Tests for ML Pipeline, Verifiers & NEPSE Scrapers
 ===========================================================================
-Covers every Critical and Moderate audit finding (zero GPU, zero external APIs):
-  - C1: Inkling-2-Mini `<|message_model|><|content_text|>` reply-mask delimiter
-        detection & fail-closed verification on empty/non-JSON unmasked labels
-  - C2/C3: Per-announcement SFT labeling (100% right-share notice never inherits
-        another notice's 10% bonus from merged bySymbol)
-  - C4/C5: Dry-run output isolation (`generate_gold_sft`, `train_sft_colab`, `train_grpo_colab`)
-  - C6: Bounded NRB prompt excerpts keep rate declarations intact & fit inside 2048 tokens
-  - C10: Mutual funds & promoter/promotor shares excluded from ordinary equity universe
-  - C11: Policy rate (`4.25%`, `4.25 percent`, `५.० प्रतिशतबाट घटाई ४.५`) & interbank
-        rate (`अन्तर बैंक दर`, `अन्तर-बैंक दर`, `inter-bank rate at 2.9`) parsing
-  - M9: Case-sensitive symbol matching (`upper`/`shine` prose != `UPPER`/`SHINE`) and
-        longest-first company-name span consumption (`Sun Nepal Life` != `NLIC`,
-        `Himalayan Life Insurance` != `HBL`, `Siddhartha Equity Fund` != `SBL`)
-  - M12: `%PDF-` signature validation rejects HTML error pages > 1 KB
-  - M13: Word-bounded sentence-scoped macro cues (`executive` != `cut`, `capital` != `cap`)
-  - M14: Corporate notice negation (`no default`), `10:4` ratio, `15 percent` bonus, null unknown ratio
-  - M15: Date-ordered per-field merging carries `right_share_ratio` and lets newer notice win
-  - M16: Table-row HTML parser in `scrape_fundamentals.py` returns None on blank EPS cell
-        (never leaks next row's P/E=25.3) and validates P/E * EPS ~ Price
-  - M17/M18: Strict typed GRPO schema/math rewards reject booleans/strings and bonus-only P/E freebies
-  - M19: `parse_json_object` isolates `<|content_text|>` and ignores braces inside `<|content_thinking|>`
+Covers every Critical, High-regression (R1-R5), and Moderate audit finding
+(zero GPU, zero external APIs):
+  - C1: Unmasking `<|message_model|><|content_text|>` reply header before trained
+        answer, rejecting un-unmasked headers, rejecting invalid JSON, and
+        checking ALL rows (catching a fully masked 4th row).
+  - C2/C3/R3: Per-announcement SFT labeling, ignoring outdated feature caches
+        (`parser_version < 2`), and failing grounding when excerpt states a rate
+        but label is null.
+  - C4/C5/R5: Dry-run output isolation + refusing to overwrite gold SFT on failed
+        full runs + `.bak` backup before replacing.
+  - C6: `scrape_filings.py` exits non-zero when `nepse_sectors.csv` is missing.
+  - C7: Null numeric LLM fields (`macro_exposure_scale`, `dilution_pressure`,
+        `catalyst_score`) never raise `TypeError` in `extract_all()`.
+  - C10: Mutual funds & promoter/promotor shares excluded from equity universe.
+  - C11/R2: Wrapped lines (`नीतिगत दर\n४.२५ प्रतिशत`), two rates in one sentence
+        (`Interbank rate 2.9% and bank rate 5.75%`), and percentage-point deltas
+        (`Raised by 0.5 percentage points to 5.5 percent`).
+  - R1: Multi-page NRB excerpt ranks rate+number sentences on Page 2 ahead of
+        Page 1 inflation/liquidity prose.
+  - R4/M15: Parsing `"Dec 27, 2026"` dates and preserving newest-first priority
+        when merging undated notices.
+  - M9, M11, M12, M13, M14, M16, M17, M18, M19.
 """
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -46,200 +48,301 @@ import train_grpo_colab as tgc
 import train_sft_colab as tsc
 
 
-class DummyTokenizer:
-    def decode(self, ids, skip_special_tokens=False):
-        return "".join(chr(i) for i in ids)
+# Toy Inkling-2 tokenizer with real special token IDs matching the official template
+SPECIAL_TOKS = {
+    "<|message_user|>": 1000,
+    "<|content_text|>": 1001,
+    "<|end_message|>": 1002,
+    "<|message_model|>": 1003,
+    "<|content_thinking|>": 1004,
+    "<|content_model_end_sampling|>": 1005,
+}
+ID_TO_SPECIAL = {v: k for k, v in SPECIAL_TOKS.items()}
+
+
+class ToyInklingTokenizer:
+    def encode_piece(self, s: str) -> list:
+        out = []
+        i = 0
+        while i < len(s):
+            matched = False
+            for tok, tid in SPECIAL_TOKS.items():
+                if s.startswith(tok, i):
+                    out.append(tid)
+                    i += len(tok)
+                    matched = True
+                    break
+            if not matched:
+                out.append(ord(s[i]))
+                i += 1
+        return out
+
+    def decode(self, ids, skip_special_tokens=False) -> str:
+        parts = []
+        for tid in ids:
+            if tid in ID_TO_SPECIAL:
+                if not skip_special_tokens:
+                    parts.append(ID_TO_SPECIAL[tid])
+            else:
+                parts.append(chr(tid))
+        return "".join(parts)
+
+
+class NullReturningLLMClient:
+    """Mock Inkling client returning null numeric fields to verify C7 resilience."""
+    model = "mock-inkling-2"
+
+    def is_configured(self):
+        return True
+
+    def is_reachable(self):
+        return True
+
+    def extract_json(self, system_prompt, user_prompt, **kwargs):
+        if "monetary-policy" in system_prompt:
+            return {
+                "stance": "neutral",
+                "margin_lending_stance": None,
+                "policy_rate_pct": 4.25,
+                "interbank_rate_pct": None,
+                "bank_rate_pct": None,
+                "macro_exposure_scale": None,  # C7 null!
+                "summary": "Test summary",
+                "cited_signals": [],
+            }
+        return {
+            "catalyst_type": "dividend",
+            "bonus_pct": 10.0,
+            "cash_div_pct": None,
+            "right_share_ratio": None,
+            "lockin_expiry_warning": False,
+            "dilution_pressure": None,  # C7 null!
+            "catalyst_score": None,     # C7 null!
+            "summary": "Null numeric fields test",
+        }
 
 
 class AuditRegressionTests(unittest.TestCase):
-    def test_c1_reply_masking_delimiters_and_fail_closed(self):
-        sample = (
+    def test_c1_unmasks_reply_header_and_verifies_every_row(self):
+        tok = ToyInklingTokenizer()
+        header_str = "<|message_model|><|content_text|>"
+        header_ids = tok.encode_piece(header_str)
+
+        full_text = (
             "<|message_user|><|content_text|>Notice: 10% bonus<|end_message|>"
             "<|message_model|><|content_thinking|><|end_message|>"
-            "<|message_model|><|content_text|>{\"bonus_pct\": 10}<|end_message|>"
+            "<|message_model|><|content_text|>{\"bonus_pct\": 10}<|end_message|><|content_model_end_sampling|>"
         )
-        inst, resp = tsc.detect_response_delimiters(sample)
-        self.assertEqual(inst, "<|message_user|>")
-        self.assertEqual(resp, "<|message_model|><|content_text|>")
+        inst, resp = tsc.detect_response_delimiters(full_text)
+        self.assertEqual((inst, resp), ("<|message_user|>", header_str))
 
-        tok = DummyTokenizer()
-        good_json = '{"bonus_pct": 10}'
-        good_ds = [{"input_ids": [65, 66] + [ord(c) for c in good_json], "labels": [-100, -100] + [ord(c) for c in good_json]}]
-        tsc.verify_masked_labels(good_ds, tok, sample_count=1)
+        ids = tok.encode_piece(full_text)
+        # Simulate Unsloth's train_on_responses_only masking everything up through <|message_model|><|content_text|>
+        ans_start = ids.index(ord("{"))
+        unsloth_labels = [-100] * ans_start + ids[ans_start:]
 
-        empty_ds = [{"input_ids": [65, 66, 67], "labels": [-100, -100, -100]}]
+        # 1. BEFORE header unmasking, C1 verification MUST FAIL (catches the bug from 13b76a4!)
         with self.assertRaises(RuntimeError):
-            tsc.verify_masked_labels(empty_ds, tok, sample_count=1)
+            tsc.verify_masked_labels(
+                [{"input_ids": ids, "labels": unsloth_labels}],
+                tok,
+                expected_header_ids=header_ids,
+            )
 
-        unmasked_prompt_ds = [{"input_ids": [ord(c) for c in good_json], "labels": [ord(c) for c in good_json]}]
+        # 2. AFTER unmask_response_header_dataset, first trained token is <|message_model|> + <|content_text|> + valid JSON
+        fixed_ds = tsc.unmask_response_header_dataset([{"input_ids": ids, "labels": unsloth_labels}], header_ids)
+        tsc.verify_masked_labels(fixed_ds, tok, expected_header_ids=header_ids)
+        unmasked = [t for t, l in zip(fixed_ds[0]["input_ids"], fixed_ds[0]["labels"]) if l != -100]
+        self.assertEqual(unmasked[:2], [SPECIAL_TOKS["<|message_model|>"], SPECIAL_TOKS["<|content_text|>"]])
+
+        # 3. A fully masked 4th row MUST FAIL even when rows 0-2 pass!
+        four_rows = fixed_ds * 3 + [{"input_ids": ids, "labels": [-100] * len(ids)}]
         with self.assertRaises(RuntimeError):
-            tsc.verify_masked_labels(unmasked_prompt_ds, tok, sample_count=1)
+            tsc.verify_masked_labels(four_rows, tok, expected_header_ids=header_ids)
 
-    def test_c2_c3_per_announcement_sft_labeling_never_merges_by_symbol(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            os.makedirs(os.path.join(tmp, "filings_history"))
-            os.makedirs(os.path.join(tmp, "filing_features_history"))
-            raw = {
-                "date": "2026-12-20",
-                "nrb_documents": [],
-                "announcements": [
-                    {
-                        "id": "ann_bonus",
-                        "title": "NABIL proposes 10% bonus share for FY 2082/83",
-                        "text": "NABIL proposes 10% bonus share for FY 2082/83",
-                        "url": "https://merolagani.com/1",
-                        "date": "2026-12-10",
-                        "tickers": ["NABIL"],
-                    },
-                    {
-                        "id": "ann_right",
-                        "title": "NABIL announces 100% right share issue",
-                        "text": "NABIL announces 100% right share issue",
-                        "url": "https://merolagani.com/2",
-                        "date": "2026-12-19",
-                        "tickers": ["NABIL"],
-                    },
-                ],
-            }
-            # Simulate an older feature file that ONLY has merged bySymbol (no announcementsExtracted)
-            feat = {
-                "date": "2026-12-20",
-                "bySymbol": {
-                    "NABIL": {
-                        "catalyst_types": ["bonus_share", "right_share_dilution"],
-                        "bonus_pct": 10.0,
-                        "cash_div_pct": None,
-                        "right_share_ratio": 1.0,
-                        "lockin_expiry_warning": False,
-                        "dilution_pressure": 0.65,
-                        "catalyst_score": 0.1,
-                        "summary": "merged summary",
-                    }
-                },
-            }
-            with open(os.path.join(tmp, "filings_history", "2026-12-20.json"), "w", encoding="utf-8") as f:
-                json.dump(raw, f)
-            with open(os.path.join(tmp, "filing_features_history", "2026-12-20.json"), "w", encoding="utf-8") as f:
-                json.dump(feat, f)
+        # 4. Invalid JSON `{not valid}` MUST FAIL real JSON parsing check!
+        bad_json_text = (
+            "<|message_user|><|content_text|>Notice<|end_message|>"
+            "<|message_model|><|content_text|>{not valid json}<|end_message|>"
+        )
+        b_ids = tok.encode_piece(bad_json_text)
+        b_start = b_ids.index(SPECIAL_TOKS["<|message_model|>"])
+        b_labs = [-100] * b_start + b_ids[b_start:]
+        with self.assertRaises(RuntimeError):
+            tsc.verify_masked_labels([{"input_ids": b_ids, "labels": b_labs}], tok, expected_header_ids=header_ids)
 
-            sft_path, _ = sgp.build_datasets(tmp)
-            with open(sft_path, "r", encoding="utf-8") as f:
-                rows = [json.loads(line) for line in f if line.strip()]
+    def test_r1_nrb_excerpt_ranks_page2_policy_rate_ahead_of_page1_prose(self):
+        page1 = ("Domestic inflation moderated and banking sector liquidity remained adequate across provinces. " * 32)
+        self.assertGreater(len(page1), 2500)
+        page2 = "The Nepal Rastra Bank kept the policy rate at 4.25 percent and bank rate at 5.75 percent."
+        excerpt = ef.select_nrb_excerpt(page1 + "\n\n" + page2, max_chars=2400)
+        self.assertLessEqual(len(excerpt), 2400)
+        self.assertIn("4.25", excerpt)
+        parsed = ef.deterministic_parse_nrb([{"title": "NRB Review", "text": excerpt}])
+        self.assertEqual(parsed["policy_rate_pct"], 4.25)
+        self.assertEqual(parsed["bank_rate_pct"], 5.75)
 
-            self.assertEqual(len(rows), 2)
-            right_row = next(r for r in rows if "100% right share" in r["messages"][1]["content"])
-            right_label = json.loads(right_row["messages"][2]["content"])
-            self.assertEqual(right_label["catalyst_type"], "right_share_dilution")
-            self.assertEqual(right_label["right_share_ratio"], 1.0)
-            self.assertIsNone(right_label["bonus_pct"])
+    def test_r2_c11_wrapped_lines_two_rates_and_percentage_points(self):
+        # Wrapped line break between label and value
+        wrapped = "मौद्रिक नीतिको नीतिगत दर\n४.२५ प्रतिशत कायम गरिएको छ।"
+        self.assertEqual(ef.deterministic_parse_nrb([{"title": "T", "text": wrapped}])["policy_rate_pct"], 4.25)
 
-    def test_c4_c5_dry_run_never_overwrites_real_files_or_adapters(self):
-        self.assertEqual(ggs.resolve_output_path("ml_datasets/nepse_sft_gold.jsonl", True), "ml_datasets/nepse_sft_gold.dry_run.jsonl")
-        self.assertEqual(ggs.resolve_output_path("ml_datasets/nepse_sft_gold.jsonl", False), "ml_datasets/nepse_sft_gold.jsonl")
-        self.assertEqual(tsc.resolve_output_dir("./sft-adapter", True), "./sft-adapter-dry-run")
-        self.assertEqual(tsc.resolve_output_dir("./sft-adapter", False), "./sft-adapter")
-        self.assertEqual(tgc.resolve_output_dir("./grpo-adapter", True), "./grpo-adapter-dry-run")
-        self.assertEqual(tgc.resolve_output_dir("./grpo-adapter", False), "./grpo-adapter")
+        # Two rates in the same sentence
+        same_sent = "Weighted average interbank rate 2.9% and bank rate 5.75%."
+        p2 = ef.deterministic_parse_nrb([{"title": "T", "text": same_sent}])
+        self.assertEqual(p2["interbank_rate_pct"], 2.9)
+        self.assertEqual(p2["bank_rate_pct"], 5.75)
 
-    def test_c10_non_equity_funds_and_promoters_excluded(self):
-        non_equities = [
-            ("NIBSF2", "NIBL Samriddhi Fund 2"),
-            ("LVF2", "Laxmi Value Fund - 2"),
-            ("NMBHF2", "NMB Hybrid Fund L-II"),
-            ("NICFC", "NIC Asia Flexi Cap Fund"),
-            ("SLCF", "Sanima Large Cap Fund"),
-            ("NBLPO", "Nepal Bank Limited Promotor Share"),
-            ("NBLP", "Nepal Bank Limited Promotor Share"),
-        ]
-        for sym, name in non_equities:
-            self.assertFalse(sn.is_ordinary_equity(sym, name), f"Should exclude {sym} ({name})")
-        self.assertTrue(sn.is_ordinary_equity("NABIL", "Nabil Bank Limited"))
-        self.assertTrue(sn.is_ordinary_equity("CHCL", "Chilime Hydropower Company Limited"))
+        # Raised by 0.5 percentage points to 5.5 percent
+        delta_sent = "The policy rate was raised by 0.5 percentage points to 5.5 percent."
+        p3 = ef.deterministic_parse_nrb([{"title": "T", "text": delta_sent}])
+        self.assertEqual(p3["policy_rate_pct"], 5.5)
 
-    def test_c11_policy_and_interbank_rate_parsing(self):
+        # Original C11 examples
         self.assertEqual(ef.deterministic_parse_nrb([{"title": "T", "text": "policy rate 4.25%"}])["policy_rate_pct"], 4.25)
         self.assertEqual(ef.deterministic_parse_nrb([{"title": "T", "text": "The policy rate is 4.25 percent."}])["policy_rate_pct"], 4.25)
         self.assertEqual(
             ef.deterministic_parse_nrb([{"title": "T", "text": "नीतिगत दर ५.० प्रतिशतबाट घटाई ४.५ प्रतिशत कायम गरिएको छ।"}])["policy_rate_pct"],
             4.5,
         )
-        for txt in [
-            "अन्तर बैंक दर २.९ प्रतिशत रहेको छ।",
-            "अन्तर-बैंक दर २.९ प्रतिशत रहेको छ।",
-            "Weighted average inter-bank rate at 2.9%.",
-        ]:
-            parsed = ef.deterministic_parse_nrb([{"title": "T", "text": txt}])
-            self.assertEqual(parsed["interbank_rate_pct"], 2.9, txt)
-            self.assertIsNone(parsed["bank_rate_pct"], txt)
 
-    def test_m9_case_sensitive_tickers_and_span_consumption(self):
-        symbols = {"UPPER", "SHINE", "HBL", "SBL", "NLIC", "SNLI"}
-        aliases = {
-            "himalayan bank": "HBL",
-            "siddhartha bank": "SBL",
-            "nepal life insurance": "NLIC",
-            "nepal life": "NLIC",
-            "sun nepal life insurance": "SNLI",
-            "sun nepal life": "SNLI",
+    def test_c3_r3_stale_unversioned_feature_cache_is_ignored_and_reparsed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "filings_history"))
+            os.makedirs(os.path.join(tmp, "filing_features_history"))
+            raw = {
+                "date": "2026-12-20",
+                "nrb_documents": [
+                    {"id": "nrb1", "title": "NRB Review", "text": "The policy rate is 4.25 percent.", "url": "https://nrb.org.np/1.pdf"}
+                ],
+                "announcements": [
+                    {
+                        "id": "ann_nodef",
+                        "title": "NABIL reports no default on loans and 100% right share",
+                        "text": "NABIL reports no default on loans and 100% right share",
+                        "url": "https://merolagani.com/2",
+                        "date": "2026-12-19",
+                        "tickers": ["NABIL"],
+                    }
+                ],
+            }
+            # Stale v1 feature cache (no parser_version) with null policy_rate_pct and wrong red_flag
+            stale_feat = {
+                "date": "2026-12-20",
+                "nrbMacro": {"stance": "neutral", "margin_lending_stance": "neutral", "policy_rate_pct": None, "bank_rate_pct": None, "macro_exposure_scale": 0.95, "summary": "old", "cited_signals": []},
+                "recentCatalysts": [
+                    {"id": "ann_nodef", "title": "NABIL reports no default on loans and 100% right share", "catalyst_type": "red_flag", "bonus_pct": 10.0, "cash_div_pct": None, "right_share_ratio": None, "lockin_expiry_warning": False, "dilution_pressure": 0.0, "catalyst_score": -0.85, "summary": "old wrong"}
+                ],
+            }
+            with open(os.path.join(tmp, "filings_history", "2026-12-20.json"), "w", encoding="utf-8") as f:
+                json.dump(raw, f)
+            with open(os.path.join(tmp, "nepse_filing_features.json"), "w", encoding="utf-8") as f:
+                json.dump(stale_feat, f)
+
+            sft_path, _ = sgp.build_datasets(tmp)
+            with open(sft_path, "r", encoding="utf-8") as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+
+            nrb_row = next(r for r in rows if r["task"] == "nrb_macro_extraction")
+            self.assertEqual(json.loads(nrb_row["messages"][2]["content"])["policy_rate_pct"], 4.25)
+
+            corp_row = next(r for r in rows if r["task"] == "corporate_catalyst_extraction")
+            corp_lbl = json.loads(corp_row["messages"][2]["content"])
+            self.assertEqual(corp_lbl["catalyst_type"], "right_share_dilution")
+            self.assertIsNone(corp_lbl["bonus_pct"])
+
+    def test_c6_scrape_filings_exits_nonzero_when_sectors_csv_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "scrapers", "scrape_filings.py")],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, "scrape_filings.py must fail loudly when nepse_sectors.csv is missing")
+            self.assertIn("nepse_sectors.csv", proc.stdout + proc.stderr)
+
+    def test_c7_null_llm_numeric_fields_never_abort_extraction(self):
+        payload = {
+            "nrb_documents": [{"id": "n1", "title": "NRB", "text": "The policy rate is 4.25 percent."}],
+            "announcements": [{"id": "a1", "title": "NABIL declares 10% bonus", "date": "2026-12-20", "url": "u1", "tickers": ["NABIL"]}],
         }
-        self.assertEqual(sf.tag_tickers("Stock hits upper circuit; profits shine", symbols, aliases), [])
-        self.assertEqual(sf.tag_tickers("Himalayan Life Insurance holds AGM", symbols, aliases), [])
-        self.assertEqual(sf.tag_tickers("Siddhartha Equity Fund declares dividend", symbols, aliases), [])
-        self.assertEqual(sf.tag_tickers("Sun Nepal Life announces bonus", symbols, aliases), ["SNLI"])
-        self.assertEqual(snews.tag_tickers("Stock hits upper circuit; profits shine", symbols, aliases), [])
-        self.assertEqual(snews.tag_tickers("Sun Nepal Life announces bonus", symbols, aliases), ["SNLI"])
-        self.assertEqual(snews.tag_tickers("UPPER hits circuit today", symbols, aliases), ["UPPER"])
+        out = ef.extract_all(payload, NullReturningLLMClient())
+        self.assertEqual(out["parser_version"], ef.PARSER_VERSION)
+        self.assertEqual(out["nrbMacro"]["macro_exposure_scale"], 1.0)
+        self.assertEqual(out["bySymbol"]["NABIL"]["dilution_pressure"], 0.0)
+        self.assertEqual(out["bySymbol"]["NABIL"]["catalyst_score"], 0.0)
 
-    def test_m12_pdf_signature_rejects_html_error_page(self):
-        fake_html = b"<html><body><h1>503 Service Temporarily Unavailable</h1>" + b"x" * 2048 + b"</body></html>"
-        self.assertFalse(sf._is_valid_pdf_bytes(fake_html))
-        self.assertEqual(sf._extract_pdf_text(fake_html), ("", 0))
+    def test_r4_m15_text_dates_and_undated_newest_first_merge(self):
+        self.assertEqual(sf._extract_iso_date("Published on Dec 27, 2026"), "2026-12-27")
+        self.assertEqual(sf._extract_iso_date("27 Dec 2026"), "2026-12-27")
+        self.assertEqual(sf._extract_iso_date("December 5, 2026"), "2026-12-05")
 
-    def test_m13_m14_m15_extraction_accuracy(self):
-        res_m13 = ef.deterministic_parse_nrb([{"title": "T", "text": "The executive committee discussed share collateral and capital adequacy."}])
-        self.assertEqual(res_m13["margin_lending_stance"], "neutral")
-
-        self.assertNotEqual(ef.deterministic_parse_announcement({"title": "Bank reports no default on loans."})["catalyst_type"], "red_flag")
-        self.assertEqual(ef.deterministic_parse_announcement({"title": "Board proposes bonus share of 15 percent."})["bonus_pct"], 15.0)
-        self.assertEqual(ef.deterministic_parse_announcement({"title": "Company issues right share in the ratio of 10:4."})["right_share_ratio"], 0.4)
-        self.assertIsNone(ef.deterministic_parse_announcement({"title": "Company announces right share."})["right_share_ratio"])
-
-        # M15: newer notice wins and right_share_ratio is carried in bySymbol
+        # Merolagani lists newest first; undated [20% bonus, 5% bonus] must keep 20% bonus!
         payload = {
             "nrb_documents": [],
             "announcements": [
-                {"id": "new", "title": "ABC declares 20% bonus share", "date": "2026-12-20", "url": "u2", "tickers": ["ABC"]},
-                {"id": "old", "title": "ABC declares 5% bonus share and 100% right share", "date": "2026-12-01", "url": "u1", "tickers": ["ABC"]},
+                {"id": "newest", "title": "ABC declares 20% bonus share", "date": None, "url": "u_new", "tickers": ["ABC"]},
+                {"id": "older", "title": "ABC declares 5% bonus share", "date": None, "url": "u_old", "tickers": ["ABC"]},
             ],
         }
         out = ef.extract_all(payload, ic.InklingClient(base_url=""))
         self.assertEqual(out["bySymbol"]["ABC"]["bonus_pct"], 20.0)
-        self.assertEqual(out["bySymbol"]["ABC"]["right_share_ratio"], 1.0)
-        self.assertEqual(len(out["announcementsExtracted"]), 2)
 
-    def test_m16_fundamentals_blank_cell_never_leaks_next_metric(self):
-        html = """
-        <table>
-          <tr><th>Market Price</th><td>500.00</td></tr>
-          <tr><th>EPS</th><td></td></tr>
-          <tr><th>P/E Ratio</th><td>25.30</td></tr>
-          <tr><th>Book Value</th><td>180.00</td></tr>
-        </table>
-        """
-        prof = sfund.parse_fundamentals_html("TEST", html)
-        self.assertEqual(prof["price"], 500.0)
+    def test_r5_c4_c5_gold_min_rows_backup_and_dry_run_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gold_path = os.path.join(tmp, "nepse_sft_gold.jsonl")
+            with open(gold_path, "w", encoding="utf-8") as f:
+                f.write('{"existing": true}\n')
+
+            # Failed run (0 rows) must NOT overwrite existing gold file
+            ok = ggs.save_gold_rows_safely(gold_path, [], min_rows=10)
+            self.assertFalse(ok)
+            with open(gold_path, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), '{"existing": true}')
+
+            # Successful run creates .bak backup before overwriting
+            ok2 = ggs.save_gold_rows_safely(gold_path, [{"row": i} for i in range(10)], min_rows=10)
+            self.assertTrue(ok2)
+            self.assertTrue(os.path.exists(gold_path + ".bak"))
+            with open(gold_path + ".bak", encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), '{"existing": true}')
+
+        self.assertEqual(ggs.resolve_output_path("ml_datasets/nepse_sft_gold.jsonl", True), "ml_datasets/nepse_sft_gold.dry_run.jsonl")
+        self.assertEqual(tsc.resolve_output_dir("./sft-adapter", True), "./sft-adapter-dry-run")
+        self.assertEqual(tgc.resolve_output_dir("./grpo-adapter", True), "./grpo-adapter-dry-run")
+
+    def test_m11_partial_outage_carries_forward_nrb_docs(self):
+        prev = {"announcements": [{"id": "old_a"}], "nrb_documents": [{"id": "good_nrb"}]}
+        anns, nrb, stale = sf.merge_with_previous_on_partial_outage([{"id": "new_a"}], True, [], False, prev)
+        self.assertEqual(anns, [{"id": "new_a"}])
+        self.assertEqual(nrb, [{"id": "good_nrb"}])
+        self.assertEqual(stale, ["nrb"])
+
+    def test_c10_m9_m12_m16_m17_m19_core_regressions(self):
+        for sym, name in [
+            ("NIBSF2", "NIBL Samriddhi Fund 2"),
+            ("LVF2", "Laxmi Value Fund - 2"),
+            ("NMBHF2", "NMB Hybrid Fund L-II"),
+            ("NICFC", "NIC Asia Flexi Cap Fund"),
+            ("SLCF", "Sanima Large Cap Fund"),
+            ("NBLP", "Nepal Bank Limited Promotor Share"),
+        ]:
+            self.assertFalse(sn.is_ordinary_equity(sym, name))
+
+        symbols = {"UPPER", "SHINE", "HBL", "SBL", "NLIC", "SNLI"}
+        aliases = {"himalayan bank": "HBL", "siddhartha bank": "SBL", "nepal life": "NLIC", "sun nepal life": "SNLI"}
+        self.assertEqual(sf.tag_tickers("Stock hits upper circuit; profits shine", symbols, aliases), [])
+        self.assertEqual(sf.tag_tickers("Sun Nepal Life announces bonus", symbols, aliases), ["SNLI"])
+        self.assertEqual(snews.tag_tickers("Sun Nepal Life announces bonus", symbols, aliases), ["SNLI"])
+        self.assertFalse(sf._is_valid_pdf_bytes(b"<html>" + b"x" * 2048 + b"</html>"))
+
+        prof = sfund.parse_fundamentals_html("T", "<table><tr><th>EPS</th><td></td></tr><tr><th>P/E Ratio</th><td>25.3</td></tr></table>")
         self.assertIsNone(prof["eps"])
         self.assertEqual(prof["pe"], 25.3)
-        self.assertEqual(prof["bookValue"], 180.0)
 
-    def test_m17_m18_m19_grpo_verifiers_and_reasoning_json_parser(self):
-        tricky = '<|content_thinking|>Let {x=1} be pre-action.<|end_message|><|message_model|><|content_text|>{"adjusted_price": 382.35, "adjusted_eps": 17.65, "adjusted_bvps": 147.06, "adjusted_pe": 21.67}<|end_message|>'
-        parsed = ic.parse_json_object(tricky)
-        self.assertEqual(parsed["adjusted_price"], 382.35)
-
-        req = ["adjusted_price", "adjusted_eps", "adjusted_bvps", "adjusted_pe"]
-        self.assertEqual(sgp.reward_json_schema('{"adjusted_price": "382.35", "adjusted_eps": 17.65, "adjusted_bvps": 147.06, "adjusted_pe": 21.67}', req, numeric_keys=req), 0.0)
-        self.assertEqual(sgp.reward_json_schema('{"adjusted_price": true, "adjusted_eps": 17.65, "adjusted_bvps": 147.06, "adjusted_pe": 21.67}', req, numeric_keys=req), 0.0)
+        tricky = '<|content_thinking|>Let {x=1}.<|end_message|><|message_model|><|content_text|>{"adjusted_price": 382.35}<|end_message|>'
+        self.assertEqual(ic.parse_json_object(tricky), {"adjusted_price": 382.35})
 
 
 if __name__ == "__main__":

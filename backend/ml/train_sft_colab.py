@@ -6,28 +6,19 @@ Fine-tunes `unsloth/Inkling-2-Mini` via Unsloth `FastModel` (4-bit MoE experts
 filing and NRB Monetary Policy extraction worksheets.
 
 Safety & Verification Guardrails:
-  - C1 (Reply masking): Uses `<|message_model|><|content_text|>` when present so
-    loss is computed strictly on the JSON answer (never an empty thinking stub),
-    prints decoded unmasked target tokens for sample rows, and FAILS CLOSED
-    before step 1 if unmasked tokens are empty or lack JSON braces.
+  - C1 (Reply masking): Runs `train_on_responses_only` with
+    `<|message_user|>` / `<|message_model|><|content_text|>`, then explicitly
+    unmasks the `<|message_model|><|content_text|>` header tokens right before
+    each trained answer so the model learns to emit the reply header itself at
+    inference. Fails closed if markers are missing or if ANY row fails
+    verification (first trained token must be `<|message_model|>` and the
+    decoded reply must parse as a valid JSON object).
   - C5 (Dry-run isolation): `--dry-run` always writes to an isolated `-dry-run`
     directory and NEVER overwrites real trained adapters.
-  - C6 (Zero answer truncation): Pre-tokenizes every row and rejects any example
-    whose length exceeds `--max-seq-len` rather than silently slicing off answers.
-  - M25 (Resume & held-out eval): Supports `--resume-from-checkpoint` and holds
-    out an eval split when enough examples exist.
-  - M26 (Reproducibility): Prints exact runtime library versions at startup and
-    checks that peak VRAM stays below 90% on dry run.
-
-Colab Usage:
-    # 1. Full-settings 1-step dry run (writes to sft-adapter-dry-run)
-    python3 backend/ml/train_sft_colab.py --dry-run
-
-    # 2. Full SFT run saving checkpoints to Google Drive
-    python3 backend/ml/train_sft_colab.py \
-      --dataset backend/data/ml_datasets/nepse_sft.jsonl \
-      --output-dir /content/drive/MyDrive/nepse-inkling2/sft-adapter \
-      --epochs 3
+  - C2 (Zero answer truncation): Pre-tokenizes every row and drops overlong rows
+    (aborting `--dry-run` if any row exceeds `--max-seq-len`).
+  - R7 (Full dry-run coverage): Evaluates 1 held-out row (`per_device_eval_batch_size=1`)
+    and generates 1 live JSON reply during `--dry-run`, aborting if peak VRAM > 90%.
 """
 
 import argparse
@@ -39,6 +30,9 @@ import sys
 # Keep attention weights in 16-bit (only MoE experts in 4-bit) on A100/H100:
 # ~46% lower quantization KLD and ~13% faster steps for only +0.9 GB VRAM.
 os.environ.setdefault("UNSLOTH_NF4_HYBRID_EXPERTS_ONLY", "1")
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from inkling_client import parse_json_object
 
 
 def resolve_output_dir(output_dir: str, dry_run: bool) -> str:
@@ -91,13 +85,7 @@ def format_chatml(tokenizer, messages, reasoning_effort: str = "low") -> str:
 
 
 def detect_response_delimiters(sample_text: str) -> "tuple[str | None, str | None]":
-    """Pick the exact Inkling-2-Mini user/model content delimiters (C1).
-
-    Inkling-2-Mini emits `<|message_model|><|content_thinking|>...<|end_message|>`
-    followed by `<|message_model|><|content_text|>ANSWER<|end_message|>`.
-    Matching `<|message_model|><|content_text|>` targets ONLY the visible JSON
-    answer instead of an empty thinking block.
-    """
+    """Pick the exact Inkling-2-Mini user/model content delimiters (C1)."""
     if "<|message_user|>" in sample_text:
         if "<|message_model|><|content_text|>" in sample_text:
             return "<|message_user|>", "<|message_model|><|content_text|>"
@@ -106,31 +94,98 @@ def detect_response_delimiters(sample_text: str) -> "tuple[str | None, str | Non
     return None, None
 
 
-def verify_masked_labels(train_dataset, inner_tok, sample_count: int = 3):
-    """Fail closed before step 1 if reply masking leaves empty/non-JSON targets (C1)."""
-    checked = min(sample_count, len(train_dataset))
-    print(f"\n[C1 Reply-Mask Verification] Inspecting {checked} tokenized training row(s):")
-    for idx in range(checked):
-        row = train_dataset[idx]
+def unmask_response_header_in_row(input_ids: list, labels: list, header_ids: list) -> list:
+    """Unmask `header_ids` (`<|message_model|><|content_text|>`) immediately preceding
+    each unmasked assistant answer span so Inkling-2-Mini learns to emit the reply
+    header after the user turn ends (C1)."""
+    out = [int(x) for x in labels]
+    ids = [int(x) for x in input_ids]
+    h_ids = [int(x) for x in header_ids]
+    h_len = len(h_ids)
+    if h_len == 0 or len(ids) != len(out):
+        return out
+
+    for k in range(len(out)):
+        if out[k] != -100 and (k == 0 or out[k - 1] == -100):
+            if k >= h_len and ids[k - h_len : k] == h_ids:
+                for j in range(k - h_len, k):
+                    out[j] = ids[j]
+    return out
+
+
+def unmask_response_header_dataset(dataset, header_ids: list):
+    """Apply `unmask_response_header_in_row` across a HuggingFace Dataset or list of dicts."""
+    if dataset is None:
+        return None
+    if hasattr(dataset, "map"):
+        return dataset.map(
+            lambda row: {"labels": unmask_response_header_in_row(row["input_ids"], row["labels"], header_ids)}
+        )
+    out = []
+    for row in dataset:
+        new_row = dict(row)
+        new_row["labels"] = unmask_response_header_in_row(row["input_ids"], row["labels"], header_ids)
+        out.append(new_row)
+    return out
+
+
+def verify_masked_labels(
+    dataset,
+    inner_tok,
+    expected_header_ids: list,
+    expected_first_token: str = "<|message_model|>",
+    preview_count: int = 3,
+):
+    """Fail closed before step 1 across EVERY row in `dataset` (C1):
+      1. Prompt prefix is masked (`labels[0] == -100`).
+      2. First trained tokens equal `expected_header_ids` (starts with `<|message_model|>`).
+      3. Decoded trained response parses as a valid non-empty JSON object.
+    """
+    n_rows = len(dataset)
+    if n_rows == 0:
+        raise RuntimeError("C1 verification failed: empty training dataset.")
+    h_ids = [int(x) for x in expected_header_ids]
+    print(f"\n[C1 Reply-Mask Verification] Checking ALL {n_rows} tokenized row(s):")
+
+    for idx in range(n_rows):
+        row = dataset[idx]
         ids = row.get("input_ids")
         labs = row.get("labels")
-        if ids is None or labs is None:
-            raise RuntimeError(f"Row {idx} missing input_ids/labels after train_on_responses_only!")
-        if len(labs) > 0 and labs[0] != -100:
+        if ids is None or labs is None or len(ids) == 0:
+            raise RuntimeError(f"Row {idx} missing input_ids/labels after masking!")
+        if int(labs[0]) != -100:
             raise RuntimeError(f"Row {idx}: prompt prefix was NOT masked (labels[0]={labs[0]} != -100)!")
+
         unmasked_ids = [int(t) for t, l in zip(ids, labs) if int(l) != -100]
-        if len(unmasked_ids) < 5:
+        if len(unmasked_ids) < len(h_ids) + 3:
             raise RuntimeError(
                 f"Row {idx}: only {len(unmasked_ids)} unmasked target tokens — refusing to train on empty replies!"
             )
-        decoded = inner_tok.decode(unmasked_ids, skip_special_tokens=False)
-        preview = decoded[:240].replace("\n", " ")
-        print(f"  Row {idx}: {len(unmasked_ids)}/{len(ids)} trained tokens -> {preview}")
-        if "{" not in decoded or "}" not in decoded:
+
+        if h_ids and unmasked_ids[: len(h_ids)] != h_ids:
+            got_head = inner_tok.decode(unmasked_ids[: max(2, len(h_ids))], skip_special_tokens=False)
             raise RuntimeError(
-                f"Row {idx}: unmasked label tokens do not contain a complete JSON object! Decoded: {preview!r}"
+                f"Row {idx}: first trained tokens {unmasked_ids[:len(h_ids)]} ({got_head!r}) "
+                f"do not match required reply header {h_ids}!"
             )
-    print("[C1 Reply-Mask Verification] PASSED — every inspected row trains on its complete JSON reply.\n")
+
+        decoded = inner_tok.decode(unmasked_ids, skip_special_tokens=False)
+        if expected_first_token and not decoded.startswith(expected_first_token):
+            raise RuntimeError(
+                f"Row {idx}: trained target must start with {expected_first_token!r}, got {decoded[:60]!r}"
+            )
+
+        parsed = parse_json_object(decoded)
+        if not isinstance(parsed, dict) or not parsed:
+            raise RuntimeError(
+                f"Row {idx}: unmasked target does not parse as a valid JSON dict! Decoded: {decoded[:240]!r}"
+            )
+
+        if idx < preview_count:
+            preview = decoded[:240].replace("\n", " ")
+            print(f"  Row {idx}: {len(unmasked_ids)}/{len(ids)} trained tokens -> {preview}")
+
+    print(f"[C1 Reply-Mask Verification] PASSED on all {n_rows}/{n_rows} rows (header + valid JSON).\n")
 
 
 def print_runtime_versions():
@@ -168,7 +223,7 @@ def main():
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="1-step full-settings smoke test on longest examples -> isolated -dry-run dir (never overwrites real adapter)",
+        help="1-step full-settings smoke test (train + eval + 1 live JSON reply) -> isolated -dry-run dir",
     )
     args = parser.parse_args()
 
@@ -178,7 +233,7 @@ def main():
         from unsloth.chat_templates import train_on_responses_only
     except ImportError as exc:
         print("Error: `unsloth` is required to fine-tune Inkling-2-Mini (26.4B MoE) on A100 40GB / L4.")
-        print('Install in Colab with:  !pip install -q "unsloth" "transformers>=5.24.0"')
+        print('Install in Colab with:  !pip install -q "unsloth" && pip install -q --no-deps --upgrade "transformers>=5.24.0"')
         print(f"Original ImportError: {exc}")
         sys.exit(1)
 
@@ -227,7 +282,7 @@ def main():
         random_state=3407,
     )
 
-    # Format and verify token lengths BEFORE training so no assistant JSON reply is ever truncated (C6)
+    # C2: Verify token lengths BEFORE training so no assistant JSON reply is ever truncated
     formatted_pairs = []
     dropped_overlong = 0
     max_tok_seen = 0
@@ -239,7 +294,7 @@ def main():
         if n_tok > args.max_seq_len:
             dropped_overlong += 1
             continue
-        formatted_pairs.append((n_tok, txt))
+        formatted_pairs.append((n_tok, txt, row["messages"]))
 
     print(
         f"Token length check (limit={args.max_seq_len}): kept={len(formatted_pairs)}, "
@@ -253,14 +308,18 @@ def main():
     if not formatted_pairs:
         raise RuntimeError("Zero rows fit within --max-seq-len! Shorten prompts or raise --max-seq-len.")
 
-    # On dry run, sort longest-first and run 1 step with full-run grad_accum to measure true peak VRAM!
+    sample_gen_messages = formatted_pairs[0][2][:-1]  # system + user for post-dry-run generation test
+
+    # On dry run, sort longest-first, run 1 full-settings step + 1 eval row (R7)
     if args.dry_run:
         formatted_pairs.sort(key=lambda pair: pair[0], reverse=True)
-        selected_texts = [t for _, t in formatted_pairs[: max(4, args.grad_accum)]]
-        train_ds = Dataset.from_dict({"text": selected_texts})
-        eval_ds = None
+        n_train = max(4, args.grad_accum)
+        train_texts = [t for _, t, _ in formatted_pairs[:n_train]]
+        eval_texts = [formatted_pairs[min(n_train, len(formatted_pairs) - 1)][1]]
+        train_ds = Dataset.from_dict({"text": train_texts})
+        eval_ds = Dataset.from_dict({"text": eval_texts})
     else:
-        all_texts = [t for _, t in formatted_pairs]
+        all_texts = [t for _, t, _ in formatted_pairs]
         if args.eval_split > 0 and len(all_texts) >= 20:
             n_eval = max(2, int(round(len(all_texts) * args.eval_split)))
             eval_ds = Dataset.from_dict({"text": all_texts[-n_eval:]})
@@ -278,6 +337,7 @@ def main():
         num_train_epochs=1 if args.dry_run else args.epochs,
         max_steps=1 if args.dry_run else -1,
         per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=1,  # R7: keep eval memory bounded and match dry run
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
@@ -292,7 +352,7 @@ def main():
         seed=3407,
         report_to="none",
     )
-    if eval_ds is not None:
+    if eval_ds is not None and not args.dry_run:
         sft_kwargs["eval_strategy"] = "epoch"
     sft_config = SFTConfig(**sft_kwargs)
 
@@ -307,15 +367,33 @@ def main():
         **tok_kwarg,
     )
 
+    # C1: Fail closed if expected Inkling-2-Mini delimiters are absent — never skip masking silently
     inst_part, resp_part = detect_response_delimiters(train_ds[0]["text"])
-    if inst_part and resp_part:
-        print(f"Applying train_on_responses_only(instruction_part={inst_part!r}, response_part={resp_part!r})")
-        trainer = train_on_responses_only(
-            trainer,
-            instruction_part=inst_part,
-            response_part=resp_part,
+    if not inst_part or not resp_part:
+        raise RuntimeError(
+            "C1 abort: expected Inkling-2-Mini chat delimiters (<|message_user|> / <|message_model|>) "
+            f"were not found in formatted training text: {train_ds[0]['text'][:200]!r}"
         )
-        verify_masked_labels(trainer.train_dataset, inner_tok, sample_count=3)
+
+    print(f"Applying train_on_responses_only(instruction_part={inst_part!r}, response_part={resp_part!r})")
+    trainer = train_on_responses_only(
+        trainer,
+        instruction_part=inst_part,
+        response_part=resp_part,
+    )
+
+    # C1: Unmask the reply header tokens (<|message_model|><|content_text|>) right before each answer
+    header_ids = inner_tok.encode(resp_part, add_special_tokens=False)
+    trainer.train_dataset = unmask_response_header_dataset(trainer.train_dataset, header_ids)
+    if getattr(trainer, "eval_dataset", None) is not None:
+        trainer.eval_dataset = unmask_response_header_dataset(trainer.eval_dataset, header_ids)
+
+    verify_masked_labels(
+        trainer.train_dataset,
+        inner_tok,
+        expected_header_ids=header_ids,
+        expected_first_token="<|message_model|>",
+    )
 
     resume_arg = None
     if args.resume_from_checkpoint:
@@ -324,6 +402,7 @@ def main():
     print("Starting Unsloth SFT training..." + (" [DRY RUN: 1 full-settings step]" if args.dry_run else ""))
     trainer.train(resume_from_checkpoint=resume_arg)
 
+    # R7: Always run 1 evaluation pass (including during dry run) so eval VRAM is measured!
     if eval_ds is not None:
         metrics = trainer.evaluate()
         print(f"Held-out eval metrics: {metrics}")
@@ -332,6 +411,38 @@ def main():
     os.makedirs(final_dir, exist_ok=True)
     model.save_pretrained(final_dir)
     tokenizer.save_pretrained(final_dir)
+
+    # C1: During dry run, generate 1 live reply and require valid JSON output!
+    if args.dry_run:
+        print("\n[C1 Dry-Run Generation Check] Generating 1 live reply...")
+        FastModel.for_inference(model)
+        try:
+            gen_prompt = tokenizer.apply_chat_template(
+                sample_gen_messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                reasoning_effort=args.reasoning_effort,
+            )
+        except TypeError:
+            gen_prompt = tokenizer.apply_chat_template(
+                sample_gen_messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        inputs = inner_tok(gen_prompt, return_tensors="pt").to(model.device)
+        with torch.no_grad():
+            out_ids = model.generate(
+                **inputs,
+                max_new_tokens=512,
+                do_sample=False,
+                pad_token_id=inner_tok.eos_token_id,
+            )
+        gen_text = inner_tok.decode(out_ids[0][inputs["input_ids"].shape[1] :], skip_special_tokens=False)
+        print(f"Dry-run generated reply:\n{gen_text[:500]}")
+        parsed_gen = parse_json_object(gen_text)
+        if not isinstance(parsed_gen, dict) or not parsed_gen:
+            raise RuntimeError(f"C1 dry-run generation failed: reply did not parse as valid JSON! Output: {gen_text[:400]!r}")
+        print(f"[C1 Dry-Run Generation Check] PASSED — parsed valid JSON keys: {list(parsed_gen.keys())}")
 
     peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
     pct_vram = (peak_gb / max(1e-6, vram_gb)) * 100.0

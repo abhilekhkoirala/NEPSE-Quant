@@ -6,7 +6,7 @@
 function corrGet(C, n, i, j) { return C[i * n + j]; }
 
 
-function corrMatEWMA(rets, s, e, lambda=0.94) {
+function corrMatEWMA(rets, s, e, lambda=0.94, dates=null) {
   const n = rets.length;
   const T = Math.max(0, e - s);
   const C = new Float64Array(n * n);
@@ -16,15 +16,17 @@ function corrMatEWMA(rets, s, e, lambda=0.94) {
   }
 
   const r = rets.map(row => row.slice(s, e));
-  // Circuit breaker: identify days where >15% of active tickers hit the NEPSE ±10% daily limit
-  // Those days produce artificially truncated correlations — down-weight by 0.3
+  // Circuit breaker (M2): identify days where >15% of active tickers hit the NEPSE daily limit
+  // (±10% -> ~0.095 before 2026-04-20; ±15% -> ~0.135 from 2026-04-20 onward)
   const cbWeight = Array.from({ length: T }, (_, t) => {
+    const dt = dates?.[s + t + 1] || "";
+    const cbThresh = dt >= "2026-04-20" ? 0.135 : 0.095;
     let active = 0, hits = 0;
     for (let i = 0; i < n; i++) {
       const v = r[i][t];
       if (Number.isFinite(v)) {
         active++;
-        if (Math.abs(v) >= 0.095) hits++;
+        if (Math.abs(v) >= cbThresh) hits++;
       }
     }
     const hitFrac = active > 0 ? hits / active : 0;

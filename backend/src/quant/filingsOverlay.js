@@ -5,7 +5,7 @@
 // IMPORTANT: Never call inside historical walkForward() to guarantee zero lookahead bias!
 
 function _isStale(dateStr, maxAgeDays, nowMs = Date.now()) {
-  if (!dateStr || typeof dateStr !== "string") return false; // caller handles missing date per field
+  if (!dateStr || typeof dateStr !== "string") return true; // M10: undated records do NOT stay fresh forever
   const parsed = Date.parse(dateStr.slice(0, 10));
   if (!Number.isFinite(parsed)) return true;
   return (nowMs - parsed) > maxAgeDays * 86400000;
@@ -16,7 +16,6 @@ function filingCatalystOverlay(tickers, filingFeatures, { maxAgeDays = 30, nowMs
   const adj = new Array(nS).fill(0);
   if (!filingFeatures || typeof filingFeatures !== "object") return adj;
 
-  // M10: Expire stale filing feature snapshots
   const snapDate = filingFeatures.date || filingFeatures.extracted_at;
   if (snapDate && _isStale(snapDate, maxAgeDays, nowMs)) return adj;
 
@@ -25,13 +24,11 @@ function filingCatalystOverlay(tickers, filingFeatures, { maxAgeDays = 30, nowMs
     const rec = table[tickers[i]];
     if (!rec || typeof rec !== "object") continue;
 
-    // Expire individual stale corporate notices (M10)
-    const recDate = rec.published_at || rec.date;
-    if (recDate && _isStale(recDate, maxAgeDays, nowMs)) continue;
+    // M10: Use only the record's own published_at / date / first_seen_at (never fall back to scrape date)
+    const recDate = rec.published_at || rec.date || rec.first_seen_at;
+    if (_isStale(recDate, maxAgeDays, nowMs)) continue;
 
     let score = Number.isFinite(rec.catalyst_score) ? rec.catalyst_score : 0;
-    // Asymmetric supply-shock / dilution penalty applied ONCE here (N6: extract_features
-    // keeps right-share base score at -0.20 without pre-applying dilution_pressure).
     if (rec.lockin_expiry_warning) score = Math.min(score, -0.55);
     if (Number.isFinite(rec.dilution_pressure) && rec.dilution_pressure > 0.3) {
       score -= 0.25 * Math.min(1, rec.dilution_pressure);
@@ -59,9 +56,10 @@ function computeNrbMacroScale(filingFeatures, { maxAgeDays = 120, nowMs = Date.n
   const m = filingFeatures?.nrbMacro;
   if (!m || typeof m !== "object") return fallback;
 
-  const docDate = m.published_at || filingFeatures.date || filingFeatures.extracted_at;
-  if (docDate && _isStale(docDate, maxAgeDays, nowMs)) {
-    return { ...fallback, stale: true, summary: "NRB monetary policy snapshot expired — reverting to neutral scale." };
+  // M10: Check document's own published_at / first_seen_at (not the rotating daily scrape date)
+  const docDate = m.published_at || m.first_seen_at;
+  if (_isStale(docDate, maxAgeDays, nowMs)) {
+    return { ...fallback, stale: true, summary: "NRB monetary policy snapshot undated or expired — reverting to neutral scale." };
   }
 
   const rawScale = Number(m.macro_exposure_scale);

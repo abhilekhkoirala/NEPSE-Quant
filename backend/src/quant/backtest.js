@@ -1,4 +1,5 @@
-// Walk-forward backtest engine (out-of-sample, regime-gated, cost-aware)
+// Walk-forward backtest engine (causal signals, regime-gated, cost & CGT aware;
+// subperiod splits measure stability under shared parameters, not pure OOS proof)
 // plus the equity-curve helpers used to report/chart its results:
 // equityAtOrBefore (binary-search lookup on the sparse curve) and
 // bootstrapEquityBand (resampled percentile risk band). Moved verbatim

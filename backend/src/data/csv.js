@@ -129,9 +129,13 @@ function parseCSVData(csvText, sectorMeta = null) {
       const hiLim = dt >= "2026-04-20" ? Math.log(1.15) + 0.005 : Math.log(1.10) + 0.005;
       if (ret < loLim || ret > hiLim) {
         corporateActionFlags.push({ ticker: tickers[sIdx], date: dt, logRet: +ret.toFixed(4) });
+        // R6: Exclude extreme single-session unadjusted split/bonus halvings (> ±35%)
+        // so they cannot enter the backtest as fake -50% losses or trigger stop-losses.
+        if (ret < Math.log(0.65) || ret > Math.log(1.35)) {
+          return NaN;
+        }
       }
-      // Guard only extreme data-corruption spikes (> ±60% single-day)
-      return Math.max(-0.92, Math.min(0.47, ret));
+      return ret;
     })
   );
 
