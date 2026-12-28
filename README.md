@@ -1,152 +1,103 @@
-# NEPSE Trading Bot
+# NEPSE-Quant
 
-A quantitative research platform for the Nepal Stock Exchange (NEPSE) that combines topological data analysis, ensemble signal generation, regime detection, and portfolio optimization into a single, cohesive application.
+A full-stack quantitative research & hybrid AI platform for the Nepal Stock Exchange (NEPSE) combining a multi-factor + topological quant engine (**Brain 1**) with an Inkling-2-Mini document-intelligence pipeline (**Brain 2**) for Nepal Rastra Bank (NRB) monetary policy PDFs and listed-company corporate filings.
 
 ---
 
 ## Overview
 
-NEPSE Trading Bot is a full-stack quantitative research tool designed for systematic analysis of the Nepal Stock Exchange. It moves beyond simple price charts by applying persistent homology (topological data analysis) to correlation structures, generating ensemble signals from multi-window graph diffusion, and dynamically detecting market regimes. All computation runs server-side, with a clean React frontend for visualization and interaction.
+NEPSE-Quant runs all quantitative modeling, scraping, and AI orchestration server-side (Node.js/Express + Python) with a React/Vite dashboard.
 
-The platform includes:
-
-- A topological market regime classifier (persistent homology β₁)
-- Ensemble signal generation (multi-window Laplacian diffusion)
-- Walk-forward backtesting with drawdown shields and volatility scaling
-- Portfolio optimization, cash allocation, and rebalancing tools
-- IPO scoring against current market conditions
-- News sentiment integration (per-ticker and market-wide)
-- Gemini-powered AI analyst with system-context assembly
-- Scheduled daily data scraping (4 PM NPT)
+- **Brain 1 — Quantitative Engine**:
+  - Multi-factor NEPSE alpha model combining **Near-52-Week-High**, **Low-Volatility**, **Sector Momentum**, and **Topological Graph-Laplacian Diffusion**
+  - Topological market regime detection (persistent homology $\beta_1$, graph connectivity $\varepsilon$, EWMA pairwise correlation, and downside volatility)
+  - Walk-forward backtesting with subperiod stability breakdown, block-bootstrap confidence bands, trend gate, drawdown shield, per-stock stop-loss, and NEPSE-accurate fees + dated Nepal Capital Gains Tax (CGT)
+  - Portfolio optimization, cash allocation, and bridge-trade rebalancing (with optional WACC & holding-days CSV upload for exact sell CGT)
+  - IPO scoring against live sector signals and market regime
+- **Brain 2 — Document & Catalyst Intelligence (`backend/ml/`)**:
+  - Scrapes official NRB Monetary Policy / Review PDFs and Merolagani corporate announcements with point-in-time archiving
+  - Extracts structured NRB macro rates (`policy_rate_pct`, `interbank_rate_pct`, `bank_rate_pct`, stance, margin-lending stance) and per-ticker corporate catalysts (bonus share, cash dividend, right-share dilution, lock-in expiry, red flags) via **Inkling-2-Mini** (Unsloth QLoRA on Google Colab) or deterministic offline Nepali/English parsing (`PARSER_VERSION = 4`)
+  - Applies filings, fundamentals, and news overlays **strictly to the live portfolio** (never injected into historical walk-forward backtests to prevent lookahead bias)
+- **AI Analyst & Scheduler**:
+  - Gemini-powered AI analyst with full backend quant/regime/news context
+  - Automated daily scraping at 4:00 PM NPT
 
 ---
 
 ## Architecture
-┌─────────────────────────────────────────────────────────────────┐
-│ Frontend (React/Vite) │
-│ ┌──────────────────────────────────────────────────────────┐ │
-│ │ Navigation │ Dashboard │ Tab Content (9 views) │ │
-│ └──────────────────────────────────────────────────────────┘ │
-│ │ │
-│ ▼ │
-│ ┌──────────────────────────────────────────────────────────┐ │
-│ │ API Client (lib/api) │ │
-│ └──────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
-│
-▼ HTTP/JSON
-┌─────────────────────────────────────────────────────────────────┐
-│ Backend (Node/Express) │
-│ │
-│ ┌────────────────────────────────────────────────────────┐ │
-│ │ API Layer │ │
-│ │ /stocks │ /signals │ /regime │ /backtests │ │
-│ │ /portfolio │ /news │ /ipos │ /ai │ │
-│ └────────────────────────────────────────────────────────┘ │
-│ │ │
-│ ┌────────────────────────────────────────────────────────┐ │
-│ │ Services Layer │ │
-│ │ pipeline │ data │ portfolio │ news │ ipo │ gemini │ │
-│ └────────────────────────────────────────────────────────┘ │
-│ │ │
-│ ┌────────────────────────────────────────────────────────┐ │
-│ │ Quant Engine │ │
-│ │ correlation │ signals │ regime │ backtest │ │
-│ │ portfolioWeights │ costs │ projections │ ipoScoring │ │
-│ └────────────────────────────────────────────────────────┘ │
-│ │ │
-│ ┌────────────────────────────────────────────────────────┐ │
-│ │ Data Layer │ │
-│ │ CSV/JSON files │ externalFetch (merolagani) │ │
-│ └────────────────────────────────────────────────────────┘ │
-│ │ │
-│ ┌────────────────────────────────────────────────────────┐ │
-│ │ Python Scrapers │ │
-│ │ scrape_nepse.py (prices) │ scrape_news.py │ scrape_ipo.py │
-│ └────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
 
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│ Frontend (React / Vite)                                              │
+│  Dashboard · Signals · Regime · Backtests · Portfolio · News · IPOs  │
+└──────────────────────────────────┬───────────────────────────────────┘
+                                   │ HTTP / JSON
+┌──────────────────────────────────▼───────────────────────────────────┐
+│ Backend (Node.js / Express)                                          │
+│  API Layer:      /stocks /signals /regime /backtests /portfolio      │
+│                  /news /ipos /filings /ai                            │
+│  Services Layer: pipeline · data · portfolio · news · ipo · gemini   │
+│  Quant Engine:   correlation · signals · regime · backtest           │
+│                  portfolioWeights · costs · projections · ipoScoring │
+│                  newsSentiment · filingsOverlay                      │
+├──────────────────────────────────────────────────────────────────────┤
+│ Python Scrapers & Brain 2 ML Pipeline (backend/scrapers, backend/ml) │
+│  Scrapers: scrape_nepse · scrape_news · scrape_ipo                   │
+│            scrape_fundamentals · scrape_filings                      │
+│  ML:       extract_features · sft_grpo_pipeline · generate_gold_sft  │
+│            train_sft_colab · train_grpo_colab · colab_run_daily_...  │
+└──────────────────────────────────────────────────────────────────────┘
+```
 
 ---
 
 ## Key Features
 
+### Multi-Factor & Topological Signal Engine
+The quant engine builds cross-sectional z-scores across the active, liquid NEPSE equity universe (excluding mutual funds, debentures, and promoter shares):
+
+1. **Near-52-Week-High** (`~55%` base weight): Proximity to 252-day highs (captures NEPSE momentum leadership)
+2. **Low-Volatility** (`~25%` base weight): Sector-neutral inverse-volatility factor
+3. **Sector Momentum** (`~12%` base weight): 60-day relative sector strength
+4. **Topological Diffusion** (`~8%` base weight): Multi-window (10d / 30d / 90d) graph-Laplacian diffusion over date-aware EWMA correlation matrices
+
+Live signals additionally incorporate **turnover liquidity masking**, **quality filtering**, and **live-only overlays** (news sentiment, Merolagani fundamentals, and Inkling-2 filing catalysts/NRB macro scale).
+
 ### Market Regime Detection
+Combines 4 rolling features over EWMA correlation graphs — connectivity $\varepsilon$, first-cycle birth $\beta_1$, mean pairwise correlation, and 20-day realised/downside volatility — into `calm`, `stress`, `crisis`, and `fragmented` regimes.
 
-The platform uses persistent homology (β₁ cycles in the correlation graph) to classify market structure into four regimes:
+### Walk-Forward Backtest & NEPSE Market Rules
+Evaluates walk-forward **subperiod stability** (explicitly disclosing survivorship bias on the currently listed universe and shared parameters across halves):
 
-| Regime | Description |
-|--------|-------------|
-| Calm | Low correlation, normal volatility |
-| Stress | Elevated correlation, increased volatility |
-| Crisis | High correlation, extreme volatility |
-| Fragmented | Disconnected correlation structure |
-
-The regime classifier combines four features: integration speed (ε), cycle birth (β₁), average pairwise correlation, and realised volatility. A scoring system (0–4 points per feature) ensures partial signals still register.
-
-### Ensemble Signal
-
-Signals are generated from a multi-window ensemble approach:
-
-1. **Topological component** (45%): Graph-Laplacian diffusion on EWMA correlation matrices at 10-day, 30-day, and 90-day windows
-2. **Adaptive component** (35%): Momentum in calm regimes, mean-reversion in stressed regimes
-3. **Short-term reversion** (20%): 5-day reversal signal
-
-The blended signal is re-normalised and filtered through quality (skew/volatility), liquidity (trading activity), and low-cap (price-based) filters.
-
-### Walk-Forward Backtest
-
-The backtest engine evaluates walk-forward subperiod stability (noting survivorship bias on the currently listed universe and shared parameters across halves) with:
-
-- **Regime-gated position scaling**: Calm (1.0x), Stress (0.9x), Crisis (0.3x)
-- **Drawdown shield**: Progressive scaling at 26%, 47%, 74%, and 100% of the drawdown floor
-- **Vol-spike kill switch**: Reduces exposure when 10-day vol exceeds 1.4x or 1.8x long-term vol
-- **Per-stock stop-loss**: Exits positions that fall beyond the configured threshold
-- **Transaction costs**: Tiered broker commission (0.24–0.36%) + SEBON fee (0.015%) + NEPSE fee (20% of broker) + DP charge (Rs. 25)
+- **NEPSE Daily Price Limits**: Date-aware circuit handling — $\pm 10\%$ before `2026-04-20`, upgraded to $\pm 15\%$ from `2026-04-20` onward (propagated through CSV return parsing and EWMA correlation down-weighting)
+- **Transaction Costs**: Tiered NEPSE broker commission (`0.36%` down to `0.24%`, min Rs. 10), SEBON fee (`0.015%`), and DP charge (`Rs. 25`)
+- **Dated Nepal Capital Gains Tax (CGT)** for resident individuals (and `10%` institutional):
+  - Before `2026-07-17`: `7.5%` short-term ($\le 365$ days) / `5.0%` long-term ($> 365$ days)
+  - `2026-07-17` to `2026-09-21`: `10.0%` short-term / `7.5%` long-term
+  - From `2026-09-22` onward: `5.0%` short-term / `3.75%` long-term
+- **Risk Controls**: Regime-gated exposure scaling, market trend gate, progressive drawdown shield, vol-spike scaling, per-stock stop-loss, proportional no-trade deadband, and block-bootstrap confidence bands
 
 ### Portfolio Tools
-
 | Tool | Description |
 |------|-------------|
-| Optimal Holdings | Target allocation from current signal weights, floored to whole shares |
-| Cash Allocator | Deploys fresh cash across top-N signals with momentum blend and risk-mode concentration caps |
-| Bridge Trades | Diffs current holdings against model targets with estimated NEPSE transaction costs |
+| **Optimal Holdings** | Target whole-share allocation from live signal weights |
+| **Cash Allocator** | Deploys fresh cash across top-N signals respecting concentration & sector caps |
+| **Bridge Trades** | Rebalancing diff between uploaded holdings and model targets with NEPSE fees and CGT (supports optional `WACC` and `Holding Days` CSV columns, including comma-formatted values like `"1,200.50"`; explicitly flags `"CGT not included"` when cost basis is omitted) |
 
-### IPO Scoring
-
-Each IPO/FPO listing receives a 0–100 score based on:
-
-| Factor | Weight | Description |
-|--------|--------|-------------|
-| Sector Alignment | 0–40 | Average ensemble signal of listed peers in the same sector |
-| Market Regime | 0–30 | Calm=30, Fragmented=22, Stress=12, Crisis=4 |
-| Timing / Status | 0–20 | Open=20, Upcoming=14, Allotment=8, Closed=0 |
-| Issue Type | 0–10 | IPO/Ordinary=10, FPO=8, Debenture=6, Rights=5 |
-
-### News Sentiment Integration
-
-News flow affects the system in two ways:
-
-1. **Per-ticker overlay**: Sentiment from recent headlines adjusts the blended signal by up to +12% (positive) or -25% (negative)
-2. **Market-wide scale**: When negative news exceeds thresholds (40% -> stress, 60% -> crisis), position sizes are scaled down (0.75x or 0.45x)
-
-### AI Analyst
-
-The Gemini-powered assistant receives structured system context from the backend (quant metrics, regime, and recent news headlines) and the user's chat history. The API key never leaves the server.
+### Brain 2: Inkling-2-Mini SFT & Filings Intelligence
+See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`backend/ml/NEPSE_Inkling2_Mini_SFT_GRPO.ipynb`](backend/ml/NEPSE_Inkling2_Mini_SFT_GRPO.ipynb) for the full QLoRA SFT training and daily L4 inference workflow.
 
 ---
 
 ## Data Pipeline
 
-Three Python scrapers collect data on a daily schedule:
-
-| Scraper | Source | Frequency | Output |
-|---------|--------|-----------|--------|
-| scrape_nepse.py | Merolagani API | Daily (4 PM NPT) | nepse_prices.csv, nepse_sectors.csv |
-| scrape_news.py | Google RSS, Merolagani, Sharesansar, NRB | On-demand | nepse_news.json |
-| scrape_ipo.py | Merolagani, NepseAlpha, SEBON PDF | On-demand | ipo_data.json |
-
-The price scraper fetches the full company list from Merolagani (approx. 1,630 tickers), applies liquidity filters (≥400 trading days, ≥45% coverage), and retains the most liquid 300 stocks plus any portfolio holdings.
+| Scraper | Source | Output |
+|---------|--------|--------|
+| `scrape_nepse.py` | Merolagani API | `nepse_prices.csv`, `nepse_sectors.csv`, `nepse_turnover.csv`, `nepse_index.csv` |
+| `scrape_news.py` | Google RSS, Merolagani, ShareSansar, NRB | `nepse_news.json` |
+| `scrape_ipo.py` | Merolagani, NepseAlpha, SEBON | `ipo_data.json` |
+| `scrape_fundamentals.py` | Merolagani company pages | `nepse_fundamentals.json` |
+| `scrape_filings.py` | Merolagani announcements & NRB macro PDFs | `nepse_filings_raw.json`, `filings_history/`, `filings_pdfs/` |
 
 ---
 
@@ -154,36 +105,38 @@ The price scraper fetches the full company list from Merolagani (approx. 1,630 t
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| /api/stocks | GET | Ticker universe with latest prices and signals |
-| /api/stocks/refresh | POST | Trigger price data scrape |
-| /api/signals | GET | Ranked ensemble signals with delta tracking |
-| /api/regime | GET | Current regime, correlation matrix, terrain geometry |
-| /api/regime/history | GET | Rolling regime series over time |
-| /api/backtests | POST | Run the full quant pipeline |
-| /api/backtests/current | GET | Last computed pipeline result |
-| /api/portfolio/holdings | GET | Current portfolio with pricing and signals |
-| /api/portfolio/upload | POST | Upload portfolio CSV |
-| /api/portfolio/optimal-holdings | GET | Target allocation from current signals |
-| /api/portfolio/cash-allocation | POST | Deploy cash across top-N signals |
-| /api/portfolio/bridge-trades | GET | Rebalancing diff with cost estimates |
-| /api/news | GET | Scraped news feed |
-| /api/ipos | GET | IPO pipeline with scores |
-| /api/ai/analyze | POST | Gemini AI analyst query |
+| `/api/stocks` | `GET` | Ticker universe with latest prices and signals |
+| `/api/stocks/refresh` | `POST` | Trigger price & news scrape |
+| `/api/stocks/:ticker/fundamentals` | `GET` | Live fundamentals for a ticker |
+| `/api/signals` | `GET` | Ranked multi-factor signals with delta tracking |
+| `/api/regime` | `GET` | Current regime, correlation matrix, terrain geometry |
+| `/api/regime/history` | `GET` | Rolling regime history |
+| `/api/backtests` | `POST` | Run the full quant pipeline |
+| `/api/backtests/current` | `GET` | Latest cached pipeline result |
+| `/api/backtests/current/risk-band` | `GET` | Block-bootstrap equity confidence band |
+| `/api/portfolio/holdings` | `GET` | Current uploaded portfolio with live pricing |
+| `/api/portfolio/upload` | `POST` | Upload portfolio CSV (supports optional `WACC`, `Holding Days`) |
+| `/api/portfolio/optimal-holdings` | `GET` | Target whole-share allocation |
+| `/api/portfolio/cash-allocation` | `POST` | Deploy fresh cash across top-N signals |
+| `/api/portfolio/bridge-trades` | `GET` | Rebalancing trades with NEPSE fees & CGT |
+| `/api/news` | `GET` | Scraped news feed & sentiment summary |
+| `/api/filings` | `GET` | NRB macro regime & corporate filing catalysts |
+| `/api/filings/refresh` | `POST` | Scrape filings and run feature extraction |
+| `/api/ipos` | `GET` | IPO pipeline with composite 0–100 scores |
+| `/api/ai/analyze` | `POST` | Gemini AI analyst query |
 
 ---
 
-## Setup
+## Setup & Verification
 
 ### Prerequisites
-
 - Node.js 20.6+
-- Python 3 with requests, pandas, beautifulsoup4, pdfplumber, playwright
+- Python 3.11+ (`requests`, `pandas`, `beautifulsoup4`, `pypdf`, `pdfplumber`, `playwright`)
 
 ### Installation
-
 ```bash
-git clone <repository>
-cd NEPSE_trading_bot
+git clone https://github.com/abhilekhkoirala/NEPSE-Quant.git
+cd NEPSE-Quant
 
 # Backend
 cd backend && npm install
@@ -191,7 +144,27 @@ cd backend && npm install
 # Frontend
 cd ../frontend && npm install
 
-# Python scrapers (optional, for data collection)
+# Python scrapers (optional, for local data collection)
 cd ../backend/scrapers
 pip install -r requirements.txt
-playwright install chromium
+```
+
+### Running Tests & Checks
+```bash
+# Node quant & API regression tests (22 tests)
+npm --prefix backend test
+
+# Python ML parser, verifier & scraper regression tests (16 tests)
+python3 -m unittest backend/tests/test_ml_and_scrapers.py -v
+
+# SFT/GRPO pipeline self-test & syntax check
+python3 backend/ml/sft_grpo_pipeline.py --self-test
+python3 -m py_compile backend/ml/*.py backend/scrapers/*.py
+
+# Frontend production build
+npm --prefix frontend run build
+```
+
+### Known Limitations
+- **Survivorship bias**: Historical backtests currently run on today's listed NEPSE universe (`scrape_nepse.py`); delisted/merged companies are not yet included in a point-in-time historical constituent table. Results are explicitly labeled as survivorship-biased in both the API and UI.
+- **Execution assumptions**: Backtest trades execute at session close without T+2 settlement delay, slippage, or unsellable limit-down queues.
