@@ -5,7 +5,7 @@
 import { Router } from "express";
 import { asyncRoute, sendError } from "./_utils.js";
 import { loadNews } from "../services/newsService.js";
-import { getCurrent } from "../services/pipelineService.js";
+import { getCurrent, refreshAll } from "../services/pipelineService.js";
 import { runNewsOnlyRefresh, isNewsScraperRunning } from "../services/dataService.js";
 
 const router = Router();
@@ -31,6 +31,10 @@ router.post("/refresh", asyncRoute(async (req, res) => {
   if (result === "already_running") {
     return sendError(res, 409, "ALREADY_RUNNING", "News refresh is already running, please wait.");
   }
+  if (result === "error") {
+    return sendError(res, 502, "REFRESH_FAILED", "Could not refresh the news. The previous news is still shown.");
+  }
+  if (getCurrent()) await refreshAll(); // news feeds the signals
   res.json({ ok: true });
 }));
 

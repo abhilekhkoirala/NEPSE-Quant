@@ -163,6 +163,24 @@ function _describeCatalyst(cat) {
   return null;
 }
 
+// Factor strength as a plain z-score. d.factors holds z * blend weight, and the
+// weights adapt over time, so fixed cut-offs on it would drift.
+function _z(d, name) {
+  return d.factorZ?.[name] ?? 0;
+}
+const NEAR_HIGH_Z = 0.45;
+const STEADY_Z = 0.60;
+
+// Why the model holds only cash, matching what the index is actually doing. It
+// can be above its average and still wait for the 3-day confirmation.
+function _describeCashMode({ trendState, pctVsMA, trendMA, regime }) {
+  if (trendState !== "bear" || !Number.isFinite(pctVsMA)) return `The model is in cash (${regime} market)`;
+  const pct = Math.abs(pctVsMA).toFixed(1);
+  return pctVsMA >= 0
+    ? `NEPSE is ${pct}% above its ${trendMA}-day average, but the uptrend is not confirmed yet`
+    : `NEPSE is ${pct}% below its ${trendMA}-day average`;
+}
+
 // One short sentence for the Today page. The full reasoning stays in `why`.
 function _capitalise(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
 
@@ -174,7 +192,7 @@ function _shortReason(setup, d, peer, reasons, sectorRank) {
     const names = peer.leadingPeers.slice(0, 2).map(p => p.ticker).join(" and ");
     return `${names} ${peer.leadingPeers.length > 1 ? "have" : "has"} moved first. It trails similar stocks by ${(peer.catchUpGap * 100).toFixed(1)} points.`;
   }
-  const high = (d.factors?.near52w ?? 0) > 0.25, steady = (d.factors?.lowVol ?? 0) > 0.15;
+  const high = _z(d, "near52w") > NEAR_HIGH_Z, steady = _z(d, "lowVol") > STEADY_Z;
   const where = sectorRank === 1 ? " in the strongest sector" : sectorRank != null && sectorRank <= 3 ? " in a strong sector" : "";
   const base = high ? `Near its yearly high${where || (steady ? ", with small daily moves" : "")}`
     : steady ? `Small daily moves${where}` : `Strong overall score${where}`;
@@ -189,7 +207,7 @@ function _buildRiskNote(d, peer, marketGate, volAnn) {
   if (volAnn != null && volAnn >= 0.42) flags.push(`High volatility (${Math.round(volAnn * 100)}%/yr)`);
   if (d.fundamentals?.pe != null && d.fundamentals.pe > 45) flags.push(`Rich valuation (P/E ${d.fundamentals.pe.toFixed(1)})`);
   if (marketGate.inCashMode) {
-    flags.push(`NEPSE is ${Math.abs(marketGate.pctVsMA ?? 0).toFixed(1)}% below its ${marketGate.trendMA}-day average — treat as watchlist or scale in gradually`);
+    flags.push(`${_describeCashMode(marketGate)}: treat as watchlist or scale in gradually`);
   } else if (marketGate.regime === "stress" || marketGate.regime === "crisis") {
     flags.push(`Market is in ${marketGate.regime} — keep position size small`);
   }
@@ -197,6 +215,15 @@ function _buildRiskNote(d, peer, marketGate, volAnn) {
     flags.push(`Already up ${_fmtPct(peer.own20d)} in 20 days — avoid chasing spikes`);
   }
   return flags.slice(0, 2).join(". ") || "Standard NEPSE liquidity and market risk.";
+}
+
+const _picksCache = new WeakMap(); // pipeline result -> picks
+
+// Same as buildStockPicks, computed once per pipeline result.
+function getStockPicks(result) {
+  let picks = _picksCache.get(result);
+  if (!picks) _picksCache.set(result, picks = buildStockPicks(result));
+  return picks;
 }
 
 function buildStockPicks(result) {
@@ -217,10 +244,12 @@ function buildStockPicks(result) {
     trendMA: trendGateState?.maLen ?? 50,
     pctVsMA: trendGateState?.pctVsMA ?? null,
     nrbStance: nrbMacro?.stance || "neutral",
-    note: inCashMode
-      ? `NEPSE is ${Math.abs(trendGateState?.pctVsMA ?? 0).toFixed(1)}% below its ${trendGateState?.maLen ?? 50}-day average — the portfolio brake is in cash, so treat these as a ranked watchlist until the index clears its average.`
-      : `Model is ${investedPct}% invested (${lastRegime || "calm"} market, NRB policy ${nrbMacro?.stance || "neutral"}).`,
+    note: `Model is ${investedPct}% invested (${lastRegime || "calm"} market, NRB policy ${nrbMacro?.stance || "neutral"}).`,
   };
+
+  if (inCashMode) {
+    marketGate.note = `${_describeCashMode(marketGate)}. The portfolio brake is in cash, so treat these as a ranked watchlist until it turns back on.`;
+  }
 
   const makeEntry = (d, rank, setup, why, reasons = []) => {
     const idx = idxByTicker[d.ticker];
@@ -266,8 +295,8 @@ function buildStockPicks(result) {
       parts.push(`${d.sector} ranks #${sec.rank} over 20d (${_fmtPct(sec.avg20)} vs NEPSE ${_fmtPct(bench20)})`);
     }
     const drivers = [];
-    if ((d.factors?.near52w ?? 0) > 0.25) drivers.push("trading near its 52-week high");
-    if ((d.factors?.lowVol ?? 0) > 0.15) drivers.push("steady low volatility");
+    if (_z(d, "near52w") > NEAR_HIGH_Z) drivers.push("trading near its 52-week high");
+    if (_z(d, "lowVol") > STEADY_Z) drivers.push("steady low volatility");
     if (drivers.length) parts.push(`Strong trend backed by ${drivers.join(" and ")}`);
     const catDesc = _describeCatalyst(d.catalyst);
     if (catDesc && (d.catalyst?.score ?? 0) > 0) parts.push(`supported by a recent ${catDesc}`);
@@ -292,14 +321,14 @@ function buildStockPicks(result) {
     const sectorFavored = sec && (sec.avg20 > 0 || (sec.vsBench20 != null && sec.vsBench20 > 0.005));
     const peersPullingAhead = peer.peerAvg20d > 0 && peer.catchUpGap >= 0.01 && peer.leadingPeers.length >= 1;
     // Anti-falling-knife & quality gate: reject stocks in freefall or poor trend/vol
-    const healthyStock = peer.own20d > -0.08 && ((d.factors?.lowVol ?? 0) > 0 || (d.factors?.near52w ?? 0) > 0) && (d.overlays?.qualityMult ?? 1) >= 0.7;
+    const healthyStock = peer.own20d > -0.08 && (_z(d, "lowVol") > 0 || _z(d, "near52w") > 0) && (d.overlays?.qualityMult ?? 1) >= 0.7;
     if (!sectorFavored || !peersPullingAhead || !healthyStock) return;
 
     const score =
       peer.peerAvg20d * 20 +
       Math.min(0.12, peer.catchUpGap) * 18 +
-      (d.factors?.lowVol ?? 0) * 1.5 +
-      (d.factors?.near52w ?? 0) * 1.0 +
+      _z(d, "lowVol") * 0.375 +
+      _z(d, "near52w") * 0.55 +
       (d.catalyst?.score ?? 0) * 0.8;
 
     const peerText = peer.leadingPeers
@@ -341,7 +370,7 @@ function buildStockPicks(result) {
     if ((d.catalyst?.types || []).includes("red_flag")) reasons.push("regulatory or financial red flag in filings");
     if (d.catalyst?.lockinWarning) reasons.push("lock-in expiry creating share supply overhang");
     if ((d.catalyst?.dilutionPressure ?? 0) >= 0.35) reasons.push(`right-share dilution (${Math.round((d.catalyst.rightShareRatio || 0) * 100)}%)`);
-    if (peer.own20d != null && peer.own20d <= -0.10 && (d.factors?.lowVol ?? 0) < -0.2) {
+    if (peer.own20d != null && peer.own20d <= -0.10 && _z(d, "lowVol") < -0.8) {
       reasons.push(`sharp 20-day drop (${_fmtPct(peer.own20d)}) with high volatility`);
     }
     if (reasons.length === 0) return;
@@ -367,4 +396,4 @@ function buildStockPicks(result) {
   };
 }
 
-export { buildSectorRankings, analyzePeerCatchUp, buildStockPicks };
+export { buildSectorRankings, analyzePeerCatchUp, buildStockPicks, getStockPicks };

@@ -75,8 +75,12 @@ function parseCSVData(csvText, sectorMeta = null) {
   let sectorNames;
   let tickerToIdx;
   if (sectorMeta && sectorMeta.sectorNames.length > 0) {
-    sectorNames = sectorMeta.sectorNames;
+    sectorNames = [...sectorMeta.sectorNames];
     tickerToIdx = sectorMeta.tickerToIdx;
+    // Tickers absent from the sector file go to "Other", never to a real sector
+    if (tickers.some(t => tickerToIdx[t] === undefined) && !sectorNames.includes("Other")) {
+      sectorNames.push("Other");
+    }
   } else {
     sectorNames = [...FALLBACK_SEC_NAMES];
     const FALLBACK_MAP = {
@@ -88,7 +92,8 @@ function parseCSVData(csvText, sectorMeta = null) {
     tickerToIdx = {};
     for (const t of tickers) tickerToIdx[t] = FALLBACK_MAP[t] ?? (sectorNames.length - 1);
   }
-  const sectors = tickers.map(t => tickerToIdx[t] ?? (sectorNames.length - 1));
+  const otherIdx = sectorNames.includes("Other") ? sectorNames.indexOf("Other") : sectorNames.length - 1;
+  const sectors = tickers.map(t => tickerToIdx[t] ?? otherIdx);
 
   const prices = tickers.map(() => []);
   const dates = [];
@@ -154,15 +159,19 @@ function parseCSVData(csvText, sectorMeta = null) {
 
 // Latest index close on or before the last price date (display only).
 function lastIndexLevel(csvText, targetDates) {
+  return lastIndexPoint(csvText, targetDates).level;
+}
+
+function lastIndexPoint(csvText, targetDates) {
   const end = targetDates?.[targetDates.length - 1];
-  if (!csvText || !end) return null;
+  if (!csvText || !end) return { date: null, level: null };
   let bestDate = "", level = null;
   for (const line of csvText.trim().split(/\r?\n/).slice(1)) {
     const [d, raw] = line.split(",").map(c => c.trim().replace(/^"|"$/g, ""));
     const v = parseFloat(raw);
     if (d && d <= end && d > bestDate && Number.isFinite(v) && v > 0) { bestDate = d; level = v; }
   }
-  return level;
+  return { date: bestDate || null, level };
 }
 
 function parseIndexCSV(csvText, targetDates) {
@@ -243,4 +252,4 @@ function parseTurnoverCSV(csvText, tickers, targetDates) {
   return turnover;
 }
 
-export { generateData, parseSectorCSV, parseCSVData, parseIndexCSV, lastIndexLevel, parseTurnoverCSV };
+export { generateData, parseSectorCSV, parseCSVData, parseIndexCSV, lastIndexLevel, lastIndexPoint, parseTurnoverCSV };

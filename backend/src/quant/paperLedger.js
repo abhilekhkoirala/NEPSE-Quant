@@ -9,12 +9,26 @@
 //      alpha decay are measured transparently over time.
 //   3. Locks today's new target weights for tomorrow's session (idempotent on
 //      duplicate runs for the same trading date).
+//
+// If the job missed one or more trading days, every missed session is marked to
+// market first with the old holdings (no trades, because nobody ran the model),
+// and only the latest session is rebalanced. New picks are bought at the same
+// close they were computed from, so treat results as "filled at the close".
 
-import { NEPSE_15PCT_LIMIT_DATE, getCgtRates } from "../config/constants.js";
-import { buildStockPicks } from "./stockPicker.js";
+import { DEFAULT_PARAMS, NEPSE_15PCT_LIMIT_DATE, getCgtRates } from "../config/constants.js";
+import { isIsoDate } from "../data/validate.js";
+import { getStockPicks } from "./stockPicker.js";
 
-const LEDGER_VERSION = 1;
+// v2 (Dec 2026): session dates are the real NEPSE trading dates (v1 dates came
+// from a scraper bug and were one calendar day late), Day-0 purchases pay the
+// entry fee, and positions carry `lastPrice` so gaps in the price file are safe.
+const LEDGER_VERSION = 2;
 const MAX_STORED_ENTRIES = 500;
+const DAY_MS = 86400000;
+
+// A held stock missing from the price file is frozen, not sold. If it is still
+// missing after this many sessions it is written out at its last known price.
+const MAX_MISSING_SESSIONS = 20;
 
 function _averageRanks(arr) {
   const n = arr.length;
@@ -70,22 +84,26 @@ function _isLongTerm(entryDate, sellDate) {
   return Number.isFinite(t0) && Number.isFinite(t1) && (t1 - t0) > 365 * 86400000;
 }
 
-function _initPortfolioState(initialWeights, pricesByTicker, dateStr) {
+function _validPrice(p) {
+  return Number.isFinite(p) && p > 0;
+}
+
+function _initPortfolioState(initialWeights, pricesByTicker, dateStr, txCost) {
   const positions = {};
+  let invested = 0;
   for (const [t, w] of Object.entries(initialWeights || {})) {
     if (w > 1e-5) {
-      positions[t] = {
-        weight: +w.toFixed(6),
-        wacc: Number.isFinite(pricesByTicker?.[t]) && pricesByTicker[t] > 0 ? pricesByTicker[t] : 100,
-        entryDate: dateStr,
-      };
+      const px = _validPrice(pricesByTicker?.[t]) ? pricesByTicker[t] : 100;
+      positions[t] = { weight: +w.toFixed(6), wacc: px, lastPrice: px, entryDate: dateStr };
+      invested += w;
     }
   }
+  const entryFee = invested * txCost;
   return {
-    equity: 1.0,
+    equity: +(1 - entryFee).toFixed(6),
     peak: 1.0,
-    maxDD: 0.0,
-    txDrag: 0.0,
+    maxDD: +(-entryFee * 100).toFixed(2),
+    txDrag: +(entryFee * 100).toFixed(3),
     cgtDrag: 0.0,
     circuitLocks: 0,
     positions,
@@ -94,6 +112,8 @@ function _initPortfolioState(initialWeights, pricesByTicker, dateStr) {
 
 // Mark yesterday's locked `prevState.positions` to market on `tradeDate`, then
 // rebalance into `nextTargetWeights` while respecting NEPSE fees, CGT, and M3 lower-circuit lock.
+// Pass `nextTargetWeights = null` to mark to market only (no trades, no fees).
+// A holding whose ticker is absent from `pricesByTicker` cannot be traded that day.
 function stepPaperPortfolio(
   prevState,
   nextTargetWeights,
@@ -103,6 +123,7 @@ function stepPaperPortfolio(
   { txCost = 0.0045, lowerCircuitExitLock = true } = {}
 ) {
   const held = prevState.positions || {};
+  const holdOnly = nextTargetWeights === null;
   let gross = 0;
   const postW = {};
 
@@ -133,8 +154,18 @@ function stepPaperPortfolio(
   let lockedExtra = 0;
   for (const t of allTickers) {
     const curW = drifted[t] || 0;
+    if (holdOnly) {
+      planned[t] = curW;
+      continue;
+    }
     const tgtW = (nextTargetWeights?.[t] ?? 0) > 1e-5 ? nextTargetWeights[t] : 0;
     const r = returnsByTicker[t];
+    const missing = held[t] && !_validPrice(pricesByTicker?.[t]);
+    if (missing && (held[t].missingSessions || 0) + 1 < MAX_MISSING_SESSIONS) {
+      planned[t] = curW;
+      if (tgtW < curW) lockedExtra += curW - tgtW;
+      continue;
+    }
     if (lowerCircuitExitLock && tgtW < curW - 1e-5 && _isLowerCircuitLockedSimple(r, tradeDate)) {
       planned[t] = curW;
       lockedExtra += curW - tgtW;
@@ -170,9 +201,8 @@ function stepPaperPortfolio(
     const dw = newW - curW;
     turnover += Math.abs(dw);
     const oldPos = held[t];
-    const px = Number.isFinite(pricesByTicker?.[t]) && pricesByTicker[t] > 0
-      ? pricesByTicker[t]
-      : (oldPos?.wacc || 100) * (1 + (Number.isFinite(returnsByTicker[t]) ? returnsByTicker[t] : 0));
+    const hasPrice = _validPrice(pricesByTicker?.[t]);
+    const px = hasPrice ? pricesByTicker[t] : (oldPos?.lastPrice || oldPos?.wacc || 100);
 
     if (dw < -1e-6 && oldPos && oldPos.wacc > 0 && px > oldPos.wacc) {
       const gainFrac = (-dw) * ((px - oldPos.wacc) / px);
@@ -188,6 +218,11 @@ function stepPaperPortfolio(
         nextPositions[t] = { weight: +newW.toFixed(6), wacc: +newWacc.toFixed(4), entryDate: oldPos.entryDate };
       } else {
         nextPositions[t] = { weight: +newW.toFixed(6), wacc: oldPos.wacc, entryDate: oldPos.entryDate };
+      }
+      nextPositions[t].lastPrice = +px.toFixed(4);
+      if (!hasPrice) {
+        nextPositions[t].missingSessions = (oldPos?.missingSessions || 0) + 1;
+        nextPositions[t].missingSince = oldPos?.missingSince || prevState.markedDate || null;
       }
     }
   }
@@ -207,6 +242,7 @@ function stepPaperPortfolio(
       txDrag: +(prevState.txDrag + tcFrac * 100).toFixed(3),
       cgtDrag: +(prevState.cgtDrag + cgtFrac * 100).toFixed(3),
       circuitLocks: (prevState.circuitLocks || 0) + circuitLocks,
+      markedDate: tradeDate,
       positions: nextPositions,
     },
     dailyRet: +netRet.toFixed(6),
@@ -284,44 +320,133 @@ function _summarizeRollingIC(entries, window = 20) {
   return out;
 }
 
-function updatePaperLedger(existingLedger, currentResult, opts = {}) {
-  const asOfDate = currentResult.dates?.[currentResult.dates.length - 1];
+// v1 ledgers stamped every session one calendar day late and skipped the Day-0
+// entry fee. Shift the dates back, and charge the fee if no session has been
+// recorded since (later equity already compounds, so it is left alone).
+function migrateLedger(ledger, { txCost = DEFAULT_PARAMS.txCost } = {}) {
+  if (!ledger || (ledger.version || 1) >= 2) return ledger;
+  const shift = d => {
+    const ms = Date.parse(d || "");
+    return Number.isFinite(ms) ? new Date(ms - DAY_MS).toISOString().slice(0, 10) : d;
+  };
+  const chargeEntry = (ledger.sessions || 0) === 0;
+  const lastDate = shift(ledger.lastDate);
+  const portfolios = {};
+  for (const [name, p] of Object.entries(ledger.portfolios || {})) {
+    const positions = {};
+    let invested = 0;
+    for (const [t, pos] of Object.entries(p.positions || {})) {
+      positions[t] = { ...pos, entryDate: shift(pos.entryDate) };
+      invested += pos.weight || 0;
+    }
+    const fee = chargeEntry ? invested * txCost : 0;
+    portfolios[name] = {
+      ...p,
+      equity: +(p.equity * (1 - fee)).toFixed(6),
+      maxDD: +Math.min(p.maxDD || 0, -fee * 100).toFixed(2),
+      txDrag: +((p.txDrag || 0) + fee * 100).toFixed(3),
+      markedDate: lastDate,
+      positions,
+    };
+  }
+  const entries = (ledger.entries || []).map(e => ({ ...e, date: shift(e.date) }));
+  if (chargeEntry && entries.length === 1) {
+    entries[0] = _withDay0Equities(entries[0], portfolios);
+  }
+  return { ...ledger, version: LEDGER_VERSION, inceptionDate: shift(ledger.inceptionDate), lastDate, portfolios, entries };
+}
+
+function _withDay0Equities(entry, portfolios) {
+  const equities = { benchmark: 1.0 };
+  const dailyReturns = { benchmark: 0 };
+  for (const [name, p] of Object.entries(portfolios)) {
+    equities[name] = +p.equity.toFixed(4);
+    dailyReturns[name] = +((p.equity - 1) * 100).toFixed(3);
+  }
+  return { ...entry, equities, dailyReturns };
+}
+
+// Structural check used before stepping an existing ledger, so a damaged file
+// is reported instead of being silently replaced by a new Day 0.
+function isValidLedger(ledger) {
+  if (!ledger || typeof ledger !== "object" || Array.isArray(ledger)) return false;
+  if (!isIsoDate(ledger.lastDate) || !isIsoDate(ledger.inceptionDate)) return false;
+  if (!Array.isArray(ledger.entries) || ledger.entries.length === 0) return false;
+  if (!Number.isFinite(ledger.benchmarkEquity) || ledger.benchmarkEquity <= 0) return false;
+  return ["topLeaders", "peerCatchUp", "balanced"].every(k => {
+    const p = ledger.portfolios?.[k];
+    return p && Number.isFinite(p.equity) && p.equity > 0 && p.positions && typeof p.positions === "object";
+  });
+}
+
+// Simple returns for every ticker on return index `t`. A held ticker that was
+// missing from earlier price files gets its whole gap return on the day it is back.
+function _returnsAt(result, t, positions = {}) {
+  const out = {};
+  for (let i = 0; i < result.tickers.length; i++) {
+    const row = result.returns[i];
+    let lr = row?.[t];
+    if (!Number.isFinite(lr)) continue;
+    const since = positions[result.tickers[i]]?.missingSince;
+    if (since) {
+      for (let d = t - 1; d >= 0 && result.dates[d + 1] > since; d--) {
+        if (Number.isFinite(row[d])) lr += row[d];
+      }
+    }
+    out[result.tickers[i]] = Math.exp(lr) - 1;
+  }
+  return out;
+}
+
+// Closing prices after return index `t`, rebuilt from the latest price and returns.
+function _pricesAt(result, t) {
+  const out = {};
+  for (let i = 0; i < result.tickers.length; i++) {
+    const last = result.lastPrices?.[i];
+    if (!_validPrice(last)) continue;
+    let sum = 0;
+    for (let d = result.nD - 1; d > t; d--) {
+      const r = result.returns[i]?.[d];
+      if (Number.isFinite(r)) sum += r;
+    }
+    out[result.tickers[i]] = last * Math.exp(-sum);
+  }
+  return out;
+}
+
+const PORTFOLIO_KEYS = ["topLeaders", "peerCatchUp", "balanced"];
+
+function updatePaperLedger(rawLedger, currentResult, opts = {}) {
+  const dates = currentResult.dates;
+  const asOfDate = dates?.[dates.length - 1];
   if (!asOfDate) {
     throw new Error("Cannot update paper ledger: missing asOfDate in pipeline result.");
   }
+  const txCost = opts.txCost ?? currentResult.params?.txCost ?? DEFAULT_PARAMS.txCost;
+  const stepOpts = { ...opts, txCost };
 
-  const picks = buildStockPicks(currentResult);
-  const pricesByTicker = Object.fromEntries(currentResult.tickers.map((t, i) => [t, currentResult.lastPrices?.[i] ?? null]));
+  const picks = getStockPicks(currentResult);
   const lastIdx = currentResult.nD - 1;
-  const returnsByTicker = {};
-  for (let i = 0; i < currentResult.tickers.length; i++) {
-    const lr = currentResult.returns[i]?.[lastIdx];
-    if (Number.isFinite(lr)) returnsByTicker[currentResult.tickers[i]] = Math.exp(lr) - 1;
-  }
-  const benchLogRet = currentResult.benchmarkSeries?.[lastIdx];
-  const benchRet = Number.isFinite(benchLogRet) ? Math.exp(benchLogRet) - 1 : 0;
-
   const nextTargets = _buildWeightsFromLive(currentResult, picks);
   const nextScores = _buildPendingScores(currentResult, picks);
 
   // Day 0 initialization (zero fabricated historical backfill)
-  if (!existingLedger || !existingLedger.lastDate) {
-    const portfolios = {
-      topLeaders: _initPortfolioState(nextTargets.topLeaders, pricesByTicker, asOfDate),
-      peerCatchUp: _initPortfolioState(nextTargets.peerCatchUp, pricesByTicker, asOfDate),
-      balanced: _initPortfolioState(nextTargets.balanced, pricesByTicker, asOfDate),
-    };
-    const day0Entry = {
+  if (!rawLedger || !rawLedger.lastDate) {
+    const pricesByTicker = _pricesAt(currentResult, lastIdx);
+    const portfolios = Object.fromEntries(
+      PORTFOLIO_KEYS.map(k => [k, { ..._initPortfolioState(nextTargets[k], pricesByTicker, asOfDate, txCost), markedDate: asOfDate }])
+    );
+    const day0Entry = _withDay0Equities({
       date: asOfDate,
       regime: currentResult.lastRegime || "calm",
       trendState: currentResult.trendGateState?.currentState || "bull",
       combinedScale: currentResult.combinedScale ?? 0,
-      equities: { topLeaders: 1.0, peerCatchUp: 1.0, balanced: 1.0, benchmark: 1.0 },
-      dailyReturns: { topLeaders: 0, peerCatchUp: 0, balanced: 0, benchmark: 0 },
+      equities: null,
+      dailyReturns: null,
       factorIC: null,
       lockedTopLeaders: Object.keys(nextTargets.topLeaders).slice(0, 12),
       lockedPeerCatchUp: Object.keys(nextTargets.peerCatchUp),
-    };
+    }, portfolios);
     const ledger = {
       version: LEDGER_VERSION,
       inceptionDate: asOfDate,
@@ -334,69 +459,97 @@ function updatePaperLedger(existingLedger, currentResult, opts = {}) {
       rollingFactorIC: _summarizeRollingIC([]),
       entries: [day0Entry],
     };
-    return { ledger, updated: true, reason: "initialized" };
+    return { ledger, updated: true, reason: "initialized", sessionsAdded: 0 };
   }
+
+  const existing = migrateLedger(rawLedger, { txCost });
+  const migrated = existing !== rawLedger;
 
   // Strictly idempotent: skip if already recorded for asOfDate or older
-  if (asOfDate <= existingLedger.lastDate) {
-    return { ledger: existingLedger, updated: false, reason: "already_recorded" };
+  if (asOfDate <= existing.lastDate) {
+    return { ledger: existing, updated: migrated, reason: migrated ? "migrated" : "already_recorded", sessionsAdded: 0 };
   }
 
-  const stepLeaders = stepPaperPortfolio(existingLedger.portfolios.topLeaders, nextTargets.topLeaders, returnsByTicker, pricesByTicker, asOfDate, opts);
-  const stepCatchUp = stepPaperPortfolio(existingLedger.portfolios.peerCatchUp, nextTargets.peerCatchUp, returnsByTicker, pricesByTicker, asOfDate, opts);
-  const stepBalanced = stepPaperPortfolio(existingLedger.portfolios.balanced, nextTargets.balanced, returnsByTicker, pricesByTicker, asOfDate, opts);
-  const nextBenchEq = +Math.max(1e-6, (existingLedger.benchmarkEquity || 1.0) * (1 + benchRet)).toFixed(6);
-
-  const factorIC = {};
-  for (const [k, scoreMap] of Object.entries(existingLedger.pendingScores || {})) {
-    factorIC[k] = computeSpearmanIC(scoreMap, returnsByTicker);
+  // Find the last session already in the ledger. dates[k + 1] is the session of
+  // return k, so the first unrecorded return is the index of that date itself.
+  let prevIdx = dates.length - 1;
+  while (prevIdx >= 0 && dates[prevIdx] > existing.lastDate) prevIdx--;
+  if (prevIdx < 0) {
+    throw new Error(`Cannot update paper ledger: price history starts after the last recorded session (${existing.lastDate}).`);
   }
 
-  const newEntry = {
-    date: asOfDate,
-    regime: currentResult.lastRegime || "calm",
-    trendState: currentResult.trendGateState?.currentState || "bull",
-    combinedScale: currentResult.combinedScale ?? 0,
-    equities: {
-      topLeaders: +stepLeaders.state.equity.toFixed(4),
-      peerCatchUp: +stepCatchUp.state.equity.toFixed(4),
-      balanced: +stepBalanced.state.equity.toFixed(4),
-      benchmark: +nextBenchEq.toFixed(4),
-    },
-    dailyReturns: {
-      topLeaders: +(stepLeaders.dailyRet * 100).toFixed(3),
-      peerCatchUp: +(stepCatchUp.dailyRet * 100).toFixed(3),
-      balanced: +(stepBalanced.dailyRet * 100).toFixed(3),
-      benchmark: +(benchRet * 100).toFixed(3),
-    },
-    factorIC,
-    lockedTopLeaders: Object.keys(nextTargets.topLeaders).slice(0, 12),
-    lockedPeerCatchUp: Object.keys(nextTargets.peerCatchUp),
-  };
+  let states = existing.portfolios;
+  let benchEq = existing.benchmarkEquity;
+  let entries = existing.entries || [];
+  const lastEntry = entries[entries.length - 1] || {};
 
-  const entries = [...(existingLedger.entries || []), newEntry].slice(-MAX_STORED_ENTRIES);
+  for (let t = prevIdx; t <= lastIdx; t++) {
+    const isFinal = t === lastIdx;
+    const date = dates[t + 1];
+    const pricesByTicker = _pricesAt(currentResult, t);
+    const marketReturns = _returnsAt(currentResult, t);
+    const benchLogRet = currentResult.benchmarkSeries?.[t];
+    const benchRet = Number.isFinite(benchLogRet) ? Math.exp(benchLogRet) - 1 : 0;
+    benchEq = +Math.max(1e-6, benchEq * (1 + benchRet)).toFixed(6);
+
+    const steps = Object.fromEntries(PORTFOLIO_KEYS.map(k => [k, stepPaperPortfolio(
+      states[k], isFinal ? nextTargets[k] : null, _returnsAt(currentResult, t, states[k].positions), pricesByTicker, date, stepOpts
+    )]));
+    states = Object.fromEntries(PORTFOLIO_KEYS.map(k => [k, steps[k].state]));
+
+    // Scores were locked for the very next session, so only that one is graded.
+    let factorIC = null;
+    if (t === prevIdx) {
+      factorIC = {};
+      for (const [k, scoreMap] of Object.entries(existing.pendingScores || {})) {
+        factorIC[k] = computeSpearmanIC(scoreMap, marketReturns);
+      }
+    }
+
+    const entry = {
+      date,
+      regime: isFinal ? currentResult.lastRegime || "calm" : lastEntry.regime || "calm",
+      trendState: isFinal ? currentResult.trendGateState?.currentState || "bull" : lastEntry.trendState || "bull",
+      combinedScale: isFinal ? currentResult.combinedScale ?? 0 : lastEntry.combinedScale ?? 0,
+      equities: {
+        ...Object.fromEntries(PORTFOLIO_KEYS.map(k => [k, +steps[k].state.equity.toFixed(4)])),
+        benchmark: +benchEq.toFixed(4),
+      },
+      dailyReturns: {
+        ...Object.fromEntries(PORTFOLIO_KEYS.map(k => [k, +(steps[k].dailyRet * 100).toFixed(3)])),
+        benchmark: +(benchRet * 100).toFixed(3),
+      },
+      factorIC,
+      lockedTopLeaders: isFinal ? Object.keys(nextTargets.topLeaders).slice(0, 12) : lastEntry.lockedTopLeaders || [],
+      lockedPeerCatchUp: isFinal ? Object.keys(nextTargets.peerCatchUp) : lastEntry.lockedPeerCatchUp || [],
+    };
+    if (!isFinal) entry.catchUpSession = true; // job did not run that day: marked to market only
+    entries = [...entries, entry];
+  }
+
+  const sessionsAdded = lastIdx - prevIdx + 1;
+  entries = entries.slice(-MAX_STORED_ENTRIES);
   const ledger = {
     version: LEDGER_VERSION,
-    inceptionDate: existingLedger.inceptionDate || entries[0].date,
+    inceptionDate: existing.inceptionDate || entries[0].date,
     lastDate: asOfDate,
     updatedAt: new Date().toISOString(),
-    sessions: (existingLedger.sessions || 0) + 1,
-    benchmarkEquity: nextBenchEq,
-    portfolios: {
-      topLeaders: stepLeaders.state,
-      peerCatchUp: stepCatchUp.state,
-      balanced: stepBalanced.state,
-    },
+    sessions: (existing.sessions || 0) + sessionsAdded,
+    benchmarkEquity: benchEq,
+    portfolios: states,
     pendingScores: nextScores,
-    rollingFactorIC: _summarizeRollingIC(entries.slice(1), 20),
+    rollingFactorIC: _summarizeRollingIC(entries.filter(e => e.factorIC), 20),
     entries,
   };
-  return { ledger, updated: true, reason: "stepped" };
+  return { ledger, updated: true, reason: "stepped", sessionsAdded };
 }
 
 export {
   LEDGER_VERSION,
+  MAX_MISSING_SESSIONS,
   computeSpearmanIC,
   stepPaperPortfolio,
   updatePaperLedger,
+  migrateLedger,
+  isValidLedger,
 };

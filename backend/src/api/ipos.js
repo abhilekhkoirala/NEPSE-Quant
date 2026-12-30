@@ -36,7 +36,7 @@ router.get("/status", (req, res) => {
   res.json(getStatus());
 });
 
-// POST /api/ipos/scrape — run scrape_ipo.py on demand.
+// POST /api/ipos/scrape — run scrape_ipo.py on demand (on Cloud Run: fetch the daily snapshot).
 router.post("/scrape", asyncRoute(async (req, res) => {
   try {
     const data = await runIpoScraper();

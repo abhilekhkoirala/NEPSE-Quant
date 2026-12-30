@@ -20,10 +20,12 @@ import { spawn } from "child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { parseCSVData, parseSectorCSV, parseIndexCSV, lastIndexLevel, parseTurnoverCSV } from "../data/csv.js";
+import { parseCSVData, parseSectorCSV, parseIndexCSV, lastIndexPoint, parseTurnoverCSV } from "../data/csv.js";
+import { MIN_UNIVERSE, isIsoDate } from "../data/validate.js";
+import { isValidLedger } from "../quant/paperLedger.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = join(__dirname, "..", "..", "data");
+const DATA_DIR = process.env.NEPSE_DATA_DIR || join(__dirname, "..", "..", "data");
 const SCRAPERS_DIR = join(__dirname, "..", "..", "scrapers");
 
 function ensureDataDir() {
@@ -52,6 +54,7 @@ let _raw = null;
 let _fundamentals = null;
 let _filingFeatures = null;
 let _paperLedger = null;
+let _dataVersion = 0; // bumps whenever a file that feeds the model changes
 
 function loadRaw() {
   if (_raw) return _raw;
@@ -62,7 +65,9 @@ function loadRaw() {
     try {
       const indexText = readFileSync(INDEX_OUT, "utf8");
       raw.benchmarkReturns = parseIndexCSV(indexText, raw.dates);
-      raw.benchmarkLastLevel = lastIndexLevel(indexText, raw.dates);
+      const lastPoint = lastIndexPoint(indexText, raw.dates);
+      raw.benchmarkLastLevel = lastPoint.level;
+      raw.benchmarkLastDate = lastPoint.date;
     } catch (e) {
       console.warn("[data] Failed to parse nepse_index.csv:", e.message);
     }
@@ -122,13 +127,39 @@ function invalidateRaw() {
   _fundamentals = null;
   _filingFeatures = null;
   _paperLedger = null;
+  _dataVersion += 1;
 }
 
+function getDataVersion() { return _dataVersion; }
+
 // ─── Default portfolio.csv ────────────────────────────────────────────────
+const MAX_PORTFOLIO_ROWS = 2000;
+const MAX_CSV_LINE_CHARS = 4000;
+
+// Single pass over the characters. The regex this replaces re-scanned the rest
+// of the line for every comma, so one long line could block the server for minutes.
+function parseCSVLine(line) {
+  const cols = [];
+  let cur = "", quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (quoted && line[i + 1] === '"') { cur += '"'; i++; }
+      else quoted = !quoted;
+    } else if (ch === "," && !quoted) {
+      cols.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  cols.push(cur.trim());
+  return cols;
+}
+
 function parsePortfolioCSV(text) {
-  const lines = text.trim().split(/\r?\n/);
+  const lines = text.trim().split(/\r?\n/, MAX_PORTFOLIO_ROWS + 1).map(l => l.slice(0, MAX_CSV_LINE_CHARS));
   if (lines.length < 2) return [];
-  const parseCSVLine = line => line.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/).map(c => c.trim().replace(/^"|"$/g, ""));
   const headers = parseCSVLine(lines[0]).map(h => h.toLowerCase());
   const scripIdx = headers.findIndex(h => h === "scrip" || h === "symbol");
   const qtyIdx = headers.findIndex(h => h === "current balance" || h === "quantity" || h === "units");
@@ -157,6 +188,8 @@ function parsePortfolioCSV(text) {
 }
 
 function loadDefaultPortfolio() {
+  // Cloud Run is public: never serve a personal portfolio.csv that got deployed by accident.
+  if (process.env.K_SERVICE) return [];
   if (!existsSync(PORTFOLIO_FILE)) return [];
   return parsePortfolioCSV(readFileSync(PORTFOLIO_FILE, "utf8"));
 }
@@ -193,15 +226,16 @@ function runNewsScraper() {
     py.on("close", code => {
       if (code !== 0 || !existsSync(NEWS_OUT)) {
         console.warn("[scraper] News pass failed (exit code", code, ") — keeping existing nepse_news.json.");
-      } else {
-        console.log("[scraper] News pass done — nepse_news.json refreshed via scrape_news.py.");
+        return resolve("error");
       }
-      resolve();
+      console.log("[scraper] News pass done — nepse_news.json refreshed via scrape_news.py.");
+      _dataVersion += 1;
+      resolve("ok");
     });
 
     py.on("error", err => {
       console.warn("[scraper] News pass failed to start:", err.message);
-      resolve();
+      resolve("error");
     });
   });
 }
@@ -219,6 +253,7 @@ function runFundamentalsScraper() {
         console.warn("[scraper] Fundamentals pass failed (exit code", code, ") — keeping existing snapshot.");
       } else {
         _fundamentals = null;
+        _dataVersion += 1;
         console.log("[scraper] Fundamentals pass done — nepse_fundamentals.json refreshed.");
       }
       resolve();
@@ -282,6 +317,9 @@ function _isInklingFeatures(feat) {
   return mode.startsWith("inkling-2") || count > 0;
 }
 
+// Keep in step with LLM_MAX_LAG_DAYS in .github/scripts/sync_filing_features.py
+const LLM_FEATURES_MAX_LAG_MS = 7 * 86400_000;
+
 // Guard against downgrading live Colab Inkling-2 extractions to deterministic fallback
 // or overwriting a newer extraction timestamp with an older cached snapshot.
 function shouldAcceptRemoteFilingFeatures(localFeat, remoteFeat, { force = false } = {}) {
@@ -290,16 +328,23 @@ function shouldAcceptRemoteFilingFeatures(localFeat, remoteFeat, { force = false
 
   const localIsLLM = _isInklingFeatures(localFeat);
   const remoteIsLLM = _isInklingFeatures(remoteFeat);
-  if (localIsLLM && !remoteIsLLM) return false;
-
   const localTs = Date.parse(localFeat.extracted_at || localFeat.date || "");
   const remoteTs = Date.parse(remoteFeat.extracted_at || remoteFeat.date || "");
-  if (Number.isFinite(localTs) && Number.isFinite(remoteTs)) {
-    if (remoteIsLLM && !localIsLLM) return true;
-    return remoteTs >= localTs;
-  }
-  return true;
+  if (!Number.isFinite(remoteTs)) return !Number.isFinite(localTs) && (remoteIsLLM || !localIsLLM);
+  if (!Number.isFinite(localTs)) return remoteIsLLM || !localIsLLM;
+
+  // Inkling-2 wins over the deterministic parser, unless Modal/Colab stopped
+  // running: after that many days fresh deterministic data beats a frozen LLM file.
+  if (localIsLLM && !remoteIsLLM) return remoteTs - localTs > LLM_FEATURES_MAX_LAG_MS;
+  if (remoteIsLLM && !localIsLLM) return localTs - remoteTs <= LLM_FEATURES_MAX_LAG_MS;
+  return remoteTs >= localTs;
 }
+
+// Files the quant pipeline reads. The ledger and IPO list are display-only.
+const MODEL_INPUT_FILES = [
+  "nepse_prices.csv", "nepse_sectors.csv", "nepse_index.csv", "nepse_turnover.csv",
+  "nepse_fundamentals.json", "nepse_news.json", "nepse_filing_features.json",
+];
 
 let _remoteSyncRunning = false;
 let _lastRemoteSync = null;
@@ -335,15 +380,41 @@ async function _fetchText(url, timeoutMs = 15_000, fetchImpl = fetch) {
 }
 
 function shouldAcceptRemotePaperLedger(localLedger, remoteLedger, { force = false } = {}) {
-  if (!remoteLedger || typeof remoteLedger !== "object" || !Array.isArray(remoteLedger.entries) || !remoteLedger.lastDate) {
-    return false;
+  if (!isValidLedger(remoteLedger)) return false;
+  if (force || !localLedger || typeof localLedger !== "object" || !isIsoDate(localLedger.lastDate)) return true;
+  // The track record only ever grows: a shorter one means it was wiped or reset.
+  if ((remoteLedger.sessions || 0) < (localLedger.sessions || 0)) return false;
+  // A format upgrade may move dates back by a day, so it skips the date check.
+  if ((remoteLedger.version || 1) > (localLedger.version || 1)) return true;
+  if ((remoteLedger.version || 1) < (localLedger.version || 1)) return false;
+  return remoteLedger.lastDate >= localLedger.lastDate;
+}
+
+const CORE_CSVS = ["nepse_prices.csv", "nepse_sectors.csv", "nepse_index.csv", "nepse_turnover.csv"];
+
+function _csvLastDate(text) {
+  return text.trimEnd().split(/\r?\n/).pop().split(",")[0].trim();
+}
+
+// The four market CSVs come from one scrape and only make sense together.
+// `texts` maps file name to the content that would be on disk after the sync.
+function findCoreCsvMismatch(texts) {
+  const header = name => texts[name].split(/\r?\n/, 1)[0].split(",").slice(1).map(h => h.trim());
+  const prices = texts["nepse_prices.csv"];
+  if (!prices) return "nepse_prices.csv is missing";
+  const lastDate = _csvLastDate(prices);
+  if (!isIsoDate(lastDate)) return `nepse_prices.csv ends with an invalid date (${lastDate.slice(0, 20)})`;
+  const tickers = header("nepse_prices.csv");
+  if (tickers.length < MIN_UNIVERSE) return `nepse_prices.csv has only ${tickers.length} tickers`;
+  if (texts["nepse_turnover.csv"]) {
+    if (_csvLastDate(texts["nepse_turnover.csv"]) !== lastDate) return "nepse_turnover.csv and nepse_prices.csv end on different dates";
   }
-  if (force || !localLedger || typeof localLedger !== "object" || !localLedger.lastDate) return true;
-  if (String(remoteLedger.lastDate) < String(localLedger.lastDate)) return false;
-  if (String(remoteLedger.lastDate) === String(localLedger.lastDate) && (remoteLedger.sessions || 0) < (localLedger.sessions || 0)) {
-    return false;
+  if (texts["nepse_sectors.csv"]) {
+    const known = new Set(texts["nepse_sectors.csv"].split(/\r?\n/).slice(1).map(l => l.split(",")[0].trim()));
+    const unmapped = tickers.filter(t => !known.has(t)).length;
+    if (unmapped > tickers.length * 0.1) return `${unmapped} tickers have no row in nepse_sectors.csv`;
   }
-  return true;
+  return null;
 }
 
 function _validateRemoteFile(filename, text, localFilingFeatures, localPaperLedger, force) {
@@ -400,6 +471,7 @@ async function syncRemoteData({
   const updatedFiles = [];
   const skippedFiles = [];
   const errors = [];
+  const staged = [];
   const targets = [
     { name: "nepse_prices.csv", path: CSV_OUT, url: baseUrl ? `${baseUrl}/nepse_prices.csv` : "" },
     { name: "nepse_sectors.csv", path: SECTORS_OUT, url: baseUrl ? `${baseUrl}/nepse_sectors.csv` : "" },
@@ -428,30 +500,57 @@ async function syncRemoteData({
           skippedFiles.push({ file: t.name, reason: check.reason });
           return;
         }
-        // Skip redundant disk write when file content is byte-identical
-        if (existsSync(t.path)) {
-          try {
-            if (readFileSync(t.path, "utf8") === text) {
-              skippedFiles.push({ file: t.name, reason: "unchanged" });
-              return;
-            }
-          } catch { /* fall through to write */ }
-        }
-        _writeAtomic(t.path, text);
-        updatedFiles.push(t.name);
+        staged.push({ ...t, text });
       } catch (err) {
         errors.push({ file: t.name, error: err.message });
       }
     }));
 
-    if (updatedFiles.length > 0) {
+    // Write the market CSVs all together or not at all, so prices never sit next
+    // to turnover, sectors or an index from another day.
+    const coreWanted = targets.filter(t => CORE_CSVS.includes(t.name));
+    const coreStaged = staged.filter(t => CORE_CSVS.includes(t.name));
+    let coreOk = true;
+    if (coreWanted.length > 0) {
+      const texts = {};
+      for (const t of coreStaged) texts[t.name] = t.text;
+      const notFetched = coreWanted.filter(t => !(t.name in texts)).map(t => t.name);
+      const problem = notFetched.length > 0 ? `missing ${notFetched.join(", ")}` : findCoreCsvMismatch(texts);
+      if (problem) {
+        coreOk = false;
+        for (const t of coreStaged) skippedFiles.push({ file: t.name, reason: `core_set_incomplete (${problem})` });
+        errors.push({ file: "market CSVs", error: `kept the previous files: ${problem}` });
+      }
+    }
+
+    for (const t of staged) {
+      if (!coreOk && CORE_CSVS.includes(t.name)) continue;
+      // Skip redundant disk write when file content is byte-identical
+      if (existsSync(t.path)) {
+        try {
+          if (readFileSync(t.path, "utf8") === t.text) {
+            skippedFiles.push({ file: t.name, reason: "unchanged" });
+            continue;
+          }
+        } catch { /* fall through to write */ }
+      }
+      _writeAtomic(t.path, t.text);
+      updatedFiles.push(t.name);
+    }
+
+    if (updatedFiles.some(f => MODEL_INPUT_FILES.includes(f))) {
       invalidateRaw();
+    }
+    if (updatedFiles.includes("paper_ledger.json")) _paperLedger = null;
+    if (updatedFiles.length > 0) {
       console.log(`[sync] Updated ${updatedFiles.length} live data file(s): ${updatedFiles.join(", ")}`);
     }
 
+    // Market CSVs decide the outcome when they were asked for; otherwise any error counts.
+    const ok = coreWanted.length > 0 ? coreOk : errors.length === 0;
     const summary = {
-      ok: updatedFiles.length > 0 || errors.length < targets.length,
-      status: updatedFiles.length > 0 ? "updated" : "up_to_date",
+      ok,
+      status: !ok ? "failed" : errors.length > 0 ? "partial" : updatedFiles.length > 0 ? "updated" : "up_to_date",
       at: new Date().toISOString(),
       updatedFiles,
       skippedFiles,
@@ -480,11 +579,12 @@ async function runFilingsRefresh() {
     console.log("[filings] Scraping NRB PDFs & Merolagani announcements...");
     // S3/M11: Exit code 2 means partial outage where last good data was carried forward
     const scraped = await _spawnPythonStep(FILINGS_SCRAPER, "scrape_filings.py", [0, 2]);
-    if (scraped) {
-      await _spawnPythonStep(FEATURES_EXTRACTOR, "extract_features.py", [0]);
-      _filingFeatures = null;
-    }
-    return scraped ? "ok" : "error";
+    if (!scraped) return "error";
+    const extracted = await _spawnPythonStep(FEATURES_EXTRACTOR, "extract_features.py", [0]);
+    if (!extracted) return "error";
+    _filingFeatures = null;
+    _dataVersion += 1;
+    return "ok";
   } finally {
     filingsRunning = false;
   }
@@ -524,7 +624,8 @@ let newsScraperRunning = false;
 
 function runNewsOnlyRefresh() {
   if (isRemoteSyncMode()) {
-    return syncRemoteData({ onlyFiles: ["nepse_news.json"] }).then(() => undefined);
+    return syncRemoteData({ onlyFiles: ["nepse_news.json"] }).then(res =>
+      res.status === "already_running" ? "already_running" : res.ok ? "ok" : "error");
   }
   if (newsScraperRunning) {
     console.log("[scraper] News-only refresh already running, skipping.");
@@ -539,7 +640,8 @@ function isNewsScraperRunning() { return newsScraperRunning || _remoteSyncRunnin
 
 export {
   DATA_DIR, CSV_OUT, SECTORS_OUT, INDEX_OUT, TURNOVER_OUT, FUNDAMENTALS_OUT, FILINGS_FEATURES_OUT, PAPER_LEDGER_OUT, NEWS_OUT, IPO_OUT, PORTFOLIO_FILE,
-  DEFAULT_REMOTE_DATA_BASE,
+  DEFAULT_REMOTE_DATA_BASE, MODEL_INPUT_FILES,
+  getDataVersion, findCoreCsvMismatch,
   loadRaw, loadFundamentals, loadFilingFeatures, loadPaperLedger, invalidateRaw, loadDefaultPortfolio, parsePortfolioCSV,
   isRemoteSyncMode, syncRemoteData, getRemoteSyncStatus, shouldAcceptRemoteFilingFeatures, shouldAcceptRemotePaperLedger,
   runScraper, isScraperRunning,

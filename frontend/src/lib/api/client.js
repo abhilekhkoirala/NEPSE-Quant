@@ -16,6 +16,9 @@ class ApiError extends Error {
 
 async function request(path, options = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
+    // An uploaded portfolio and custom settings belong to a private cookie. The
+    // default already sends it on the same site; "include" covers a separate API host.
+    credentials: API_BASE ? "include" : "same-origin",
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
   });

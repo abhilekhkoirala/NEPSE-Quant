@@ -1,4 +1,4 @@
-// The user's uploaded (or default) holdings, and the three portfolio
+// The visitor's own uploaded (or default) holdings, and the three portfolio
 // calculations that used to run inside React components: Optimal
 // Holdings, Cash Allocator, and Bridge Trades (Live Mirror). See
 // services/portfolioService.js for the orchestration and
@@ -12,9 +12,13 @@
 import { Router } from "express";
 import { asyncRoute, sendError } from "./_utils.js";
 import {
-  getHoldings, setPortfolioFromCSV, getOptimalHoldings,
+  getHoldings, getOptimalHoldings,
   getCashAllocation, getBridgeTrades,
 } from "../services/portfolioService.js";
+import { parsePortfolioCSV } from "../services/dataService.js";
+import { getVisitor, updateVisitor } from "../services/visitorSession.js";
+
+const MAX_CSV_CHARS = 500_000;
 
 const router = Router();
 
@@ -25,7 +29,7 @@ function handlePipelineError(err, res) {
 
 // GET /api/portfolio/holdings — current portfolio, priced.
 router.get("/holdings", (req, res) => {
-  try { res.json(getHoldings()); }
+  try { res.json(getHoldings(getVisitor(req))); }
   catch (err) { if (!handlePipelineError(err, res)) throw err; }
 });
 
@@ -39,16 +43,20 @@ router.post("/upload", (req, res) => {
   if (typeof csv !== "string" || !csv.trim()) {
     return sendError(res, 400, "BAD_REQUEST", "Body must include a non-empty `csv` string.");
   }
-  const holdings = setPortfolioFromCSV(csv);
+  if (csv.length > MAX_CSV_CHARS) {
+    return sendError(res, 413, "CSV_TOO_LARGE", "That CSV is too large to be a portfolio export.");
+  }
+  const holdings = parsePortfolioCSV(csv);
   if (holdings.length === 0) {
     return sendError(res, 422, "UNPARSEABLE_CSV", "Could not find Scrip / Current Balance columns in that CSV.");
   }
+  updateVisitor(req, res, { portfolio: holdings });
   res.json({ ok: true, count: holdings.length });
 });
 
 // GET /api/portfolio/optimal-holdings
 router.get("/optimal-holdings", asyncRoute(async (req, res) => {
-  try { res.json(await getOptimalHoldings()); }
+  try { res.json(await getOptimalHoldings(getVisitor(req))); }
   catch (err) { if (!handlePipelineError(err, res)) throw err; }
 }));
 
@@ -66,13 +74,13 @@ router.post("/cash-allocation", (req, res) => {
   if (riskMode !== undefined && !VALID_RISK_MODES.has(riskMode)) {
     return sendError(res, 400, "BAD_REQUEST", "`riskMode` must be one of: conservative, balanced, aggressive.");
   }
-  try { res.json(getCashAllocation({ cash, topN, riskMode })); }
+  try { res.json(getCashAllocation(getVisitor(req), { cash, topN, riskMode })); }
   catch (err) { if (!handlePipelineError(err, res)) throw err; }
 });
 
 // GET /api/portfolio/bridge-trades
 router.get("/bridge-trades", asyncRoute(async (req, res) => {
-  try { res.json(await getBridgeTrades()); }
+  try { res.json(await getBridgeTrades(getVisitor(req))); }
   catch (err) { if (!handlePipelineError(err, res)) throw err; }
 }));
 

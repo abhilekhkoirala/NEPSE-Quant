@@ -52,7 +52,11 @@ function buildMarketHistory({ benchmarkSeries, dates, regimeSeries, lastLevel = 
   let start = nD - 1;
   while (start > 0 && regimeMap[start - 1] === current) start--;
 
-  return { label, rebased: !hasLevel, points, currentRegimeSince: dates?.[start] ?? null };
+    // The run's first return is realised on dates[start + 1]. A final reading taken
+  // after the last close (regime.js) can still switch the regime as of today.
+  const latest = regimeSeries?.[regimeSeries.length - 1];
+  const switchedToday = latest?.day === nD && latest.regime !== current;
+  return { label, rebased: !hasLevel, points, currentRegimeSince: dates?.[switchedToday ? nD : start + 1] ?? null };
 }
 
 export { buildMarketHistory, buildSectorPaths };

@@ -126,6 +126,13 @@ function computeYearlyBreakdown(curve, dates) {
   });
 }
 
+// Return per unit of volatility, or 0 when there was no volatility (all cash).
+function _ratioToVol(ret, annVol) {
+  if (!(annVol > 1e-6)) return 0;
+  const x = ret / annVol;
+  return Number.isFinite(x) ? +x.toFixed(2) : 0;
+}
+
 function computeSplitHalfMetrics(curve, daily, dates) {
   if (!curve || curve.length < 20 || !daily || daily.length < 16) return [];
   const mid = Math.floor(daily.length / 2);
@@ -144,7 +151,7 @@ function computeSplitHalfMetrics(curve, daily, dates) {
     const sd = Math.sqrt(sub.reduce((a, b) => a + (b - mu) ** 2, 0) / n) || 1e-9;
     const annR = Math.pow(Math.max(1e-6, (cEnd?.equity || 1) / (cStart?.equity || 1)), 252 / n) - 1;
     const annV = sd * Math.sqrt(252);
-    const sharpe = Number.isFinite((annR - RISK_FREE_RATE) / annV) ? +((annR - RISK_FREE_RATE) / annV).toFixed(2) : 0;
+    const sharpe = _ratioToVol(annR - RISK_FREE_RATE, annV);
     let peak = cStart?.equity || 1, maxDD = 0;
     for (let k = sIdx + 1; k <= eIdx && k < curve.length; k++) {
       const e = curve[k].equity;
@@ -289,7 +296,10 @@ async function walkForward(
     const periodTrendScale = trendGate.scales[t + 1] ?? 1.0;
 
     const regime = regimeMap[te] || "calm";
-    const mSlice = benchRets.slice(Math.max(0, te - 60), te);
+    // Index returns through today's close, like the trend gate above: trades fill
+    // at that close and earn returns from t + 1. Stopping at te - 1 would hide the
+    // very crash that triggered an early volBreak rebalance.
+    const mSlice = benchRets.slice(Math.max(0, te - 59), te + 1);
     const downsideVol60 = Math.sqrt(mSlice.reduce((a, x) => a + (x < 0 ? x * x : 0), 0) / (mSlice.length || 1)) * Math.sqrt(504);
     const trend20 = mSlice.slice(-20).reduce((a, b) => a + b, 0);
 
@@ -697,8 +707,8 @@ async function walkForward(
   const cvarCut = Math.max(1, Math.floor(n * 0.05));
   const cvar = +(sortedDaily.slice(0, cvarCut).reduce((a, b) => a + b, 0) / cvarCut * 100).toFixed(2);
   // M7: Excess-return Sharpe (subtracting Nepal T-bill proxy) + explicit returnOverVol
-  const returnOverVol = Number.isFinite(ar / av) ? +(ar / av).toFixed(2) : 0;
-  const sharpe = Number.isFinite((ar - RISK_FREE_RATE) / av) ? +((ar - RISK_FREE_RATE) / av).toFixed(2) : 0;
+  const returnOverVol = _ratioToVol(ar, av);
+  const sharpe = _ratioToVol(ar - RISK_FREE_RATE, av);
   const calmar = Number.isFinite(ar / (Math.abs(mdd / 100) + 1e-9)) ? +(ar / (Math.abs(mdd / 100) + 1e-9)).toFixed(2) : 0;
 
   const yearlyBreakdown = computeYearlyBreakdown(curve, dates);

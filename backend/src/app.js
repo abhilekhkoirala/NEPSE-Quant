@@ -23,6 +23,20 @@ const FRONTEND_DIST_DIR = join(__dirname, "..", "..", "frontend", "dist");
 
 function createApp() {
   const app = express();
+  app.disable("x-powered-by");
+  // Cloud Run puts exactly one proxy in front, so req.ip is the real visitor
+  // (needed by the AI rate limit) and req.secure is right. Never trust it locally.
+  if (process.env.K_SERVICE) app.set("trust proxy", 1);
+  app.use((req, res, next) => {
+    res.set({
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "SAMEORIGIN",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+    });
+    // API answers can depend on the visitor's cookie: keep them out of shared caches.
+    if (req.path.startsWith("/api/")) res.set("Cache-Control", "private, no-cache");
+    next();
+  });
   app.use(express.json({ limit: "2mb" }));
 
   // CORS — restricted to the configured frontend origin(s), not "*".
@@ -31,8 +45,10 @@ function createApp() {
     .split(",").map(s => s.trim()).filter(Boolean);
   app.use((req, res, next) => {
     const origin = req.headers.origin;
+    res.vary("Origin");
     if (origin && allowedOrigins.includes(origin)) {
       res.header("Access-Control-Allow-Origin", origin);
+      res.header("Access-Control-Allow-Credentials", "true");
     }
     res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept");
     res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");

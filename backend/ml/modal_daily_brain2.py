@@ -2,7 +2,7 @@
 Option B — Serverless Modal L4 Daily Cron for Brain 2 (Inkling-2-Mini LoRA)
 ===========================================================================
 Runs your fine-tuned `sft-adapter/final` automatically every NEPSE trading day
-(Sun–Thu at 10:20 UTC = 4:05 PM NPT, 5 minutes before the GitHub Actions price
+(Mon–Fri at 10:05 UTC = 3:50 PM NPT, 20 minutes before the GitHub Actions price
 & paper-ledger workflow) on a serverless NVIDIA L4 GPU (~2–3 min/day with
 incremental caching ≈ $0.90/month out of Modal's $30/month free credits).
 
@@ -18,10 +18,12 @@ Manual on-demand run:
   modal run backend/ml/modal_daily_brain2.py
 """
 
+import base64
 import os
 import shutil
 import subprocess
 import tempfile
+import time
 
 import modal
 
@@ -35,7 +37,8 @@ vol = modal.Volume.from_name("nepse-inkling2-vol", create_if_missing=True)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .apt_install("git")
+    # build-essential: Triton/Unsloth compile small CUDA helpers at run time and need gcc
+    .apt_install("git", "build-essential")
     .pip_install(
         "unsloth>=2026.12.16",
         "trl>=0.15.0",
@@ -58,23 +61,42 @@ image = (
 )
 
 
+def _git_env(github_token: str = "") -> dict:
+    """Environment for git. The token travels as a request header set through the
+    environment, so it never appears in a URL, a command line, a log or .git/config."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if github_token:
+        basic = base64.b64encode(f"x-access-token:{github_token}".encode()).decode()
+        env.update({
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
+        })
+    return env
+
+
 def _run(cmd, cwd=None, check=True, env=None):
     print(f"+ {' '.join(cmd)}", flush=True)
     return subprocess.run(cmd, cwd=cwd, check=check, env=env)
 
 
-def _publish_features_to_snapshot(data_dir: str, github_token: str) -> None:
-    """Safely update nepse_filing_features.json on origin/data-snapshot without clobbering price CSVs."""
-    authed_url = f"https://x-access-token:{github_token}@github.com/{REPO_SLUG}.git"
+def _checkout_snapshot(dest: str, env: dict, repo_url: str = REPO_URL) -> bool:
+    """Clone data-snapshot into dest. Returns False only when the branch does not
+    exist; a network or GitHub error raises, so it is never mistaken for a new repo."""
+    probe = _run(["git", "ls-remote", "--exit-code", "--heads", repo_url, "data-snapshot"], check=False, env=env)
+    if probe.returncode == 2:
+        return False
+    probe.check_returncode()
+    _run(["git", "clone", "--depth=1", "--branch", "data-snapshot", repo_url, dest], env=env)
+    return True
+
+
+def _publish_once(data_dir: str, env: dict, repo_url: str) -> None:
     with tempfile.TemporaryDirectory() as snap_tmp:
-        # Fetch latest data-snapshot so price CSVs, fundamentals, and paper_ledger stay untouched
-        clone = subprocess.run(
-            ["git", "clone", "--depth=1", "--branch", "data-snapshot", authed_url, snap_tmp],
-            check=False,
-        )
-        if clone.returncode != 0:
+        # Start from the latest snapshot so price CSVs, fundamentals and paper_ledger stay untouched
+        if not _checkout_snapshot(snap_tmp, env, repo_url):
             _run(["git", "init", "-b", "data-snapshot"], cwd=snap_tmp)
-            _run(["git", "remote", "add", "origin", authed_url], cwd=snap_tmp)
+            _run(["git", "remote", "add", "origin", repo_url], cwd=snap_tmp)
 
         target_data = os.path.join(snap_tmp, "data")
         os.makedirs(target_data, exist_ok=True)
@@ -99,8 +121,22 @@ def _publish_features_to_snapshot(data_dir: str, github_token: str) -> None:
             print("[modal] No changes to nepse_filing_features.json — skipping push.", flush=True)
             return
         _run(["git", "commit", "-m", "chore(brain2): daily Modal L4 Inkling-2 extraction"], cwd=snap_tmp)
-        _run(["git", "push", "origin", "data-snapshot"], cwd=snap_tmp)
+        _run(["git", "push", "origin", "data-snapshot"], cwd=snap_tmp, env=env)
         print("[modal] Pushed updated Brain 2 features to origin/data-snapshot!", flush=True)
+
+
+def _publish_features_to_snapshot(data_dir: str, github_token: str, repo_url: str = REPO_URL, attempts: int = 3) -> None:
+    """Update the Brain 2 files on origin/data-snapshot. GitHub Actions replaces that
+    branch too, so a rejected push starts again from the newest snapshot."""
+    env = _git_env(github_token)
+    for attempt in range(1, attempts + 1):
+        try:
+            return _publish_once(data_dir, env, repo_url)
+        except subprocess.CalledProcessError as exc:
+            if attempt == attempts:
+                raise
+            print(f"[modal] Publish attempt {attempt} failed (git exit {exc.returncode}), retrying.", flush=True)
+            time.sleep(5 * attempt)
 
 
 @app.function(
@@ -109,7 +145,7 @@ def _publish_features_to_snapshot(data_dir: str, github_token: str) -> None:
     timeout=1800,
     volumes={VOL_PATH: vol},
     secrets=[modal.Secret.from_name("nepse-quant-github")],
-    schedule=modal.Cron("20 10 * * 0-4"),  # Sun–Thu 10:20 UTC = 16:05 NPT
+    schedule=modal.Cron("5 10 * * 1-5"),  # Mon–Fri 10:05 UTC = 15:50 NPT
 )
 def run_daily_brain2(no_cache: bool = False, max_announcements: int = 0):
     adapter_cfg = os.path.join(ADAPTER_DIR, "adapter_config.json")
@@ -119,19 +155,18 @@ def run_daily_brain2(no_cache: bool = False, max_announcements: int = 0):
             "modal volume put nepse-inkling2-vol /local/path/to/sft-adapter/final /sft-adapter/final"
         )
 
+    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    git_env = _git_env(token)
+
     with tempfile.TemporaryDirectory() as work_dir:
         repo_dir = os.path.join(work_dir, "NEPSE-Quant")
-        _run(["git", "clone", "--depth=1", REPO_URL, repo_dir])
+        _run(["git", "clone", "--depth=1", REPO_URL, repo_dir], env=git_env)
         data_dir = os.path.join(repo_dir, "backend", "data")
         os.makedirs(data_dir, exist_ok=True)
 
         # Seed nepse_sectors.csv + prior nepse_filing_features.json (for incremental cache!) from data-snapshot
         snap_dir = os.path.join(work_dir, "snap")
-        res = subprocess.run(
-            ["git", "clone", "--depth=1", "--branch", "data-snapshot", REPO_URL, snap_dir],
-            check=False,
-        )
-        if res.returncode == 0:
+        if _checkout_snapshot(snap_dir, git_env):
             snap_data = os.path.join(snap_dir, "data")
             for fname in ("nepse_sectors.csv", "nepse_filing_features.json", "nepse_filings_raw.json"):
                 src = os.path.join(snap_data, fname)
@@ -153,12 +188,12 @@ def run_daily_brain2(no_cache: bool = False, max_announcements: int = 0):
         if max_announcements > 0:
             cmd += ["--max-announcements", str(max_announcements)]
 
-        _run(cmd, cwd=repo_dir)
+        try:
+            _run(cmd, cwd=repo_dir)
+        finally:
+            # Keep the downloaded model weights even when the run fails, so a retry boots fast
+            vol.commit()
 
-        # Persist HF weight cache on the Modal Volume so subsequent runs boot fast
-        vol.commit()
-
-        token = (os.environ.get("GITHUB_TOKEN") or "").strip()
         if token:
             _publish_features_to_snapshot(data_dir, token)
         else:

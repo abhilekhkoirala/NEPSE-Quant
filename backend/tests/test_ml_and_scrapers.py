@@ -25,12 +25,20 @@ Covers every Critical, High-regression (R1-R5), and Moderate audit finding
   - M9, M11, M12, M13, M14, M16, M17, M18, M19.
 """
 
+import contextlib
+import importlib
+import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+import pandas as pd
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "ml"))
@@ -734,30 +742,316 @@ class AuditRegressionTests(unittest.TestCase):
         }
         self.assertEqual(ef.count_uncached_llm_targets(edited_raw, "fake-sft", day2), (0, 1))
 
-        # Adapter-mtime invalidation in load_incremental_cache()
+        # A cache is only reused with the exact adapter that produced it
         with tempfile.TemporaryDirectory() as tmp:
-            cache_file = os.path.join(tmp, "latest_filing_features.json")
-            adapter_dir = os.path.join(tmp, "sft-adapter")
-            os.makedirs(adapter_dir)
-            weights_file = os.path.join(adapter_dir, "adapter_model.safetensors")
+            def adapter(name, weights):
+                d = os.path.join(tmp, name)
+                os.makedirs(d)
+                for fname, text in (("adapter_config.json", "{}"), ("adapter_model.safetensors", weights)):
+                    with open(os.path.join(d, fname), "w", encoding="utf-8") as f:
+                        f.write(text)
+                return d
 
-            with open(cache_file, "w", encoding="utf-8") as f:
-                json.dump(day2, f)
-            with open(weights_file, "w", encoding="utf-8") as f:
-                f.write("weights")
+            colab, modal_dir = adapter("drive", "weights-1"), adapter("vol", "weights-1")
+            retrained = adapter("retrained", "weights-2")
+            label = crdi.model_label("base", colab)
+            self.assertEqual(label, crdi.model_label("base", modal_dir), "same adapter, different folder")
+            self.assertNotEqual(label, crdi.model_label("base", retrained))
+            self.assertEqual(crdi.model_label("base"), "base")
 
-            # Older adapter weights -> cache is valid
-            os.utime(weights_file, (1_700_000_000, 1_700_000_000))
-            os.utime(cache_file, (1_700_001_000, 1_700_001_000))
-            loaded, src = crdi.load_incremental_cache([cache_file], adapter_dir=adapter_dir)
+            def cache_file(name, payload):
+                path = os.path.join(tmp, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(payload if isinstance(payload, str) else json.dumps(payload))
+                return path
+
+            c3 = _MockClient(label)
+            good = cache_file("good.json", ef.extract_all(raw_day2, c3))
+            other = cache_file("other.json", day2)
+            broken = cache_file("broken.json", "{")
+            # Unusable candidates are skipped instead of ending the search. File times do not
+            # matter: a cache fresh out of git clone is always newer than the adapter.
+            loaded, src = crdi.load_incremental_cache([broken, other, good], label)
             self.assertIsNotNone(loaded)
-            self.assertEqual(src, cache_file)
+            self.assertEqual(src, good)
+            retrained_label = crdi.model_label("base", retrained)
+            self.assertEqual(crdi.load_incremental_cache([good], retrained_label), (None, None))
 
-            # Newer adapter weights (just retrained) -> cache invalidated cleanly
-            os.utime(weights_file, (1_700_002_000, 1_700_002_000))
-            loaded2, src2 = crdi.load_incremental_cache([cache_file], adapter_dir=adapter_dir)
-            self.assertIsNone(loaded2)
-            self.assertIsNone(src2)
+    # ── December 2026 audit ────────────────────────────────────────────────
+    def test_chart_timestamps_map_to_the_trading_day(self):
+        # 1798058700 is the 23 Dec 2026 close, stamped 20:45 UTC by Merolagani
+        self.assertEqual([str(d.date()) for d in sn.session_dates([1798058700])], ["2026-12-23"])
+        good = pd.bdate_range(end="2026-12-30", periods=60)
+        self.assertFalse(sn.has_late_dates(good))
+        self.assertTrue(sn.has_late_dates(good + pd.Timedelta(days=1)))
+
+    def test_incomplete_price_scrape_is_refused(self):
+        days = pd.bdate_range(end="2026-12-30", periods=60)
+        def prices(n):
+            return pd.DataFrame(1.0, index=days, columns=[f"T{i}" for i in range(n)])
+        index = pd.Series(1.0, index=days)
+        prev = [f"T{i}" for i in range(260)]
+        self.assertEqual(sn.find_scrape_problems(prices(250), index, prev), [])
+        self.assertEqual(sn.find_scrape_problems(prices(250), index, []), [])
+        self.assertEqual(len(sn.find_scrape_problems(prices(15), index, prev)), 2)
+        self.assertEqual(len(sn.find_scrape_problems(prices(200), index, prev)), 1)
+        self.assertEqual(len(sn.find_scrape_problems(prices(250), index[:-1], prev)), 1)
+        self.assertEqual(len(sn.find_scrape_problems(prices(250), pd.Series(dtype=float), prev)), 1)
+
+    def _run_price_scraper(self, tmp, n_stocks):
+        """Run scrape_nepse.main() in tmp against a fake chart API."""
+        days = pd.bdate_range(end=pd.Timestamp.now().normalize(), periods=500)
+        def ohlcv(symbol, attempts=2):
+            close = pd.Series([100.0 + (i * 7 + len(symbol)) % 13 for i in range(len(days))], index=days, name=symbol)
+            return close, close * 1000
+        cos = [{"symbol": f"T{i:03d}", "name": f"C{i}", "sector": "Hydropower"} for i in range(n_stocks)]
+        cwd = os.getcwd()
+        os.chdir(tmp)
+        try:
+            with mock.patch.multiple(
+                sn, fetch_all_tickers=lambda: cos, scrape_ticker_ohlcv=ohlcv, scrape_news=lambda t: [],
+                PORTFOLIO_TICKERS=set(),
+            ), mock.patch.object(sn.time, "sleep"):
+                sn.main()
+        finally:
+            os.chdir(cwd)
+
+    def test_price_scraper_writes_all_files_or_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            news = os.path.join(tmp, "nepse_news.json")
+            with open(news, "w") as f:
+                f.write("previous news")
+            self._run_price_scraper(tmp, 160)
+            names = ["nepse_index.csv", "nepse_prices.csv", "nepse_sectors.csv", "nepse_turnover.csv"]
+            self.assertEqual(sorted(f for f in os.listdir(tmp) if f.endswith(".csv")), names)
+            with open(news) as f:
+                self.assertEqual(f.read(), "previous news", "an empty news scrape keeps the old file")
+            def contents():
+                return [open(os.path.join(tmp, n)).read() for n in names]
+            before = contents()
+            with self.assertRaises(SystemExit) as stop:
+                self._run_price_scraper(tmp, 100)
+            self.assertEqual(stop.exception.code, 1)
+            self.assertEqual(contents(), before)
+            self.assertEqual([f for f in os.listdir(tmp) if f.endswith(".tmp")], [])
+
+    def test_api_dates_and_recent_years(self):
+        self.assertEqual(sf._extract_iso_date("2026-12-30T00:00:00", max_date="2026-12-30"), "2026-12-30")
+        self.assertIsNone(sf._extract_iso_date("2026-13-45"))
+        self.assertIsNone(sf._extract_iso_date("id 12026-12-301"))
+        for day, years in [
+            (datetime(2026, 12, 30), ("2026", "2025", "2083", "2082")),
+            (datetime(2027, 1, 1), ("2027", "2026", "2083", "2082")),
+            (datetime(2027, 4, 14), ("2027", "2026", "2084", "2083")),
+        ]:
+            self.assertEqual(sf.recent_year_tags(day), years)
+
+    def test_nrb_pdf_cache_keeps_same_named_files_apart(self):
+        home = (
+            '<a href="https://nrb.test/a/report.pdf">Monetary policy review 2026 A</a>'
+            '<a href="https://nrb.test/b/report.pdf">Monetary policy review 2026 B</a>'
+            '<a href="https://nrb.test/ofg/macro">Macroeconomic report 2026 English</a>'
+        )
+        fetched = []
+        def get(url, **kwargs):
+            fetched.append(url)
+            resp = mock.Mock(url=url, text=home if url.endswith("/") else "")
+            resp.content = b"%PDF-" + url.encode() + b" " * 1024
+            if "/ofg/" in url:
+                resp.url = "https://nrb.test/uploads/macro-final.pdf"
+            return resp
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sf, "PDF_CACHE_DIR", os.path.join(tmp, "pdfs")), \
+                mock.patch.object(sf.requests, "get", get), \
+                mock.patch.object(sf, "_extract_pdf_text", lambda b: (b.decode().strip(), 1)):
+            first, ok = sf.scrape_nrb_macro_documents()
+            self.assertTrue(ok)
+            self.assertEqual(len({d["text"] for d in first}), 3)
+            fetched.clear()
+            second, _ = sf.scrape_nrb_macro_documents()
+            self.assertFalse([u for u in fetched if not u.endswith("/")], "second run downloads no PDF")
+            key = lambda docs: [(d["id"], d["url"], d["text"]) for d in docs]
+            self.assertEqual(key(second), key(first), "a cached redirect keeps its final address")
+
+    def test_filings_scraper_reports_an_empty_source_as_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with open("nepse_sectors.csv", "w") as f:
+                    f.write("symbol,name,sector\nNABIL,Nabil Bank Limited,Commercial Bank\n")
+                ann = {"id": "a", "title": "t", "tickers": ["NABIL"], "first_seen_at": "2026-12-30"}
+                # The NRB page loads, but no PDF could be downloaded
+                with mock.patch.object(sf, "scrape_merolagani_announcements", return_value=([ann], True)), \
+                        mock.patch.object(sf, "scrape_nrb_macro_documents", return_value=([], True)), \
+                        mock.patch.object(sys, "argv", ["scrape_filings.py"]), \
+                        self.assertRaises(SystemExit) as stop:
+                    sf.main()
+                self.assertEqual(stop.exception.code, 2)
+            finally:
+                os.chdir(cwd)
+
+    def test_newest_notice_weighs_most_and_expired_warnings_drop_out(self):
+        class _Scripted:
+            model = "fake"
+            def is_configured(self): return True
+            def is_reachable(self): return True
+            def extract_json(self, system_prompt, user_prompt, max_tokens=600):
+                kind = "lockin" if "LOCKIN" in user_prompt else "good" if "GOOD" in user_prompt else "agm"
+                return {
+                    "catalyst_type": kind, "catalyst_score": {"lockin": -0.8, "good": 0.6, "agm": 0.1}[kind],
+                    "lockin_expiry_warning": kind == "lockin", "dilution_pressure": 0.9 if kind == "lockin" else 0.0,
+                }
+        now = datetime(2026, 12, 30, 16, 0, tzinfo=ef.NPT_TZ)
+        def merged(*notices):
+            anns = [{"id": t + d, "title": t, "tickers": ["AAA"], "published_at": d} for t, d in notices]
+            return ef.extract_all({"announcements": anns}, _Scripted(), now=now)["bySymbol"]["AAA"]
+
+        self.assertEqual(merged(("GOOD", "2026-12-29"), ("LOCKIN", "2026-12-10"))["catalyst_score"], 0.2)
+        self.assertEqual(merged(("LOCKIN", "2026-12-29"), ("GOOD", "2026-12-10"))["catalyst_score"], -0.5)
+        live = merged(("AGM", "2026-12-29"), ("LOCKIN", "2026-12-10"))
+        self.assertTrue(live["lockin_expiry_warning"])
+        expired = merged(("AGM", "2026-12-29"), ("LOCKIN", "2026-11-01"))
+        self.assertFalse(expired["lockin_expiry_warning"])
+        self.assertEqual(expired["dilution_pressure"], 0.0)
+        self.assertEqual(expired["catalyst_score"], 0.1)
+        self.assertEqual(expired["catalyst_types"], ["agm"])
+
+    def test_cached_nrb_extraction_keeps_its_date(self):
+        doc = {"id": "n", "title": "Macro", "url": "https://nrb.test/m.pdf", "pages": 3, "published_at": None, "text": "Interbank rate 2.75 percent"}
+        client = mock.Mock(model="fake")
+        client.extract_json.return_value = {"stance": "neutral"}
+        first = ef.extract_all({"nrb_documents": [{**doc, "published_at": "2026-12-01"}]}, client)
+        again = ef.extract_all({"nrb_documents": [doc]}, client, cached_features=first)
+        self.assertTrue(again["cache_stats"]["nrb_reused"])
+        self.assertEqual(again["nrbMacro"]["published_at"], "2026-12-01")
+
+    def test_long_documents_are_cut_before_the_answer_marker(self):
+        import colab_run_daily_inference as crdi
+
+        class _Tok:
+            pad_token_id = None
+            eos_token_id = [7, 8]
+            def __call__(self, text, **kwargs): return {"input_ids": text.split(" ")}
+            def decode(self, ids, **kwargs): return " ".join(ids)
+
+        client = crdi.LocalHFInklingClient.__new__(crdi.LocalHFInklingClient)
+        client.tokenizer = _Tok()
+        client._render = lambda system, user: f"{system} {user} <answer>"
+        prompt = client._fit_prompt("rules", " ".join(f"w{i}" for i in range(500)), 100)
+        self.assertLessEqual(len(prompt.split(" ")), 100)
+        self.assertTrue(prompt.startswith("rules w0 w1"))
+        self.assertTrue(prompt.endswith("<answer>"))
+        self.assertEqual(client._fit_prompt("rules", "short text", 100), "rules short text <answer>")
+        self.assertEqual(client._pad_token_id(), 7)
+
+
+class SnapshotPublishTests(unittest.TestCase):
+    """GitHub Actions and Modal both write the data-snapshot branch. These run the
+    real publishing code against a local git repository."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = self._tmp.name
+        self.remote = os.path.join(self.tmp, "remote.git")
+        subprocess.run(["git", "init", "-q", "--bare", self.remote], check=True)
+        self.data = os.path.join(self.tmp, "actions")
+        self.modal_data = os.path.join(self.tmp, "modal")
+        os.makedirs(self.data)
+        os.makedirs(self.modal_data)
+        # modal is not installed here: every decorator just returns the function
+        fake = mock.MagicMock()
+        fake.App.return_value.function.return_value = lambda f: f
+        fake.App.return_value.local_entrypoint.return_value = lambda f: f
+        sys.modules.pop("modal_daily_brain2", None)
+        with mock.patch.dict(sys.modules, {"modal": fake}):
+            self.modal = importlib.import_module("modal_daily_brain2")
+        self.addCleanup(sys.modules.pop, "modal_daily_brain2", None)
+
+    def features(self, folder, mode, age_days):
+        at = (datetime.now(timezone.utc) - timedelta(days=age_days)).isoformat()
+        with open(os.path.join(folder, "nepse_filing_features.json"), "w") as f:
+            json.dump({"extractor_mode": mode, "extracted_at": at, "nrbMacro": {"stance": "neutral"}}, f)
+        return at
+
+    def published(self, name):
+        return subprocess.run(["git", "--git-dir", self.remote, "show", f"data-snapshot:data/{name}"],
+                              check=True, capture_output=True, text=True).stdout
+
+    def publish_actions(self):
+        script = os.path.join(ROOT, "..", ".github", "scripts", "publish_snapshot.sh")
+        return subprocess.run(["bash", script, self.remote, self.data], capture_output=True, text=True,
+                              env={**os.environ, "RETRY_SECONDS": "0", "BRAIN2_FEATURES_URL": ""})
+
+    def test_c2_actions_keeps_modal_features_pushed_during_its_run(self):
+        with open(os.path.join(self.data, "nepse_prices.csv"), "w") as f:
+            f.write("day 1")
+        os.makedirs(os.path.join(self.data, "filings_history"))
+        for i in range(70):
+            with open(os.path.join(self.data, "filings_history", f"2026-10-01_{i:06d}.json"), "w") as f:
+                f.write("{}")
+        self.features(self.data, "inkling-2 (x)", 1)
+        first = self.publish_actions()
+        self.assertEqual(first.returncode, 0, first.stderr)
+
+        # Modal pushes today's extraction while Actions is still scraping
+        newest = self.features(self.modal_data, "inkling-2 (x)", 0)
+        self.modal._publish_features_to_snapshot(self.modal_data, "", repo_url=self.remote)
+        self.assertEqual(self.published("nepse_prices.csv"), "day 1")
+
+        with open(os.path.join(self.data, "nepse_prices.csv"), "w") as f:
+            f.write("day 2")
+        second = self.publish_actions()
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.published("nepse_prices.csv"), "day 2")
+        self.assertEqual(json.loads(self.published("nepse_filing_features.json"))["extracted_at"], newest)
+        names = subprocess.run(["git", "--git-dir", self.remote, "ls-tree", "--name-only", "data-snapshot:data/filings_history"],
+                               check=True, capture_output=True, text=True).stdout.split()
+        self.assertEqual((len(names), names[0]), (60, "2026-10-01_000010.json"))
+
+    def test_c2_modal_retries_when_the_branch_moves(self):
+        self.features(self.data, "deterministic", 0)
+        self.assertEqual(self.publish_actions().returncode, 0)
+        self.features(self.modal_data, "inkling-2 (x)", 0)
+        real_run, raced = self.modal._run, []
+        def racing_run(cmd, **kwargs):
+            if cmd[:2] == ["git", "push"] and not raced:
+                raced.append(True)
+                with open(os.path.join(self.data, "nepse_prices.csv"), "w") as f:
+                    f.write("newer")
+                self.assertEqual(self.publish_actions().returncode, 0)
+            return real_run(cmd, **kwargs)
+        with mock.patch.object(self.modal, "_run", racing_run), mock.patch.object(self.modal.time, "sleep"):
+            self.modal._publish_features_to_snapshot(self.modal_data, "", repo_url=self.remote)
+        self.assertEqual(self.published("nepse_prices.csv"), "newer")
+        self.assertIn("inkling-2", self.published("nepse_filing_features.json"))
+
+    def test_c3_token_stays_out_of_commands_and_outages_are_not_a_new_repo(self):
+        env = self.modal._git_env("ghp_secret")
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(subprocess.CalledProcessError) as err:
+            self.modal._publish_features_to_snapshot(self.modal_data, "ghp_secret", repo_url=self.remote + "-gone", attempts=1)
+        self.assertNotIn("ghp_secret", out.getvalue() + str(err.exception))
+        self.assertNotIn("git init", out.getvalue())
+
+    def test_feature_file_choice(self):
+        path = os.path.join(ROOT, "..", ".github", "scripts", "sync_filing_features.py")
+        spec = importlib.util.spec_from_file_location("sync_filing_features", path)
+        sync = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sync)
+        now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+        def feat(mode, day):
+            return {"extractor_mode": mode, "extracted_at": day, "nrbMacro": {"stance": "neutral"}}
+        fresh, older = feat("inkling-2 (x)", "2026-12-28"), feat("inkling-2 (x)", "2026-12-27")
+        frozen, rules = feat("inkling-2 (x)", "2026-12-01"), feat("deterministic", "2026-12-29")
+        self.assertIs(sync.pick_best([rules, older, fresh], now), fresh)
+        self.assertIs(sync.pick_best([frozen, rules], now), rules)
+        self.assertIs(sync.pick_best([None, {}, feat("inkling-2 (x)", None), frozen], now), frozen)
+        self.assertIsNone(sync.pick_best([None, "junk"], now))
+        with open(os.path.join(ROOT, "src", "services", "dataService.js"), encoding="utf-8") as f:
+            self.assertIn(f"LLM_FEATURES_MAX_LAG_MS = {sync.LLM_MAX_LAG_DAYS} * 86400_000", f.read())
 
 
 if __name__ == "__main__":

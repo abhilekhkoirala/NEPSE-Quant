@@ -2,8 +2,9 @@ name: Daily NEPSE Data & Filings Snapshot
 
 on:
   schedule:
-    # Sun-Thu at 10:25 UTC = 16:10 NPT (NEPSE trading days, ~70m after market close)
-    - cron: "25 10 * * 0-4"
+    # Mon-Fri at 10:25 UTC = 16:10 NPT (NEPSE trading days since April 2026, ~70m after
+    # the close and 20m after the Modal Brain 2 job)
+    - cron: "25 10 * * 1-5"
   workflow_dispatch:
     inputs:
       skip_fundamentals:
@@ -56,7 +57,11 @@ jobs:
             echo "No existing data-snapshot branch yet — starting fresh."
           fi
 
+      # An incomplete scrape keeps yesterday's files, the rest of the snapshot is still
+      # published, and the last step then marks the run as failed.
       - name: Scrape NEPSE prices, sectors, index, and turnover
+        id: prices
+        continue-on-error: true
         working-directory: backend/data
         run: python3 ../scrapers/scrape_nepse.py
 
@@ -89,88 +94,43 @@ jobs:
           fi
           echo "scrape_filings.py finished with code $rc"
 
-      - name: Sync optional Brain 2 features URL (or run deterministic fallback if absent)
-        working-directory: backend/data
+      - name: Take the newest Brain 2 features (Modal may have pushed during the scrape)
         env:
           BRAIN2_FEATURES_URL: ${{ secrets.BRAIN2_FEATURES_URL }}
         run: |
-          python3 - <<'PY'
-          import json, os, subprocess, sys, urllib.request
+          if git ls-remote --exit-code --heads origin data-snapshot >/dev/null; then
+            git fetch --depth=1 origin data-snapshot
+            git show FETCH_HEAD:data/nepse_filing_features.json > "$RUNNER_TEMP/snapshot_features.json" || true
+          fi
+          python3 .github/scripts/sync_filing_features.py --fallback --candidate "$RUNNER_TEMP/snapshot_features.json"
 
-          feat_path = "nepse_filing_features.json"
-          url = (os.environ.get("BRAIN2_FEATURES_URL") or "").strip()
-
-          def is_inkling(d):
-              if not isinstance(d, dict):
-                  return False
-              return str(d.get("extractor_mode") or "").lower().startswith("inkling-2") or (
-                  int((d.get("extractor_counts") or {}).get("inkling_2") or 0) > 0
-              )
-
-          local_feat = None
-          if os.path.exists(feat_path):
-              try:
-                  local_feat = json.load(open(feat_path, encoding="utf-8"))
-              except Exception:
-                  local_feat = None
-
-          if url:
-              try:
-                  req = urllib.request.Request(url, headers={"User-Agent": "NEPSE-Quant-Actions/1.0"})
-                  with urllib.request.urlopen(req, timeout=20) as resp:
-                      remote = json.loads(resp.read().decode("utf-8"))
-                  if isinstance(remote, dict) and remote.get("nrbMacro"):
-                      if not (is_inkling(local_feat) and not is_inkling(remote)):
-                          with open(feat_path, "w", encoding="utf-8") as f:
-                              json.dump(remote, f, ensure_ascii=False, indent=2)
-                          local_feat = remote
-                          print(f"Downloaded Brain 2 features from BRAIN2_FEATURES_URL (mode={remote.get('extractor_mode')})")
-              except Exception as exc:
-                  print(f"Warning: could not fetch BRAIN2_FEATURES_URL: {exc}")
-
-          # Never overwrite Colab/Modal Inkling-2 extractions with deterministic fallback!
-          if is_inkling(local_feat):
-              print(f"Preserving existing Inkling-2 features (extracted_at={local_feat.get('extracted_at')}).")
-          else:
-              print("No Inkling-2 features present — running deterministic extract_features.py fallback.")
-              subprocess.run([sys.executable, "../ml/extract_features.py"], check=True)
-          PY
-
+      # A damaged ledger is published unchanged (the site ignores it) and fails the run below
       - name: Update zero-lookahead live paper-trading ledger
-        run: node backend/scripts/update_paper_ledger.js
+        id: ledger
+        continue-on-error: true
+        run: |
+          rc=0
+          node backend/scripts/update_paper_ledger.js || rc=$?
+          if [ "$rc" -eq 3 ]; then
+            echo "::warning::Paper ledger not updated because today's data is incomplete. The next good run records the missed session."
+            exit 0
+          fi
+          exit "$rc"
 
       - name: Publish clean snapshot to orphan data-snapshot branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_URL: https://github.com/${{ github.repository }}.git
         run: |
-          SNAP_DIR=$(mktemp -d)
-          mkdir -p "$SNAP_DIR/data"
-          for f in \
-            nepse_prices.csv \
-            nepse_sectors.csv \
-            nepse_index.csv \
-            nepse_turnover.csv \
-            nepse_fundamentals.json \
-            nepse_news.json \
-            ipo_data.json \
-            nepse_filing_features.json \
-            nepse_filings_raw.json \
-            paper_ledger.json; do
-            if [ -f "backend/data/$f" ]; then
-              cp "backend/data/$f" "$SNAP_DIR/data/$f"
-            fi
-          done
-          # Keep rolling point-in-time archive of last 60 filings snapshots for future Brain 2 backtesting
-          if [ -d "backend/data/filings_history" ]; then
-            mkdir -p "$SNAP_DIR/data/filings_history"
-            ls -1t backend/data/filings_history/*.json 2>/dev/null | head -n 60 | while read -r fp; do
-              cp "$fp" "$SNAP_DIR/data/filings_history/"
-            done
-          fi
+          # The token goes in a request header set through the environment, never in a URL
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          bash .github/scripts/publish_snapshot.sh "$REPO_URL" backend/data
 
-          cd "$SNAP_DIR"
-          git init -b data-snapshot
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data
-          git commit -m "chore(data): daily NEPSE snapshot $(date -u +'%Y-%m-%d %H:%M UTC')"
-          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          git push --force origin data-snapshot
+      - name: Report incomplete data
+        if: ${{ steps.prices.outcome == 'failure' || steps.ledger.outcome == 'failure' }}
+        run: |
+          echo "::error::Price scrape: ${{ steps.prices.outcome }}, paper ledger: ${{ steps.ledger.outcome }}. The previous files were kept; see those steps."
+          exit 1

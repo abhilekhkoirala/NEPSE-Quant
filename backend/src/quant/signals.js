@@ -364,11 +364,13 @@ function sectorMomentumSignal(rets, sectors, nSectors, te, lookback = 60) {
 // so orders remain fillable WITHOUT biasing alpha away from mid-cap winners toward
 // overcrowded mega-caps. Falls back to `activeMask` when turnover CSV is absent.
 function turnoverLiquidityMask(turnover, rets, te, activeMask, { lookback = 20, floorPct = 0.15 } = {}) {
-  if (!turnover || turnover.length !== rets.length) {
-    return activeMask ? activeMask.slice() : activeMaskAt(rets, te, 60, 15);
-  }
   const am = activeMask || activeMaskAt(rets, te, 60, 15);
   const ts = Math.max(0, te - lookback);
+  if (!turnover || turnover.length !== rets.length) {
+    // Without turnover, a price that never moved in the whole window means a halted
+    // stock. Left in, its zero volatility would rank it first on the low-vol factor.
+    return am.map((ok, i) => ok && rets[i].slice(ts, te).some(r => Number.isFinite(r) && Math.abs(r) > 1e-7));
+  }
   const medians = rets.map((r, i) => {
     if (!am[i]) return 0;
     const vals = [];
