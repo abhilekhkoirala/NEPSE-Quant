@@ -826,6 +826,21 @@ def deterministic_parse_announcement(ann: dict) -> dict:
     }
 
 
+# Same window as STALE_DAYS in backend/src/quant/filingsOverlay.js
+LIVE_NOTICE_DAYS = 30
+
+
+def _is_live_notice(rec: dict, now: datetime) -> bool:
+    """True when a notice is at most LIVE_NOTICE_DAYS old (by publication date, else
+    by when it was first seen). Undatable notices are not live."""
+    stamp = str(rec.get("published_at") or rec.get("date") or rec.get("first_seen_at") or "")[:10]
+    try:
+        seen = datetime.strptime(stamp, "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    return (now.date() - seen).days <= LIVE_NOTICE_DAYS
+
+
 def _ann_cache_key(ann: dict) -> str:
     """Stable lookup key for an announcement (prefers deterministic scraper id, falls back to url)."""
     ann_id = str(ann.get("id") or "").strip()
@@ -841,7 +856,7 @@ def _build_feature_cache(cached_features: dict, expected_extractor: str) -> "tup
     """Index reusable LLM extractions from a prior `nepse_filing_features.json` snapshot.
 
     Only reuses entries matching the current `PARSER_VERSION` and exact `expected_extractor`
-    (e.g. `inkling-2:/content/drive/MyDrive/nepse-inkling2/sft-adapter/final`) so parser
+    (e.g. `inkling-2:unsloth/Inkling-2-Mini+sft-1a2b3c4d5e6f`) so parser
     upgrades, model/adapter switches, and deterministic fallbacks never poison the cache.
     """
     if not isinstance(cached_features, dict) or not expected_extractor:
@@ -963,7 +978,9 @@ def extract_all(
     client: InklingClient,
     max_llm_announcements: int = 0,
     cached_features: dict = None,
+    now: datetime = None,
 ) -> dict:
+    now_npt = now or datetime.now(NPT_TZ)
     use_llm = client.is_reachable()
     mode_label = f"inkling-2 ({client.model})" if use_llm else "deterministic"
     expected_extractor = f"inkling-2:{client.model}" if use_llm else ""
@@ -990,7 +1007,7 @@ def extract_all(
                 "source_title": primary_nrb.get("title") or cached_nrb.get("source_title"),
                 "source_url": primary_nrb.get("url") or cached_nrb.get("source_url"),
                 "pages": primary_nrb.get("pages", cached_nrb.get("pages", 0)),
-                "published_at": primary_nrb.get("published_at") if "published_at" in primary_nrb else (primary_nrb.get("date") or cached_nrb.get("published_at")),
+                "published_at": primary_nrb.get("published_at") or primary_nrb.get("date") or cached_nrb.get("published_at"),
                 "first_seen_at": cached_nrb.get("first_seen_at") or primary_nrb.get("first_seen_at"),
             }
             print(
@@ -1058,6 +1075,7 @@ def extract_all(
     llm_done = 0
 
     by_symbol = {}
+    live_symbols = set()  # symbols whose merged record is built from live notices
     announcements_extracted = []
     recent_catalysts = []
 
@@ -1136,9 +1154,15 @@ def extract_all(
         if tickers:
             recent_catalysts.append(ann_record)
 
+        is_live = _is_live_notice(parsed, now_npt)
         for sym in tickers:
             existing = by_symbol.get(sym)
-            if not existing:
+            if existing and not is_live and sym in live_symbols:
+                continue  # an expired notice must not add its score or warnings to a live record
+            # A first notice, or a newer one after expired ones, starts a clean record
+            if not existing or sym not in live_symbols:
+                if is_live:
+                    live_symbols.add(sym)
                 by_symbol[sym] = {
                     "symbol": sym,
                     "catalyst_types": [parsed["catalyst_type"]],
@@ -1165,8 +1189,9 @@ def extract_all(
                     existing["catalyst_types"].append(parsed["catalyst_type"])
                 existing["lockin_expiry_warning"] = existing["lockin_expiry_warning"] or parsed["lockin_expiry_warning"]
                 existing["dilution_pressure"] = max(existing["dilution_pressure"], parsed["dilution_pressure"])
+                # The newest notice counts in full and everything before it at half weight
                 existing["catalyst_score"] = round(
-                    max(-1.0, min(1.0, existing["catalyst_score"] + 0.5 * parsed["catalyst_score"])), 3
+                    max(-1.0, min(1.0, 0.5 * existing["catalyst_score"] + parsed["catalyst_score"])), 3
                 )
                 for field in ("bonus_pct", "cash_div_pct", "right_share_ratio"):
                     if parsed[field] is not None:
@@ -1183,7 +1208,6 @@ def extract_all(
 
     recent_catalysts.reverse()
 
-    now_npt = datetime.now(NPT_TZ)
     today_str = now_npt.strftime("%Y-%m-%d")
     llm_count = sum(1 for r in announcements_extracted if str(r.get("extractor", "")).startswith("inkling-2"))
     det_count = len(announcements_extracted) - llm_count

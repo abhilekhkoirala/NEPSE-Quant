@@ -23,7 +23,7 @@ NEPSE-Quant runs all quantitative modeling, scraping, and AI orchestration serve
   - Applies filings, fundamentals, and news overlays **strictly to the live portfolio** (never injected into historical walk-forward backtests to prevent lookahead bias)
 - **AI Analyst & Automated Daily Data Sync**:
   - Gemini-powered AI analyst with full backend quant/regime/news context
-  - Automated Sun–Thu 4:10 PM NPT GitHub Actions workflow ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) publishing live snapshots to the orphan `data-snapshot` branch, synced automatically by Cloud Run every 30 minutes (local scheduler runs at 4:00 PM NPT outside Cloud Run)
+  - Automated Mon–Fri 4:10 PM NPT GitHub Actions workflow ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) publishing live snapshots to the orphan `data-snapshot` branch, synced automatically by Cloud Run every 30 minutes (local scheduler runs at 4:00 PM NPT outside Cloud Run)
 
 ---
 
@@ -104,7 +104,7 @@ See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`back
 | `scrape_fundamentals.py` | Merolagani company pages | `nepse_fundamentals.json` |
 | `scrape_filings.py` | Merolagani JSON API announcements & NRB macro PDFs (`--backfill` supported) | `nepse_filings_raw.json`, `filings_history/`, `filings_pdfs/` |
 
-Automated daily snapshots run via GitHub Actions ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) every NEPSE trading day (Sun–Thu, 4:10 PM NPT) and publish to the `data-snapshot` orphan branch (preserving Colab Inkling-2 extractions). Cloud Run syncs automatically from `data-snapshot` every 30 minutes without redeploys.
+Automated daily snapshots run via GitHub Actions ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) every NEPSE trading day (Mon–Fri, 4:10 PM NPT) and publish to the `data-snapshot` orphan branch. The newest Inkling-2 extraction is kept unless it is more than 7 days old, in which case the rule-based parser takes over. An incomplete price scrape keeps the previous files and marks the run as failed; the paper ledger records any missed sessions on the next good run. Cloud Run syncs automatically from `data-snapshot` every 30 minutes without redeploys.
 
 ---
 
@@ -122,7 +122,7 @@ Automated daily snapshots run via GitHub Actions ([`.github/workflows/daily-neps
 | `/api/backtests` | `POST` | Run the full quant pipeline |
 | `/api/backtests/current` | `GET` | Latest cached pipeline result |
 | `/api/backtests/current/risk-band` | `GET` | Block-bootstrap equity confidence band |
-| `/api/portfolio/holdings` | `GET` | Current uploaded portfolio with live pricing |
+| `/api/portfolio/holdings` | `GET` | Your uploaded portfolio with live pricing (kept per browser, in memory, for 12 hours) |
 | `/api/portfolio/upload` | `POST` | Upload portfolio CSV (supports optional `WACC`, `Holding Days`) |
 | `/api/portfolio/optimal-holdings` | `GET` | Target whole-share allocation |
 | `/api/portfolio/cash-allocation` | `POST` | Deploy fresh cash across top-N signals |
@@ -160,10 +160,10 @@ The root `.gcloudignore` and `package.json` (`npm start`) support single-service
 
 ### Running Tests & Checks
 ```bash
-# Node quant, execution & API regression tests (27 tests)
+# Node quant, execution & API regression tests (53 tests)
 npm --prefix backend test
 
-# Python ML parser, cache, verifier & scraper regression tests (19 tests)
+# Python ML parser, cache, verifier & scraper regression tests (32 tests)
 python3 -m unittest backend/tests/test_ml_and_scrapers.py -v
 
 # SFT/GRPO pipeline self-test & syntax check
