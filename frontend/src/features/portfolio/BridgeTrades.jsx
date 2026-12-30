@@ -12,8 +12,8 @@ import { SL } from "../../components/layout/Panel.jsx";
 // "fetching…" transient state to show anymore — a stock is either priced
 // (csv or merolagani) or listed in missingFromPrices.
 // PortfolioPage makes the request, because its headline and drawing use it too.
-function BridgeTrades({ data, error, loading }) {
-  if (loading) return <div style={{ padding: SP.md, fontSize: 14, color: K.textSecondary }}>Resolving prices and building bridge trades…</div>;
+function BridgeTrades({ data, error }) {
+  if (!data && !error) return <div style={{ padding: SP.md, fontSize: 14, color: K.textSecondary }}>Resolving prices and building bridge trades…</div>;
   if (error) return <div style={{ padding: SP.md, fontSize: 14, color: K.negative }}>{error.message}</div>;
 
   const { bridge, missingFromPrices, pricedValue, hasPriceData, totalEstCost, currentCoveragePct, targetCoveragePct, orphanCount } = data;

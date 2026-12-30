@@ -24,15 +24,15 @@ const MAX_ROWS = 24;
 function PortfolioPage({ result, userPortfolioCount, refreshKey, onUploaded, initialSub }) {
   const has = userPortfolioCount > 0;
   const [sub, setSub] = useState(initialSub || "bridge");
-  const [trades, setTrades] = useState({ data: null, error: null, loading: true });
+  const [trades, setTrades] = useState({ data: null, error: null });
 
   useEffect(() => {
     let cancelled = false;
-    if (!has) { setTrades({ data: null, error: null, loading: false }); return; }
-    setTrades({ data: null, error: null, loading: true });
+    setTrades({ data: null, error: null });
+    if (!has) return;
     portfolioApi.getBridgeTrades()
-      .then(data => { if (!cancelled) setTrades({ data, error: null, loading: false }); })
-      .catch(error => { if (!cancelled) setTrades({ data: null, error, loading: false }); });
+      .then(data => { if (!cancelled) setTrades({ data, error: null }); })
+      .catch(error => { if (!cancelled) setTrades({ data: null, error }); });
     return () => { cancelled = true; };
   }, [result.id, refreshKey, has]);
 

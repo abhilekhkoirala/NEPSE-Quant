@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { K, SP, RADIUS } from "./components/common/theme.js";
 import { NavItem } from "./components/navigation/NavItem.jsx";
+import { PageError } from "./components/layout/PageError.jsx";
 import { Loading } from "./components/layout/Loading.jsx";
 import { Today } from "./features/today/Today.jsx";
 import { BacktestPage } from "./features/backtests/BacktestPage.jsx";
@@ -268,6 +269,7 @@ export default function App() {
       )}
 
       <div key={activeStock || tab} className={`reveal${tabRevealed ? " in-view" : ""}`}>
+        <PageError>
         {activeStock ? (
           <StockTearsheet ticker={activeStock} onBack={closeStock} onSelectTicker={openStock} />
         ) : (
@@ -281,6 +283,7 @@ export default function App() {
             {tab === "analyst" && <AIAnalysis result={result} newsData={newsData} />}
           </>
         )}
+        </PageError>
       </div>
     </main>
   </div>);
