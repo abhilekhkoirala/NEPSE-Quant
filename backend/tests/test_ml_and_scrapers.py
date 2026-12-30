@@ -638,6 +638,127 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(res["bySymbol"]["NABIL"]["extractor"], "inkling-2:fake-sft")
         self.assertEqual(res["bySymbol"]["NBL"]["extractor"], "deterministic")
 
+    def test_incremental_extraction_cache_and_invalidation(self):
+        import colab_run_daily_inference as crdi
+
+        class _MockClient:
+            def __init__(self, model="fake-sft"):
+                self.model = model
+                self.calls = 0
+
+            def is_configured(self):
+                return True
+
+            def is_reachable(self):
+                return True
+
+            def extract_json(self, system_prompt, user_prompt, max_tokens=600):
+                self.calls += 1
+                if "Nepal Rastra Bank" in system_prompt:
+                    return {
+                        "stance": "neutral",
+                        "margin_lending_stance": "neutral",
+                        "policy_rate_pct": 4.25,
+                        "interbank_rate_pct": 2.75,
+                        "bank_rate_pct": None,
+                        "macro_exposure_scale": 0.95,
+                        "summary": "Cached NRB summary",
+                        "cited_signals": ["Interbank 2.75%"],
+                    }
+                return {
+                    "catalyst_type": "bonus_share",
+                    "bonus_pct": 15.0,
+                    "cash_div_pct": None,
+                    "right_share_ratio": None,
+                    "lockin_expiry_warning": False,
+                    "dilution_pressure": 0.0,
+                    "catalyst_score": 0.57,
+                    "summary": "Fresh LLM extraction",
+                }
+
+        nrb_doc = {
+            "id": "nrb_dec",
+            "title": "Current Macroeconomic Situation",
+            "url": "https://www.nrb.org.np/contents/uploads/2026/12/Macro.pdf",
+            "pages": 11,
+            "text": "Weighted average interbank rate stood at 2.75 percent.",
+            "first_seen_at": "2026-12-30T12:00:00+05:45",
+        }
+        ann_old = {
+            "id": "ann_nabil",
+            "title": "NABIL announces 15.8% cash dividend",
+            "url": "https://merolagani.com/AnnouncementDetail.aspx?id=1",
+            "tickers": ["NABIL"],
+            "first_seen_at": "2026-12-30T12:00:00+05:45",
+        }
+        ann_new = {
+            "id": "ann_ushec",
+            "title": "USHEC proposes 15% bonus share",
+            "url": "https://merolagani.com/AnnouncementDetail.aspx?id=2",
+            "tickers": ["USHEC"],
+            "first_seen_at": "2026-12-31T12:00:00+05:45",
+        }
+
+        # Day 1: cold run extracts NRB + NABIL (2 LLM calls)
+        c1 = _MockClient("fake-sft")
+        day1 = ef.extract_all({"nrb_documents": [nrb_doc], "announcements": [ann_old]}, c1)
+        self.assertEqual(c1.calls, 2)
+        self.assertEqual(day1["cache_stats"], {"nrb_reused": False, "announcements_reused": 0, "llm_calls": 2})
+
+        # Day 2 (partial cache hit): same NRB + NABIL (with newer scrape first_seen_at) + 1 new notice (USHEC)
+        ann_old_rescrape = {**ann_old, "first_seen_at": "2026-12-31T12:00:00+05:45"}
+        raw_day2 = {"nrb_documents": [nrb_doc], "announcements": [ann_new, ann_old_rescrape]}
+        self.assertEqual(ef.count_uncached_llm_targets(raw_day2, "fake-sft", day1), (0, 1))
+
+        c2 = _MockClient("fake-sft")
+        day2 = ef.extract_all(raw_day2, c2, cached_features=day1)
+        self.assertEqual(c2.calls, 1)  # Only USHEC ran!
+        self.assertEqual(day2["cache_stats"], {"nrb_reused": True, "announcements_reused": 1, "llm_calls": 1})
+        # Preserves Day 1 earliest first_seen_at on cached notice for M10 staleness accuracy
+        self.assertEqual(day2["bySymbol"]["NABIL"]["first_seen_at"], "2026-12-30T12:00:00+05:45")
+        self.assertEqual(day2["bySymbol"]["USHEC"]["bonus_pct"], 15.0)
+
+        # Day 2 repeat (100% cache hit): zero GPU model load via _CachedOnlyClient
+        self.assertEqual(ef.count_uncached_llm_targets(raw_day2, "fake-sft", day2), (0, 0))
+        cached_only = crdi._CachedOnlyClient("fake-sft")
+        day2_repeat = ef.extract_all(raw_day2, cached_only, cached_features=day2)
+        self.assertEqual(day2_repeat["cache_stats"], {"nrb_reused": True, "announcements_reused": 2, "llm_calls": 0})
+
+        # Invalidation checks: model switch, parser_version mismatch, and title edit
+        self.assertEqual(ef.count_uncached_llm_targets(raw_day2, "fake-sft-v2", day2), (1, 2))
+        stale_ver = {**day2, "parser_version": ef.PARSER_VERSION - 1}
+        self.assertEqual(ef.count_uncached_llm_targets(raw_day2, "fake-sft", stale_ver), (1, 2))
+        edited_raw = {
+            "nrb_documents": [nrb_doc],
+            "announcements": [{**ann_old, "title": "NABIL revises cash dividend to 20%"}],
+        }
+        self.assertEqual(ef.count_uncached_llm_targets(edited_raw, "fake-sft", day2), (0, 1))
+
+        # Adapter-mtime invalidation in load_incremental_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = os.path.join(tmp, "latest_filing_features.json")
+            adapter_dir = os.path.join(tmp, "sft-adapter")
+            os.makedirs(adapter_dir)
+            weights_file = os.path.join(adapter_dir, "adapter_model.safetensors")
+
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump(day2, f)
+            with open(weights_file, "w", encoding="utf-8") as f:
+                f.write("weights")
+
+            # Older adapter weights -> cache is valid
+            os.utime(weights_file, (1_700_000_000, 1_700_000_000))
+            os.utime(cache_file, (1_700_001_000, 1_700_001_000))
+            loaded, src = crdi.load_incremental_cache([cache_file], adapter_dir=adapter_dir)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(src, cache_file)
+
+            # Newer adapter weights (just retrained) -> cache invalidated cleanly
+            os.utime(weights_file, (1_700_002_000, 1_700_002_000))
+            loaded2, src2 = crdi.load_incremental_cache([cache_file], adapter_dir=adapter_dir)
+            self.assertIsNone(loaded2)
+            self.assertIsNone(src2)
+
 
 if __name__ == "__main__":
     unittest.main()

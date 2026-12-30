@@ -29,8 +29,69 @@ except ImportError:
     HAS_UNSLOTH = False
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from extract_features import extract_all
+from extract_features import count_uncached_llm_targets, extract_all
 from inkling_client import parse_json_object
+
+
+class _CachedOnlyClient:
+    """Zero-VRAM client used when 100% of scraped filings hit the incremental cache."""
+
+    def __init__(self, model: str):
+        self.model = model
+
+    def is_configured(self) -> bool:
+        return True
+
+    def is_reachable(self) -> bool:
+        return True
+
+    def extract_json(self, system_prompt: str, user_prompt: str, max_tokens: int = 1200, **kwargs):
+        raise RuntimeError("Unexpected Inkling-2 inference call during 100% cache-hit run.")
+
+
+def _validate_adapter_dir(adapter_dir: str) -> None:
+    """Verify explicit --adapter-dir contains adapter_config.json (M23)."""
+    if adapter_dir:
+        cfg_file = os.path.join(adapter_dir, "adapter_config.json")
+        if not os.path.exists(cfg_file):
+            raise FileNotFoundError(
+                f"Explicit --adapter-dir '{adapter_dir}' does not contain adapter_config.json (M23)."
+            )
+
+
+def load_incremental_cache(candidate_paths: list, adapter_dir: str = "") -> "tuple[dict | None, str | None]":
+    """Load the newest usable prior feature file for incremental caching.
+
+    Automatically invalidates the cache if trained adapter weights in `adapter_dir`
+    were modified *after* the cached feature snapshot (e.g. right after retraining SFT).
+    """
+    adapter_mtime = None
+    if adapter_dir:
+        for fname in ("adapter_model.safetensors", "adapter_model.bin", "adapter_config.json"):
+            p = os.path.join(adapter_dir, fname)
+            if os.path.exists(p):
+                adapter_mtime = os.path.getmtime(p)
+                break
+
+    for path in candidate_paths:
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            cache_mtime = os.path.getmtime(path)
+            if adapter_mtime is not None and adapter_mtime > cache_mtime:
+                print(
+                    f"  [cache] Ignoring {path}: adapter weights in '{adapter_dir}' are newer than cache "
+                    "(re-extracting fresh).",
+                    flush=True,
+                )
+                return None, None
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data, path
+        except Exception as exc:
+            print(f"  [cache] Warning: could not read cache '{path}': {exc}", flush=True)
+    return None, None
 
 
 class LocalHFInklingClient:
@@ -39,12 +100,7 @@ class LocalHFInklingClient:
     def __init__(self, model_id: str, adapter_dir: str = "", reasoning_effort: str = "low"):
         import torch
 
-        if adapter_dir:
-            cfg_file = os.path.join(adapter_dir, "adapter_config.json")
-            if not os.path.exists(cfg_file):
-                raise FileNotFoundError(
-                    f"Explicit --adapter-dir '{adapter_dir}' does not contain adapter_config.json (M23)."
-                )
+        _validate_adapter_dir(adapter_dir)
 
         self.model = adapter_dir if adapter_dir else model_id
         self.reasoning_effort = reasoning_effort
@@ -141,12 +197,24 @@ def main():
     parser.add_argument("--reasoning-effort", default="low")
     parser.add_argument("--skip-scrape", action="store_true")
     parser.add_argument(
+        "--cache-from",
+        default="",
+        help="Optional prior features JSON to reuse unchanged NRB/announcement extractions (defaults to --drive-out, then <data-dir>/nepse_filing_features.json)",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable incremental caching and force fresh Inkling-2 extraction on every filing",
+    )
+    parser.add_argument(
         "--max-announcements",
         type=int,
         default=0,
         help="Optional cap on newest ticker-tagged notices sent to Inkling-2 (0 = all scraped notices)",
     )
     args = parser.parse_args()
+
+    _validate_adapter_dir(args.adapter_dir)
 
     t_start = time.time()
     os.makedirs(args.data_dir, exist_ok=True)
@@ -158,14 +226,45 @@ def main():
     with open(raw_path, "r", encoding="utf-8") as f:
         raw_payload = json.load(f)
 
-    client = LocalHFInklingClient(
-        args.model,
-        adapter_dir=args.adapter_dir,
-        reasoning_effort=args.reasoning_effort,
-    )
-    features = extract_all(raw_payload, client, max_llm_announcements=args.max_announcements)
-
+    expected_model = args.adapter_dir if args.adapter_dir else args.model
     out_path = os.path.join(args.data_dir, "nepse_filing_features.json")
+
+    cached_features = None
+    cache_src = None
+    if not args.no_cache:
+        candidates = [args.cache_from] if args.cache_from else [args.drive_out, out_path]
+        cached_features, cache_src = load_incremental_cache(candidates, adapter_dir=args.adapter_dir)
+
+    pending_nrb, pending_anns = count_uncached_llm_targets(
+        raw_payload,
+        expected_model=expected_model,
+        cached_features=cached_features,
+        max_llm_announcements=args.max_announcements,
+    )
+    if cache_src:
+        print(
+            f"  [cache] Loaded prior features from {cache_src} "
+            f"(pending fresh Inkling-2 calls: nrb={pending_nrb}, announcements={pending_anns})",
+            flush=True,
+        )
+
+    if pending_nrb == 0 and pending_anns == 0:
+        print("  [cache] 100% cache hit — skipping Inkling-2-Mini GPU model load!", flush=True)
+        client = _CachedOnlyClient(expected_model)
+    else:
+        client = LocalHFInklingClient(
+            args.model,
+            adapter_dir=args.adapter_dir,
+            reasoning_effort=args.reasoning_effort,
+        )
+
+    features = extract_all(
+        raw_payload,
+        client,
+        max_llm_announcements=args.max_announcements,
+        cached_features=cached_features,
+    )
+
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(features, f, ensure_ascii=False, indent=2)
 
@@ -196,7 +295,8 @@ def main():
 
     print(
         f"Daily Inkling-2-Mini extraction complete in {elapsed:.1f}s{vram_msg} "
-        f"({features['ticker_count']} tickers; counts={features.get('extractor_counts')}). Exiting cleanly."
+        f"({features['ticker_count']} tickers; counts={features.get('extractor_counts')}; "
+        f"cache={features.get('cache_stats')}). Exiting cleanly."
     )
 
 

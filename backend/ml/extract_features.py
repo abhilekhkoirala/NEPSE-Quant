@@ -826,9 +826,148 @@ def deterministic_parse_announcement(ann: dict) -> dict:
     }
 
 
-def extract_all(raw_payload: dict, client: InklingClient, max_llm_announcements: int = 0) -> dict:
+def _ann_cache_key(ann: dict) -> str:
+    """Stable lookup key for an announcement (prefers deterministic scraper id, falls back to url)."""
+    ann_id = str(ann.get("id") or "").strip()
+    if ann_id:
+        return f"id:{ann_id}"
+    url = str(ann.get("url") or ann.get("source_url") or "").strip()
+    if url:
+        return f"url:{url}"
+    return ""
+
+
+def _build_feature_cache(cached_features: dict, expected_extractor: str) -> "tuple[dict | None, dict]":
+    """Index reusable LLM extractions from a prior `nepse_filing_features.json` snapshot.
+
+    Only reuses entries matching the current `PARSER_VERSION` and exact `expected_extractor`
+    (e.g. `inkling-2:/content/drive/MyDrive/nepse-inkling2/sft-adapter/final`) so parser
+    upgrades, model/adapter switches, and deterministic fallbacks never poison the cache.
+    """
+    if not isinstance(cached_features, dict) or not expected_extractor:
+        return None, {}
+    if cached_features.get("parser_version") != PARSER_VERSION:
+        return None, {}
+
+    cached_nrb = cached_features.get("nrbMacro")
+    if not (
+        isinstance(cached_nrb, dict)
+        and cached_nrb.get("extractor") == expected_extractor
+        and cached_nrb.get("stance") in ("accommodative", "neutral", "tightening")
+    ):
+        cached_nrb = None
+
+    ann_cache = {}
+    for rec in cached_features.get("announcementsExtracted") or []:
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("extractor") != expected_extractor:
+            continue
+        if not rec.get("catalyst_type"):
+            continue
+        key = _ann_cache_key(rec)
+        if key:
+            ann_cache[key] = rec
+
+    return cached_nrb, ann_cache
+
+
+def _nrb_cache_matches(cached_nrb: dict, primary_nrb: dict) -> bool:
+    """Return True when cached NRB macro extraction corresponds to the exact same primary PDF."""
+    if not cached_nrb or not primary_nrb:
+        return False
+    p_url = str(primary_nrb.get("url") or "").strip()
+    c_url = str(cached_nrb.get("source_url") or "").strip()
+    if p_url:
+        if p_url != c_url:
+            return False
+    else:
+        p_title = str(primary_nrb.get("title") or "").strip()
+        c_title = str(cached_nrb.get("source_title") or "").strip()
+        if not p_title or p_title != c_title:
+            return False
+    p_pages = primary_nrb.get("pages")
+    c_pages = cached_nrb.get("pages")
+    if p_pages and c_pages and int(p_pages) != int(c_pages):
+        return False
+    return True
+
+
+def _ann_cache_matches(cached_rec: dict, ann: dict) -> bool:
+    """Verify title hasn't changed for a cached announcement key."""
+    if not cached_rec:
+        return False
+    c_title = str(cached_rec.get("title") or "").strip()
+    a_title = str(ann.get("title") or "").strip()
+    if c_title and a_title and c_title != a_title:
+        return False
+    return True
+
+
+def _order_announcements(raw_announcements: list) -> list:
+    """Sort announcements oldest->newest while preserving newest-first priority on ties (R4/M15)."""
+    indexed_anns = list(enumerate(raw_announcements or []))
+    indexed_anns.sort(
+        key=lambda pair: (
+            1 if (pair[1].get("published_at") or pair[1].get("date")) else 0,
+            str(pair[1].get("published_at") or pair[1].get("date") or ""),
+            -pair[0],
+        )
+    )
+    return indexed_anns
+
+
+def _select_llm_positions(indexed_anns: list, max_llm_announcements: int = 0) -> set:
+    tagged_positions = [pos for pos, (_, ann) in enumerate(indexed_anns) if (ann.get("tickers") or [])]
+    if max_llm_announcements and max_llm_announcements > 0 and len(tagged_positions) > max_llm_announcements:
+        return set(tagged_positions[-max_llm_announcements:])
+    return set(tagged_positions)
+
+
+def count_uncached_llm_targets(
+    raw_payload: dict,
+    expected_model: str,
+    cached_features: dict = None,
+    max_llm_announcements: int = 0,
+) -> "tuple[int, int]":
+    """Count how many (nrb_docs, announcements) still require fresh Inkling-2 inference.
+
+    Lets `colab_run_daily_inference.py` skip loading 17+ GB model weights entirely on
+    quiet days when 100% of scraped notices & the primary NRB PDF are already cached.
+    """
+    expected_extractor = f"inkling-2:{expected_model}"
+    cached_nrb, ann_cache = _build_feature_cache(cached_features, expected_extractor)
+
+    nrb_docs = [
+        d for d in (raw_payload.get("nrb_documents") or [])
+        if not is_garbled_preeti_text(d.get("text") or "")
+    ]
+    primary_nrb = select_primary_nrb_doc(nrb_docs)
+    pending_nrb = 0 if (primary_nrb is None or _nrb_cache_matches(cached_nrb, primary_nrb)) else 1
+
+    indexed_anns = _order_announcements(raw_payload.get("announcements") or [])
+    llm_pos_set = _select_llm_positions(indexed_anns, max_llm_announcements=max_llm_announcements)
+
+    pending_anns = 0
+    for pos in llm_pos_set:
+        _, ann = indexed_anns[pos]
+        cached_rec = ann_cache.get(_ann_cache_key(ann))
+        if not _ann_cache_matches(cached_rec, ann):
+            pending_anns += 1
+
+    return pending_nrb, pending_anns
+
+
+def extract_all(
+    raw_payload: dict,
+    client: InklingClient,
+    max_llm_announcements: int = 0,
+    cached_features: dict = None,
+) -> dict:
     use_llm = client.is_reachable()
     mode_label = f"inkling-2 ({client.model})" if use_llm else "deterministic"
+    expected_extractor = f"inkling-2:{client.model}" if use_llm else ""
+    cached_nrb, ann_cache = _build_feature_cache(cached_features, expected_extractor)
     print(f"  Extraction engine: {mode_label}", flush=True)
 
     # 1. NRB Macro extraction (shared prompt builder with SFT — M22, null-safe — C7, skip Preeti gibberish, newest-first)
@@ -841,60 +980,81 @@ def extract_all(raw_payload: dict, client: InklingClient, max_llm_announcements:
         nrb_docs.append(d)
     primary_nrb = select_primary_nrb_doc(nrb_docs)
     nrb_macro = None
+    nrb_reused = False
+    llm_calls_made = 0
     if use_llm and primary_nrb is not None:
-        t0 = time.time()
-        print(f"  [Brain 2 NRB] Extracting: {primary_nrb.get('title')}", flush=True)
-        user_prompt = build_nrb_user_prompt(primary_nrb.get("title") or "", primary_nrb.get("text") or "")
-        llm_res = client.extract_json(NRB_SYSTEM_PROMPT, user_prompt, max_tokens=1200)
-        dt = time.time() - t0
-        if llm_res and llm_res.get("stance") in ("accommodative", "neutral", "tightening"):
-            scale = _safe_float(llm_res.get("macro_exposure_scale"), 1.0)
+        if _nrb_cache_matches(cached_nrb, primary_nrb):
+            nrb_reused = True
             nrb_macro = {
-                "stance": llm_res["stance"],
-                "margin_lending_stance": llm_res.get("margin_lending_stance") or "neutral",
-                "policy_rate_pct": llm_res.get("policy_rate_pct") if isinstance(llm_res.get("policy_rate_pct"), (int, float)) and not isinstance(llm_res.get("policy_rate_pct"), bool) else None,
-                "interbank_rate_pct": llm_res.get("interbank_rate_pct") if isinstance(llm_res.get("interbank_rate_pct"), (int, float)) and not isinstance(llm_res.get("interbank_rate_pct"), bool) else None,
-                "bank_rate_pct": llm_res.get("bank_rate_pct") if isinstance(llm_res.get("bank_rate_pct"), (int, float)) and not isinstance(llm_res.get("bank_rate_pct"), bool) else None,
-                "macro_exposure_scale": round(max(0.75, min(1.0, scale)), 3),
-                "summary": str(llm_res.get("summary") or "")[:300],
-                "cited_signals": [str(x)[:160] for x in (llm_res.get("cited_signals") or [])[:5]],
-                "source_title": primary_nrb.get("title"),
-                "source_url": primary_nrb.get("url"),
-                "pages": primary_nrb.get("pages", 0),
-                "published_at": primary_nrb.get("published_at") if "published_at" in primary_nrb else primary_nrb.get("date"),
-                "first_seen_at": primary_nrb.get("first_seen_at"),
-                "extractor": f"inkling-2:{client.model}",
+                **cached_nrb,
+                "source_title": primary_nrb.get("title") or cached_nrb.get("source_title"),
+                "source_url": primary_nrb.get("url") or cached_nrb.get("source_url"),
+                "pages": primary_nrb.get("pages", cached_nrb.get("pages", 0)),
+                "published_at": primary_nrb.get("published_at") if "published_at" in primary_nrb else (primary_nrb.get("date") or cached_nrb.get("published_at")),
+                "first_seen_at": cached_nrb.get("first_seen_at") or primary_nrb.get("first_seen_at"),
             }
             print(
-                f"  [Brain 2 NRB] Done in {dt:.1f}s -> stance={nrb_macro['stance']}, "
-                f"policy={nrb_macro['policy_rate_pct']}%, interbank={nrb_macro['interbank_rate_pct']}%, "
-                f"scale={nrb_macro['macro_exposure_scale']}",
+                f"  [cache] Reused NRB macro extraction for '{nrb_macro['source_title']}' "
+                f"(stance={nrb_macro['stance']}, policy={nrb_macro['policy_rate_pct']}%, "
+                f"interbank={nrb_macro['interbank_rate_pct']}%, scale={nrb_macro['macro_exposure_scale']})",
                 flush=True,
             )
         else:
-            print(f"  [Brain 2 NRB] Invalid/empty LLM reply in {dt:.1f}s — falling back to deterministic parser", flush=True)
+            t0 = time.time()
+            print(f"  [Brain 2 NRB] Extracting: {primary_nrb.get('title')}", flush=True)
+            user_prompt = build_nrb_user_prompt(primary_nrb.get("title") or "", primary_nrb.get("text") or "")
+            llm_res = client.extract_json(NRB_SYSTEM_PROMPT, user_prompt, max_tokens=1200)
+            llm_calls_made += 1
+            dt = time.time() - t0
+            if llm_res and llm_res.get("stance") in ("accommodative", "neutral", "tightening"):
+                scale = _safe_float(llm_res.get("macro_exposure_scale"), 1.0)
+                nrb_macro = {
+                    "stance": llm_res["stance"],
+                    "margin_lending_stance": llm_res.get("margin_lending_stance") or "neutral",
+                    "policy_rate_pct": llm_res.get("policy_rate_pct") if isinstance(llm_res.get("policy_rate_pct"), (int, float)) and not isinstance(llm_res.get("policy_rate_pct"), bool) else None,
+                    "interbank_rate_pct": llm_res.get("interbank_rate_pct") if isinstance(llm_res.get("interbank_rate_pct"), (int, float)) and not isinstance(llm_res.get("interbank_rate_pct"), bool) else None,
+                    "bank_rate_pct": llm_res.get("bank_rate_pct") if isinstance(llm_res.get("bank_rate_pct"), (int, float)) and not isinstance(llm_res.get("bank_rate_pct"), bool) else None,
+                    "macro_exposure_scale": round(max(0.75, min(1.0, scale)), 3),
+                    "summary": str(llm_res.get("summary") or "")[:300],
+                    "cited_signals": [str(x)[:160] for x in (llm_res.get("cited_signals") or [])[:5]],
+                    "source_title": primary_nrb.get("title"),
+                    "source_url": primary_nrb.get("url"),
+                    "pages": primary_nrb.get("pages", 0),
+                    "published_at": primary_nrb.get("published_at") if "published_at" in primary_nrb else primary_nrb.get("date"),
+                    "first_seen_at": primary_nrb.get("first_seen_at"),
+                    "extractor": expected_extractor,
+                }
+                print(
+                    f"  [Brain 2 NRB] Done in {dt:.1f}s -> stance={nrb_macro['stance']}, "
+                    f"policy={nrb_macro['policy_rate_pct']}%, interbank={nrb_macro['interbank_rate_pct']}%, "
+                    f"scale={nrb_macro['macro_exposure_scale']}",
+                    flush=True,
+                )
+            else:
+                print(f"  [Brain 2 NRB] Invalid/empty LLM reply in {dt:.1f}s — falling back to deterministic parser", flush=True)
     if nrb_macro is None:
         nrb_macro = deterministic_parse_nrb(nrb_docs)
 
     # 2. Per-announcement extraction (1-to-1) & oldest->newest merge for bySymbol (R4, M15).
     #    Listings arrive newest-first (index 0 = newest), so reversing ties via -orig_idx
     #    guarantees newer notices always win even when dates are missing!
-    indexed_anns = list(enumerate(raw_payload.get("announcements") or []))
-    indexed_anns.sort(
-        key=lambda pair: (
-            1 if (pair[1].get("published_at") or pair[1].get("date")) else 0,
-            str(pair[1].get("published_at") or pair[1].get("date") or ""),
-            -pair[0],
-        )
-    )
+    indexed_anns = _order_announcements(raw_payload.get("announcements") or [])
+    llm_pos_set = _select_llm_positions(indexed_anns, max_llm_announcements=max_llm_announcements)
 
-    tagged_positions = [pos for pos, (_, ann) in enumerate(indexed_anns) if (ann.get("tickers") or [])]
-    if max_llm_announcements and max_llm_announcements > 0 and len(tagged_positions) > max_llm_announcements:
-        # indexed_anns is oldest->newest, so the tail contains the newest ticker-tagged notices
-        llm_pos_set = set(tagged_positions[-max_llm_announcements:])
-    else:
-        llm_pos_set = set(tagged_positions)
-    llm_total = len(llm_pos_set)
+    cached_pos_set = set()
+    if use_llm and ann_cache:
+        for pos in llm_pos_set:
+            _, ann = indexed_anns[pos]
+            if _ann_cache_matches(ann_cache.get(_ann_cache_key(ann)), ann):
+                cached_pos_set.add(pos)
+
+    llm_to_run = len(llm_pos_set) - len(cached_pos_set)
+    if use_llm and cached_pos_set:
+        print(
+            f"  [cache] Reusing {len(cached_pos_set)} cached announcement(s); "
+            f"running Inkling-2 on {llm_to_run} new announcement(s)",
+            flush=True,
+        )
     llm_done = 0
 
     by_symbol = {}
@@ -904,11 +1064,33 @@ def extract_all(raw_payload: dict, client: InklingClient, max_llm_announcements:
     for pos, (_, ann) in enumerate(indexed_anns):
         tickers = ann.get("tickers") or []
         parsed = None
-        if use_llm and pos in llm_pos_set:
+        if use_llm and pos in cached_pos_set:
+            cached_rec = ann_cache[_ann_cache_key(ann)]
+            pub = ann.get("published_at") if "published_at" in ann else ann.get("date")
+            if pub is None:
+                pub = cached_rec.get("published_at") if "published_at" in cached_rec else cached_rec.get("date")
+            parsed = {
+                "catalyst_type": cached_rec["catalyst_type"],
+                "bonus_pct": cached_rec.get("bonus_pct"),
+                "cash_div_pct": cached_rec.get("cash_div_pct"),
+                "right_share_ratio": cached_rec.get("right_share_ratio"),
+                "lockin_expiry_warning": bool(cached_rec.get("lockin_expiry_warning", False)),
+                "dilution_pressure": _safe_float(cached_rec.get("dilution_pressure"), 0.0),
+                "catalyst_score": _safe_float(cached_rec.get("catalyst_score"), 0.0),
+                "summary": str(cached_rec.get("summary") or ann.get("title") or "")[:200],
+                "published_at": pub,
+                # Preserve earliest point-in-time first_seen_at so M10 staleness expiry stays truthful
+                "first_seen_at": cached_rec.get("first_seen_at") or ann.get("first_seen_at"),
+                "date": pub,
+                "source_url": ann.get("url") or cached_rec.get("source_url"),
+                "extractor": expected_extractor,
+            }
+        elif use_llm and pos in llm_pos_set:
             llm_done += 1
             t0 = time.time()
             user_prompt = build_corp_user_prompt(tickers, ann.get("text") or ann.get("title") or "")
             llm_c = client.extract_json(CORP_SYSTEM_PROMPT, user_prompt, max_tokens=600)
+            llm_calls_made += 1
             dt = time.time() - t0
             if llm_c and "catalyst_type" in llm_c:
                 # C7: Use _safe_float so null/malformed LLM numeric fields never abort extraction!
@@ -928,16 +1110,16 @@ def extract_all(raw_payload: dict, client: InklingClient, max_llm_announcements:
                     "first_seen_at": ann.get("first_seen_at"),
                     "date": pub,
                     "source_url": ann.get("url"),
-                    "extractor": f"inkling-2:{client.model}",
+                    "extractor": expected_extractor,
                 }
                 print(
-                    f"  [Brain 2 {llm_done}/{llm_total}] {','.join(tickers[:3])} -> "
+                    f"  [Brain 2 {llm_done}/{llm_to_run}] {','.join(tickers[:3])} -> "
                     f"{parsed['catalyst_type']} (score={parsed['catalyst_score']:+.2f}, {dt:.1f}s)",
                     flush=True,
                 )
             else:
                 print(
-                    f"  [Brain 2 {llm_done}/{llm_total}] {','.join(tickers[:3])} -> fallback ({dt:.1f}s)",
+                    f"  [Brain 2 {llm_done}/{llm_to_run}] {','.join(tickers[:3])} -> fallback ({dt:.1f}s)",
                     flush=True,
                 )
         if parsed is None:
@@ -1012,6 +1194,11 @@ def extract_all(raw_payload: dict, client: InklingClient, max_llm_announcements:
         "date": today_str,
         "extractor_mode": mode_label,
         "extractor_counts": {"inkling_2": llm_count, "deterministic": det_count},
+        "cache_stats": {
+            "nrb_reused": nrb_reused,
+            "announcements_reused": len(cached_pos_set),
+            "llm_calls": llm_calls_made,
+        },
         "inkling_configured": client.is_configured(),
         "inkling_model": client.model,
         "nrbMacro": nrb_macro,
