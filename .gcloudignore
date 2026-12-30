@@ -2,7 +2,9 @@
 # Keeps backend/node_modules/, frontend/dist/, and live backend/data/*.csv|*.json (<15 MiB total)
 
 .git/
+.github/
 .gitignore
+README.md
 .env
 .env.*
 .firebaserc

@@ -13,12 +13,12 @@ This folder implements **Brain 2 (Unstructured Document & Event Intelligence)** 
 | `NEPSE_Inkling2_Mini_SFT_GRPO.ipynb` | End-to-end Google Colab notebook (Drive sync, dataset build, dry-run smoke test, SFT training, daily L4 inference) | Colab `A100` (train) / `L4` (inference) |
 | `../scrapers/scrape_filings.py` | Scrapes official NRB Monetary Policy PDFs & paginated Merolagani JSON API announcements (`--backfill` for 12×50 notices + 10 NRB PDFs) with `%PDF-` validation, partial-outage carry-forward (exit code `2`), and `first_seen_at` preservation | Local CPU or Colab |
 | `inkling_client.py` | OpenAI-compatible client (local Inkling-2-Mini or hosted Inkling-2-Small via NVIDIA NIM / Tinker) with `<|content_text|>` reply extraction | Local / Cloud API |
-| `extract_features.py` | Structured `nrbMacro` (newest-first NRB selection, legacy Preeti-font skip) + per-announcement `announcementsExtracted` + merged `bySymbol` corporate catalysts (`PARSER_VERSION = 5`, live progress logging, offline deterministic fallback) | Local CPU or API |
+| `extract_features.py` | Structured `nrbMacro` (newest-first NRB selection, legacy Preeti-font skip) + per-announcement `announcementsExtracted` + merged `bySymbol` corporate catalysts (`PARSER_VERSION = 5`, version/model-keyed incremental cache reuse, live progress logging, offline deterministic fallback) | Local CPU or API |
 | `sft_grpo_pipeline.py` | Builds per-announcement ChatML SFT JSONL + verifiable dilution-math GRPO prompts + typed reward verifiers (auto-ignores cached features older than `PARSER_VERSION` and skips Preeti PDFs) | Local CPU |
 | `generate_gold_sft.py` | Optional Gemini (`gemini-helium`) teacher with native PDF reading, 100% excerpt grounding checks, isolated `--dry-run` (`.dry_run.jsonl`), and `.bak` backup guard | Local CPU + `GEMINI_API_KEY` |
 | `train_sft_colab.py` | Unsloth `FastModel` 4-bit NF4 QLoRA SFT trainer (`UNSLOTH_NF4_HYBRID_EXPERTS_ONLY=1`, reply-header unmasking, full-dataset mask verification, `--resume-from-checkpoint`, isolated `-dry-run/` output, peak VRAM 90% guard, live JSON generation check) | Colab `--gpu A100` / `--gpu H100` |
 | `train_grpo_colab.py` | Experimental calculator-graded GRPO trainer (`trl.GRPOTrainer`) with isolated `-dry-run/` output (off by default; only run if SFT beats deterministic parsing on held-out filings) | Colab `--gpu A100` (80 GB) / `--gpu H100` |
-| `colab_run_daily_inference.py` | Daily batch Inkling-2-Mini extraction using `sft-adapter/final` (`UNSLOTH_NF4_HYBRID_EXPERTS_ONLY=1`, live per-ticker progress logs, optional `--max-announcements`, accepts scraper exit code `2`) + Drive sync | Colab `--gpu L4` (`~17.6 GB` VRAM, ~1.1 CU) |
+| `colab_run_daily_inference.py` | Incremental daily Inkling-2-Mini extraction using `sft-adapter/final` (`UNSLOTH_NF4_HYBRID_EXPERTS_ONLY=1`, auto-caches unchanged filings from `--drive-out`, invalidates on retrained adapter weights, skips GPU model load on 100% cache hit, optional `--max-announcements` / `--no-cache`) + Drive sync | Colab `--gpu L4` (`~17.6 GB` VRAM; ~2–3 min incremental) |
 
 ---
 
@@ -68,14 +68,14 @@ python3 backend/ml/train_sft_colab.py \
 ```
 Use `--resume-from-checkpoint latest` if a Colab session disconnects mid-run.
 
-### 5. Daily Unattended Inference (`L4` 24 GB — requires >= 18 GB VRAM; T4 15 GB will OOM)
-Uses the SFT adapter by default (`sft-adapter/final`; verified on Colab L4 at **17.56 / 22.0 GB** peak VRAM with 100% valid JSON on 40/40 filings):
+### 5. Daily Incremental Inference (`L4` 24 GB — requires >= 18 GB VRAM; T4 15 GB will OOM)
+Uses the SFT adapter by default (`sft-adapter/final`; verified cold run on Colab L4 at **17.56 / 22.0 GB** peak VRAM with 100% valid JSON on 40/40 filings). Subsequent runs automatically reuse unchanged NRB PDFs and announcements from `--drive-out` (skipping GPU weight loading entirely on 100% cache hits, and auto-invalidating whenever `sft-adapter/final` weights are retrained):
 ```bash
 python3 backend/ml/colab_run_daily_inference.py \
   --data-dir backend/data \
   --adapter-dir /content/drive/MyDrive/nepse-inkling2/sft-adapter/final \
   --drive-out /content/drive/MyDrive/nepse-inkling2/latest_filing_features.json
 ```
-Pass `--max-announcements N` to cap the newest N ticker-tagged notices sent to Inkling-2 if you want a shorter run.
+Pass `--no-cache` to force a full re-extraction or `--max-announcements N` to cap the newest N ticker-tagged notices sent to Inkling-2.
 
 > **Note on GRPO (`train_grpo_colab.py`)**: Experimental and disabled by default in the notebook. Skip GRPO until SFT extraction is verified on held-out NEPSE filings, since deterministic Python already computes exact bonus/right-share math.

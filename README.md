@@ -2,26 +2,28 @@
 
 A full-stack quantitative research & hybrid AI platform for the Nepal Stock Exchange (NEPSE) combining a multi-factor + topological quant engine (**Brain 1**) with an Inkling-2-Mini document-intelligence pipeline (**Brain 2**) for Nepal Rastra Bank (NRB) monetary policy PDFs and listed-company corporate filings.
 
+**Live app:** [n-quant.cloud.run](https://n-quant.cloud.run)
+
 ---
 
 ## Overview
 
-NEPSE-Quant runs all quantitative modeling, scraping, and AI orchestration server-side (Node.js/Express + Python) with a React/Vite dashboard.
+NEPSE-Quant runs all quantitative modeling, scraping, and AI orchestration server-side (Node.js/Express + Python) with a clean, text-led React/Vite dashboard (`Today`, `Backtest`, `Signals`, `Regime`, `Portfolio`, `IPO`, `Analyst`).
 
 - **Brain 1 — Quantitative Engine**:
   - Multi-factor NEPSE alpha model combining **Near-52-Week-High**, **Low-Volatility**, **Sector Momentum**, and **Topological Graph-Laplacian Diffusion** with causal **Spearman Rank IC** adaptive weighting
   - **Ledoit-Wolf shrinkage covariance + Equal Risk Contribution (ERC)** portfolio weighting over the EWMA correlation matrix (enforcing `15%` max single-stock and `35%` sector caps)
   - Topological market regime detection (persistent homology $\beta_1$, graph connectivity $\varepsilon$, EWMA pairwise correlation, and downside volatility) + live 10-day downside-volatility crash-switch parity
-  - Walk-forward backtesting with subperiod stability breakdown, block-bootstrap confidence bands, trend gate, drawdown shield, per-stock stop-loss, and NEPSE-accurate fees + dated Nepal Capital Gains Tax (CGT)
+  - Walk-forward backtesting with **`M3` next-session stop-loss fills & date-aware NEPSE lower-circuit exit locks**, subperiod stability breakdown, block-bootstrap confidence bands, trend gate, drawdown shield, and NEPSE-accurate fees + dated Nepal Capital Gains Tax (CGT)
   - Portfolio optimization, cash allocation, and bridge-trade rebalancing (with optional WACC & holding-days CSV upload for exact sell CGT)
   - IPO scoring against live sector signals and market regime
 - **Brain 2 — Document & Catalyst Intelligence (`backend/ml/`)**:
   - Scrapes official NRB Monetary Policy / Review PDFs (auto-skipping legacy non-Unicode Preeti PDFs and selecting the newest policy review first) and paginated Merolagani corporate announcements (`--backfill` mode) with point-in-time archiving
-  - Extracts structured NRB macro rates (`policy_rate_pct`, `interbank_rate_pct`, `bank_rate_pct`, stance, margin-lending stance) and per-ticker corporate catalysts (bonus share, cash dividend, right-share dilution, lock-in expiry, red flags) via **Inkling-2-Mini** (Unsloth QLoRA on Google Colab) or deterministic offline Nepali/English parsing (`PARSER_VERSION = 5`)
+  - Extracts structured NRB macro rates (`policy_rate_pct`, `interbank_rate_pct`, `bank_rate_pct`, stance, margin-lending stance) and per-ticker corporate catalysts (bonus share, cash dividend, right-share dilution, lock-in expiry, red flags) via **Inkling-2-Mini** (Unsloth QLoRA on Google Colab with **incremental caching & lazy GPU loading**) or deterministic offline Nepali/English parsing (`PARSER_VERSION = 5`)
   - Applies filings, fundamentals, and news overlays **strictly to the live portfolio** (never injected into historical walk-forward backtests to prevent lookahead bias)
-- **AI Analyst & Scheduler**:
+- **AI Analyst & Automated Daily Data Sync**:
   - Gemini-powered AI analyst with full backend quant/regime/news context
-  - Automated daily scraping at 4:00 PM NPT (automatically disabled on Cloud Run via `K_SERVICE`)
+  - Automated Sun–Thu 4:10 PM NPT GitHub Actions workflow ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) publishing live snapshots to the orphan `data-snapshot` branch, synced automatically by Cloud Run every 30 minutes (local scheduler runs at 4:00 PM NPT outside Cloud Run)
 
 ---
 
@@ -30,23 +32,25 @@ NEPSE-Quant runs all quantitative modeling, scraping, and AI orchestration serve
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
 │ Frontend (React / Vite — served by Express in single-service prod)   │
-│  Dashboard · Signals · Regime · Backtests · Portfolio · News · IPOs  │
+│  Today · Backtest · Signals · Regime · Portfolio · IPO · Analyst     │
 └──────────────────────────────────┬───────────────────────────────────┘
                                    │ HTTP / JSON
 ┌──────────────────────────────────▼───────────────────────────────────┐
 │ Backend (Node.js / Express)                                          │
 │  API Layer:      /stocks /signals /regime /backtests /portfolio      │
 │                  /news /ipos /filings /ai                            │
-│  Services Layer: pipeline · data · portfolio · news · ipo · gemini   │
-│  Quant Engine:   correlation · signals · regime · backtest           │
-│                  portfolioWeights (ERC) · costs · projections        │
-│                  ipoScoring · newsSentiment · filingsOverlay         │
+│  Services Layer: pipeline · data (+ remote sync) · portfolio         │
+│                  news · ipo · gemini                                 │
+│  Quant Engine:   correlation · signals · regime · backtest (M3)      │
+│                  portfolioWeights (ERC) · marketHistory · costs      │
+│                  projections · ipoScoring · newsSentiment · filings  │
 ├──────────────────────────────────────────────────────────────────────┤
 │ Python Scrapers & Brain 2 ML Pipeline (backend/scrapers, backend/ml) │
 │  Scrapers: scrape_nepse · scrape_news · scrape_ipo                   │
 │            scrape_fundamentals · scrape_filings                      │
-│  ML:       extract_features · sft_grpo_pipeline · generate_gold_sft  │
-│            train_sft_colab · train_grpo_colab · colab_run_daily_...  │
+│  ML:       extract_features (incremental cache) · sft_grpo_pipeline  │
+│            generate_gold_sft · train_sft_colab · train_grpo_colab    │
+│            colab_run_daily_inference                                 │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -70,7 +74,7 @@ Combines 4 rolling features over EWMA correlation graphs — connectivity $\vare
 ### Walk-Forward Backtest & NEPSE Market Rules
 Evaluates walk-forward **subperiod stability** (explicitly disclosing survivorship bias on the currently listed universe and shared parameters across halves):
 
-- **NEPSE Daily Price Limits**: Date-aware circuit handling — $\pm 10\%$ before `2026-04-20`, upgraded to $\pm 15\%$ from `2026-04-20` onward (propagated through CSV return parsing and EWMA correlation down-weighting)
+- **NEPSE Daily Price Limits & Lower-Circuit Exit Lock (`M2`/`M3`)**: Date-aware circuit handling — $\pm 10\%$ before `2026-04-20`, upgraded to $\pm 15\%$ from `2026-04-20` onward. Stop-losses execute on the **next trading session (`d + 1`)**, and bear-gate exits / rebalance trims / stop-losses stay trapped in the seller queue whenever a stock hits lower circuit (`<= -9.5%` / `<= -14.25%`) until an unlocked session clears it.
 - **Transaction Costs**: Tiered NEPSE broker commission (`0.36%` down to `0.24%`, min Rs. 10), SEBON fee (`0.015%`), and DP charge (`Rs. 25`)
 - **Dated Nepal Capital Gains Tax (CGT)** for resident individuals (and `10%` institutional):
   - Before `2026-07-17`: `7.5%` short-term ($\le 365$ days) / `5.0%` long-term ($> 365$ days)
@@ -86,7 +90,7 @@ Evaluates walk-forward **subperiod stability** (explicitly disclosing survivorsh
 | **Bridge Trades** | Rebalancing diff between uploaded holdings and model targets with NEPSE fees and CGT (supports optional `WACC` and `Holding Days` CSV columns, including comma-formatted values like `"1,200.50"`; explicitly flags `"CGT not included"` when cost basis is omitted) |
 
 ### Brain 2: Inkling-2-Mini SFT & Filings Intelligence
-See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`backend/ml/NEPSE_Inkling2_Mini_SFT_GRPO.ipynb`](backend/ml/NEPSE_Inkling2_Mini_SFT_GRPO.ipynb) for the full QLoRA SFT training and daily L4 inference workflow.
+See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`backend/ml/NEPSE_Inkling2_Mini_SFT_GRPO.ipynb`](backend/ml/NEPSE_Inkling2_Mini_SFT_GRPO.ipynb) for the full QLoRA SFT training and incremental daily L4 inference workflow.
 
 ---
 
@@ -100,6 +104,8 @@ See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`back
 | `scrape_fundamentals.py` | Merolagani company pages | `nepse_fundamentals.json` |
 | `scrape_filings.py` | Merolagani JSON API announcements & NRB macro PDFs (`--backfill` supported) | `nepse_filings_raw.json`, `filings_history/`, `filings_pdfs/` |
 
+Automated daily snapshots run via GitHub Actions ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) every NEPSE trading day (Sun–Thu, 4:10 PM NPT) and publish to the `data-snapshot` orphan branch (preserving Colab Inkling-2 extractions). Cloud Run syncs automatically from `data-snapshot` every 30 minutes without redeploys.
+
 ---
 
 ## API Reference
@@ -107,11 +113,12 @@ See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`back
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/stocks` | `GET` | Ticker universe with latest prices and signals |
-| `/api/stocks/refresh` | `POST` | Trigger price & news scrape |
+| `/api/stocks/refresh` | `POST` | Trigger local scrape or Cloud Run remote snapshot sync |
+| `/api/stocks/refresh-status` | `GET` | Local scheduler & Cloud Run remote sync status |
 | `/api/stocks/:ticker/fundamentals` | `GET` | Live fundamentals for a ticker |
-| `/api/signals` | `GET` | Ranked multi-factor signals with delta tracking |
+| `/api/signals` | `GET` | Ranked multi-factor signals with factor breakdown & delta tracking |
 | `/api/regime` | `GET` | Current regime, correlation matrix, terrain geometry |
-| `/api/regime/history` | `GET` | Rolling regime history |
+| `/api/regime/history` | `GET` | Rolling regime history & dated index history |
 | `/api/backtests` | `POST` | Run the full quant pipeline |
 | `/api/backtests/current` | `GET` | Latest cached pipeline result |
 | `/api/backtests/current/risk-band` | `GET` | Block-bootstrap equity confidence band |
@@ -122,7 +129,7 @@ See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`back
 | `/api/portfolio/bridge-trades` | `GET` | Rebalancing trades with NEPSE fees & CGT |
 | `/api/news` | `GET` | Scraped news feed & sentiment summary |
 | `/api/filings` | `GET` | NRB macro regime & corporate filing catalysts |
-| `/api/filings/refresh` | `POST` | Scrape filings and run feature extraction |
+| `/api/filings/refresh` | `POST` | Refresh filings & Brain 2 features |
 | `/api/ipos` | `GET` | IPO pipeline with composite 0–100 scores |
 | `/api/ai/analyze` | `POST` | Gemini AI analyst query |
 
@@ -132,7 +139,7 @@ See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`back
 
 ### Prerequisites
 - Node.js 22+
-- Python 3.11+ (`requests`, `pandas`, `beautifulsoup4`, `pypdf`, `pdfplumber`, `playwright`)
+- Python 3.11+ (`requests`, `pandas`, `beautifulsoup4`, `pypdf`; optional `pdfplumber`, `playwright` for IPO PDF fallbacks)
 
 ### Installation & Local Run
 ```bash
@@ -149,14 +156,14 @@ npm --prefix frontend run dev
 # Single-service production run (builds frontend/dist and serves both UI & API via Express):
 npm run build && npm start
 ```
-The root `.gcloudignore` and `package.json` (`npm start`) also support single-service **Google Cloud Run** (`--no-build --base-image=nodejs22`) deployments directly from the repository root.
+The root `.gcloudignore` and `package.json` (`npm start`) support single-service **Google Cloud Run** (`--no-build --base-image=nodejs22`) deployments directly from the repository root.
 
 ### Running Tests & Checks
 ```bash
-# Node quant & API regression tests (23 tests)
+# Node quant, execution & API regression tests (27 tests)
 npm --prefix backend test
 
-# Python ML parser, verifier & scraper regression tests (18 tests)
+# Python ML parser, cache, verifier & scraper regression tests (19 tests)
 python3 -m unittest backend/tests/test_ml_and_scrapers.py -v
 
 # SFT/GRPO pipeline self-test & syntax check
@@ -169,4 +176,4 @@ npm --prefix frontend run build
 
 ### Known Limitations
 - **Survivorship bias**: Historical backtests currently run on today's listed NEPSE universe (`scrape_nepse.py`); delisted/merged companies are not yet included in a point-in-time historical constituent table. Results are explicitly labeled as survivorship-biased in both the API and UI.
-- **Execution assumptions**: Backtest trades execute at session close without T+2 settlement delay, slippage, or unsellable limit-down queues.
+- **Execution assumptions**: Stop-losses fill on the next session (`d + 1`) and sells respect NEPSE lower-circuit queues (`M3`), but intraday bid-ask spread slippage and T+2 cash settlement locks are not separately simulated.
