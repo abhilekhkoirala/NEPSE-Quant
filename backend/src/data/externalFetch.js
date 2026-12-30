@@ -16,7 +16,12 @@
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes — successful results only
 const FETCH_TIMEOUT_MS = 8000;
+const CACHE_MAX_ENTRIES = 500;
 const _cache = new Map(); // symbol → { result: {profile, reason}, time }
+
+function isTickerSymbol(s) {
+  return typeof s === "string" && /^[A-Z][A-Z0-9]{1,14}$/.test(s);
+}
 
 // A real browser UA + Accept headers — merolagani.com (like a lot of
 // sites) is more likely to block or serve a stripped page to a request
@@ -111,8 +116,12 @@ async function fetchMerolaganiProfileCachedWithReason(symbol) {
   const hit = _cache.get(symbol);
   if (hit && now - hit.time < CACHE_TTL_MS) return hit.result;
   const result = await fetchMerolaganiProfileWithReason(symbol);
-  if (result.profile) _cache.set(symbol, { result, time: now }); // don't cache failures
+  if (result.profile) { // don't cache failures
+    _cache.delete(symbol);
+    _cache.set(symbol, { result, time: now });
+    if (_cache.size > CACHE_MAX_ENTRIES) _cache.delete(_cache.keys().next().value);
+  }
   return result;
 }
 
-export { fetchMerolaganiPrice, fetchMerolaganiProfile, fetchMerolaganiProfileCached, fetchMerolaganiProfileCachedWithReason };
+export { isTickerSymbol, fetchMerolaganiPrice, fetchMerolaganiProfile, fetchMerolaganiProfileCached, fetchMerolaganiProfileCachedWithReason };

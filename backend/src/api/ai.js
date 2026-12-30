@@ -5,6 +5,7 @@
 import { Router } from "express";
 import { asyncRoute, sendError } from "./_utils.js";
 import { ask } from "../services/geminiService.js";
+import { getVisitor } from "../services/visitorSession.js";
 
 const router = Router();
 
@@ -12,6 +13,7 @@ const MAX_HISTORY_ITEMS = 30;
 const MAX_MSG_CHARS = 4000;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQ = 20;
+const RATE_MAX_KEYS = 1000;
 const _rateHits = new Map();
 
 function checkRateLimit(key) {
@@ -20,6 +22,11 @@ function checkRateLimit(key) {
   if (hits.length >= RATE_MAX_REQ) {
     _rateHits.set(key, hits);
     return false;
+  }
+  if (_rateHits.size > RATE_MAX_KEYS) {
+    for (const [k, ts] of _rateHits) {
+      if (now - ts[ts.length - 1] >= RATE_WINDOW_MS) _rateHits.delete(k);
+    }
   }
   hits.push(now);
   _rateHits.set(key, hits);
@@ -49,7 +56,7 @@ router.post("/analyze", asyncRoute(async (req, res) => {
     }
     cleanHistory.push({ role: m.role, content: m.content.trim().slice(0, MAX_MSG_CHARS) });
   }
-  const reply = await ask(cleanHistory);
+  const reply = await ask(cleanHistory, getVisitor(req)?.params);
   res.json({ role: "assistant", content: reply });
 }));
 

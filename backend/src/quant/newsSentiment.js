@@ -7,11 +7,12 @@ function applyNewsSentimentOverlay(signals, tickers, newsItems, {
   newsBoost  = 0.12,   // max positive uplift  (+12%)
   newsDamp   = 0.25,   // max negative dampen  (-25%)
   staleDays  = 7,      // ignore items older than this many days
+  nowMs = Date.now(),
 } = {}) {
   if (!newsItems || newsItems.length === 0) return signals;
 
   // M10: Filter to dated recent items only (undated items do NOT count as fresh unless explicitly allowed)
-  const cutoff = new Date(Date.now() - staleDays * 86400000).toISOString().slice(0,10);
+  const cutoff = new Date(nowMs - staleDays * 86400000).toISOString().slice(0,10);
   const recent = newsItems.filter(n => typeof n.date === "string" && n.date.length >= 10 && n.date >= cutoff);
   if (recent.length === 0) return signals;
 
@@ -44,10 +45,11 @@ function computeNewsSentimentRegimeScale(newsItems, {
   crsThreshold = 0.60, // >60% negative → crisis-like scaling
   stressScale  = 0.75, // position scale when news is "stress"
   crisisScale  = 0.45, // position scale when news is "crisis"
+  nowMs = Date.now(),
 } = {}) {
   if (!newsItems || newsItems.length === 0) return { scale: 1, label: "neutral", negFrac: 0 };
 
-  const cutoff = new Date(Date.now() - staleDays * 86400000).toISOString().slice(0,10);
+  const cutoff = new Date(nowMs - staleDays * 86400000).toISOString().slice(0,10);
   const recent = newsItems.filter(n => typeof n.date === "string" && n.date.length >= 10 && n.date >= cutoff);
   if (recent.length < 3) return { scale: 1, label: "insufficient", negFrac: 0 }; // need at least 3 dated items
 

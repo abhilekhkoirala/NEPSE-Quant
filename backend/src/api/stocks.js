@@ -6,10 +6,10 @@ import { Router } from "express";
 import { asyncRoute, sendError } from "./_utils.js";
 import { loadRaw, runScraper, isScraperRunning, getRemoteSyncStatus } from "../services/dataService.js";
 import { getLastScheduledScrape } from "../workers/scheduler.js";
-import { getCurrent, runPipeline } from "../services/pipelineService.js";
-import { loadNews } from "../services/newsService.js";
+import { getCurrent, refreshAll } from "../services/pipelineService.js";
+import { getVisitor } from "../services/visitorSession.js";
 import { refreshCache as refreshIpoCache } from "../services/ipoService.js";
-import { fetchMerolaganiProfileCachedWithReason } from "../data/externalFetch.js";
+import { fetchMerolaganiProfileCachedWithReason, isTickerSymbol } from "../data/externalFetch.js";
 
 const router = Router();
 
@@ -19,12 +19,17 @@ function requireRaw(res) {
   return raw;
 }
 
+async function recomputeAfterRefresh() {
+  refreshIpoCache();
+  if (getCurrent()) await refreshAll();
+}
+
 // GET /api/stocks — ticker universe with latest price + sector. If a
 // pipeline run has already happened this session, the signal/weight for
 // each ticker is included too (same data the Signals tab uses).
 router.get("/", (req, res) => {
   const raw = requireRaw(res); if (!raw) return;
-  const current = getCurrent();
+  const current = getCurrent(getVisitor(req)?.params);
   const signalByTicker = current ? Object.fromEntries(current.signalData.map(d => [d.ticker, d])) : {};
   const stocks = raw.tickers.map((t, i) => ({
     ticker: t,
@@ -52,20 +57,14 @@ router.post("/refresh", asyncRoute(async (req, res) => {
   }
   const background = req.body?.background === true || req.query.background === "true";
   if (background) {
-    runScraper().catch(err => console.error("[stocks/refresh] Background scrape failed:", err.message));
+    runScraper().then(recomputeAfterRefresh).catch(err => console.error("[stocks/refresh] Background scrape failed:", err.message));
     return res.status(202).json({ ok: true, status: "started" });
   }
   const status = await runScraper();
   if (status === "already_running") {
     return sendError(res, 409, "ALREADY_RUNNING", "Scraper is already running, please wait.");
   }
-  refreshIpoCache();
-  const cur = getCurrent();
-  const raw = loadRaw();
-  if (cur && raw) {
-    const news = loadNews();
-    await runPipeline(raw, cur.params, news.items || []);
-  }
+  await recomputeAfterRefresh();
   res.json({ ok: true, remoteSync: getRemoteSyncStatus() });
 }));
 
@@ -86,7 +85,7 @@ router.get("/:ticker", (req, res) => {
   const ticker = req.params.ticker.toUpperCase();
   const i = raw.tickers.indexOf(ticker);
   if (i === -1) return sendError(res, 404, "NOT_FOUND", `Unknown ticker ${ticker}`);
-  const current = getCurrent();
+  const current = getCurrent(getVisitor(req)?.params);
   const signal = current?.signalData.find(d => d.ticker === ticker) ?? null;
   res.json({
     ticker,
@@ -113,6 +112,7 @@ router.get("/:ticker/history", (req, res) => {
 // subject to browser CORS, and cached (see data/externalFetch.js).
 router.get("/:ticker/fundamentals", asyncRoute(async (req, res) => {
   const ticker = req.params.ticker.toUpperCase();
+  if (!isTickerSymbol(ticker)) return sendError(res, 400, "BAD_TICKER", "That is not a valid NEPSE ticker symbol.");
   const { profile, reason } = await fetchMerolaganiProfileCachedWithReason(ticker);
   if (!profile) {
     const messages = {

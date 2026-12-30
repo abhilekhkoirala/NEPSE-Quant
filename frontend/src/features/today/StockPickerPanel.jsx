@@ -27,7 +27,7 @@ function StockPickerPanel({ picks, onSelectTicker }) {
     <div>
       {gate?.inCashMode && (
         <p className="note" style={{ margin: "0 0 12px" }}>
-          {Number.isFinite(gate.pctVsMA) && `The index is ${Math.abs(gate.pctVsMA).toFixed(1)}% below its ${gate.trendMA}-day average, so the model holds no shares. `}
+          {Number.isFinite(gate.pctVsMA) && `The index is ${Math.abs(gate.pctVsMA).toFixed(1)}% ${gate.pctVsMA < 0 ? "below" : "above"} its ${gate.trendMA}-day average${gate.pctVsMA < 0 ? ", so" : ", but the uptrend is not confirmed yet, so"} the model holds no shares. `}
           Treat these as a list to watch.
         </p>
       )}

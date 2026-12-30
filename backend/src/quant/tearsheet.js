@@ -7,12 +7,16 @@
 //   - Factor & overlay attribution, ERC target weight vs risk contribution %
 //   - Fundamentals, per-ticker corporate filing timeline, and recent news
 
-import { buildStockPicks } from "./stockPicker.js";
+import { getStockPicks } from "./stockPicker.js";
+import { buildShrunkCov, ercShrinkage } from "./portfolioWeights.js";
 
 function _reconstructPriceHistory(returnsRow, lastPrice, dates, maxDays = 252) {
   if (!returnsRow || !Number.isFinite(lastPrice) || lastPrice <= 0) return [];
   const nD = returnsRow.length;
-  const from = Math.max(0, nD - maxDays);
+  // Start at the first real return: a recent IPO has no price before it listed
+  const firstReal = returnsRow.findIndex(r => Number.isFinite(r));
+  if (firstReal === -1) return [];
+  const from = Math.max(firstReal, nD - maxDays);
   const cum = [];
   let sum = 0;
   for (let d = from; d < nD; d++) {
@@ -26,9 +30,9 @@ function _reconstructPriceHistory(returnsRow, lastPrice, dates, maxDays = 252) {
   }));
 }
 
-// Compute each held stock's ERC risk contribution % under Ledoit-Wolf shrunk covariance
-// (matches delta=0.25 shrinkage used in portfolioWeights.js).
-function _computeRiskShares(rawWeights, corrFlat, vols, nS, delta = 0.25) {
+// Each held stock's share of portfolio risk (%), from the same shrunk covariance
+// that sized the positions (portfolioWeights.js).
+function _computeRiskShares(rawWeights, corrFlat, vols, nS, shrinkage = 0.25) {
   const held = [];
   for (let i = 0; i < nS; i++) {
     if ((rawWeights?.[i] ?? 0) > 1e-6) held.push(i);
@@ -37,37 +41,16 @@ function _computeRiskShares(rawWeights, corrFlat, vols, nS, delta = 0.25) {
   const k = held.length;
   const wSum = held.reduce((a, i) => a + rawWeights[i], 0) || 1;
   const w = held.map(i => rawWeights[i] / wSum);
+  const cov = buildShrunkCov(held, corrFlat, nS, vols, shrinkage);
 
-  // Average off-diagonal correlation among held names
-  let sumC = 0, cnt = 0;
-  for (let a = 0; a < k; a++) {
-    for (let b = a + 1; b < k; b++) {
-      const c = corrFlat[held[a] * nS + held[b]];
-      if (Number.isFinite(c)) { sumC += c; cnt++; }
-    }
-  }
-  const rBar = cnt > 0 ? Math.max(-0.2, Math.min(0.95, sumC / cnt)) : 0.25;
-  const v = held.map(i => Math.max(0.006, vols[i] || 0.02));
-
-  // Sigma * w
-  const sw = new Float64Array(k);
-  let portVar = 0;
-  for (let a = 0; a < k; a++) {
-    let acc = 0;
-    for (let b = 0; b < k; b++) {
-      const rawC = a === b ? 1 : (Number.isFinite(corrFlat[held[a] * nS + held[b]]) ? corrFlat[held[a] * nS + held[b]] : rBar);
-      const shrunkC = a === b ? 1 : (1 - delta) * rawC + delta * rBar;
-      acc += (shrunkC * v[a] * v[b]) * w[b];
-    }
-    sw[a] = acc;
-    portVar += w[a] * acc;
-  }
+  const contrib = w.map((wa, a) => {
+    let sw = 0;
+    for (let b = 0; b < k; b++) sw += cov[a * k + b] * w[b];
+    return wa * sw;
+  });
+  const portVar = contrib.reduce((a, b) => a + b, 0);
   if (portVar <= 1e-12) return {};
-  const out = {};
-  for (let a = 0; a < k; a++) {
-    out[held[a]] = +((w[a] * sw[a] / portVar) * 100).toFixed(1);
-  }
-  return out;
+  return Object.fromEntries(held.map((i, a) => [i, +((contrib[a] / portVar) * 100).toFixed(1)]));
 }
 
 function buildStockTearsheet(rawTicker, result, filingFeatures = null, newsItems = []) {
@@ -79,14 +62,14 @@ function buildStockTearsheet(rawTicker, result, filingFeatures = null, newsItems
   const sig = rankIdx !== -1 ? result.signalData[rankIdx] : null;
   if (!sig) return null;
 
-  const picks = buildStockPicks(result);
+  const picks = getStockPicks(result);
   const allPickCards = [...picks.catchUp, ...picks.leaders, ...picks.catalysts, ...picks.cautions];
   const matchedPick = allPickCards.find(p => p.ticker === ticker) || null;
   const peerInfo = picks.peerByTicker[ticker] || {};
   const secInfo = picks.sectorRankings.find(s => s.sector === sig.sector) || null;
 
   const nS = result.tickers.length;
-  const riskShares = _computeRiskShares(result.rawWeights, result.corr, result.vols, nS);
+  const riskShares = _computeRiskShares(result.rawWeights, result.corr, result.vols, nS, ercShrinkage(result.lastRegime));
   const volAnn = Number.isFinite(result.vols?.[idx]) ? +(result.vols[idx] * Math.sqrt(252) * 100).toFixed(1) : null;
   const beta = Number.isFinite(result.betas?.[idx]) ? +result.betas[idx].toFixed(2) : null;
 

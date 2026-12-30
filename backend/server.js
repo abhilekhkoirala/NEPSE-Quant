@@ -6,10 +6,9 @@
 // frontend's .env under the wrong name — see README "Known issues fixed".)
 import { createApp } from "./src/app.js";
 import { startScheduler } from "./src/workers/scheduler.js";
-import { isRemoteSyncMode, syncRemoteData, loadRaw } from "./src/services/dataService.js";
-import { loadNews } from "./src/services/newsService.js";
+import { isRemoteSyncMode, syncRemoteData, MODEL_INPUT_FILES } from "./src/services/dataService.js";
 import { refreshCache as refreshIpoCache } from "./src/services/ipoService.js";
-import { getCurrent, runPipeline } from "./src/services/pipelineService.js";
+import { getCurrent, refreshAll } from "./src/services/pipelineService.js";
 
 const PORT = process.env.PORT || 3001;
 
@@ -21,12 +20,8 @@ async function _runRemoteSyncCycle() {
     const res = await syncRemoteData();
     if (res.updatedFiles?.length > 0) {
       refreshIpoCache();
-      const cur = getCurrent();
-      const raw = loadRaw();
-      if (cur && raw) {
-        const news = loadNews();
-        await runPipeline(raw, cur.params, news.items || []);
-      }
+      // The ledger and IPO list are display-only, so they don't need a new model run
+      if (getCurrent() && res.updatedFiles.some(f => MODEL_INPUT_FILES.includes(f))) await refreshAll();
     }
   } catch (err) {
     console.warn("[sync] Periodic remote sync error:", err.message);
