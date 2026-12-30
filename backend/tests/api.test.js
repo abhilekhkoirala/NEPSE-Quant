@@ -74,7 +74,7 @@ test("HTTP API health, validation, and error contracts", async () => {
     assert.ok(Array.isArray(ledgerJson.entries));
 
     // Run pipeline once on local NEPSE dataset (if present) and verify picks + tearsheet endpoints
-    const runResp = await fetch(`${base}/api/backtests/run`, {
+    const runResp = await fetch(`${base}/api/backtests`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
