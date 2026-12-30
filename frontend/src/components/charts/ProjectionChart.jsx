@@ -1,5 +1,6 @@
 import { AreaChart, Area, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine } from "recharts";
-import { K, SP, TTP } from "../common/theme.js";
+import { K, SP } from "../common/theme.js";
+import { RangeTooltip } from "./RangeTooltip.jsx";
 import { SL } from "../layout/Panel.jsx";
 
 // Renders a Monte-Carlo percentile fan (p10/p25/p50/p75/p90) for a 5-year
@@ -36,15 +37,15 @@ function ProjectionChart({ data, color = K.text, title, initialValue }) {
           </defs>
           <XAxis dataKey="label" stroke={K.border} tick={{ fontSize: 13, fill: K.textMuted, fontFamily: K.fontUI }} interval={5} />
           <YAxis stroke={K.border} tick={{ fontSize: 13, fill: K.textMuted, fontFamily: K.fontUI }} tickFormatter={(v) => `Rs.${(v / 1000).toFixed(0)}k`} domain={["auto", "auto"]} />
-          <Tooltip {...TTP} formatter={(v) => [`Rs. ${Math.round(v).toLocaleString()}`, ""]} />
-          <Area type="monotone" dataKey="p90" stroke="none" fill={`url(#pg90_${gid})`} name="90th pct" dot={false} />
-          <Area type="monotone" dataKey="p75" stroke="none" fill={`url(#pg75_${gid})`} name="75th pct" dot={false} />
-          <Area type="monotone" dataKey="p25" stroke="none" fill={`url(#pg90_${gid})`} name="25th pct" dot={false} fillOpacity={0} />
-          <Line type="monotone" dataKey="p90" stroke={color} strokeDasharray="3 2" strokeWidth={1} dot={false} name="90th" />
-          <Line type="monotone" dataKey="p75" stroke={color} strokeWidth={1} dot={false} name="75th" />
+          <Tooltip content={<RangeTooltip format={v => `Rs. ${Math.round(v).toLocaleString()}`} series={[{ key: "p50", label: "Median" }]} />} />
+          <Area type="monotone" dataKey="p90" stroke="none" fill={`url(#pg90_${gid})`} name="90th pct" dot={false} activeDot={false} />
+          <Area type="monotone" dataKey="p75" stroke="none" fill={`url(#pg75_${gid})`} name="75th pct" dot={false} activeDot={false} />
+          <Area type="monotone" dataKey="p25" stroke="none" fill={`url(#pg90_${gid})`} name="25th pct" dot={false} activeDot={false} fillOpacity={0} />
+          <Line type="monotone" dataKey="p90" stroke={color} strokeDasharray="3 2" strokeWidth={1} dot={false} activeDot={false} name="90th" />
+          <Line type="monotone" dataKey="p75" stroke={color} strokeWidth={1} dot={false} activeDot={false} name="75th" />
           <Line type="monotone" dataKey="p50" stroke={color} strokeWidth={2.5} dot={false} name="Median" />
-          <Line type="monotone" dataKey="p25" stroke={color} strokeWidth={1} dot={false} name="25th" />
-          <Line type="monotone" dataKey="p10" stroke={color} strokeDasharray="3 2" strokeWidth={1} dot={false} name="10th" />
+          <Line type="monotone" dataKey="p25" stroke={color} strokeWidth={1} dot={false} activeDot={false} name="25th" />
+          <Line type="monotone" dataKey="p10" stroke={color} strokeDasharray="3 2" strokeWidth={1} dot={false} activeDot={false} name="10th" />
           <ReferenceLine y={initialValue} stroke={K.border} strokeDasharray="4 3" />
         </AreaChart>
       </ResponsiveContainer>

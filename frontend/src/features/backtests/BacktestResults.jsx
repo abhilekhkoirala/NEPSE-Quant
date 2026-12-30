@@ -1,7 +1,8 @@
 import { useState, useEffect, useMemo } from "react";
 import { AreaChart, Area, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine } from "recharts";
-import { K, SP, TTP } from "../../components/common/theme.js";
+import { K, SP } from "../../components/common/theme.js";
 import { SL } from "../../components/layout/Panel.jsx";
+import { RangeTooltip } from "../../components/charts/RangeTooltip.jsx";
 import { MetricRow } from "../../components/common/MetricCard.jsx";
 import { monthYear } from "../../lib/format.js";
 import backtestsApi from "../../lib/api/backtests.js";
@@ -104,14 +105,14 @@ function BacktestResults({ result }) {
               </defs>
               <XAxis dataKey={chartData[0]?.date ? "date" : "day"} tickFormatter={v => typeof v === "string" ? monthYear(v) : v} minTickGap={48} stroke={K.border} tick={{ fontSize: 13, fill: K.textMuted, fontFamily: K.fontUI }} />
               <YAxis stroke={K.border} tick={{ fontSize: 13, fill: K.textMuted, fontFamily: K.fontUI }} domain={["auto", "auto"]} />
-              <Tooltip {...TTP} />
+              <Tooltip content={<RangeTooltip format={v => v.toFixed(2)} series={[{ key: "equity", label: "Strategy" }, { key: "benchmark", label: benLabel }]} />} />
               <ReferenceLine y={1} stroke={K.border} strokeDasharray="4 4" />
-              <Area type="monotone" dataKey="p90" stroke="none" fill="url(#bqband90)" dot={false} name="90th pct" />
-              <Area type="monotone" dataKey="p75" stroke="none" fill="url(#bqband75)" dot={false} name="75th pct" />
-              <Area type="monotone" dataKey="p25" stroke="none" fill="url(#bqband90)" dot={false} fillOpacity={0} name="25th pct" />
-              <Line type="monotone" dataKey="p90" stroke={K.textMuted} strokeDasharray="3 2" strokeWidth={1} dot={false} name="90th" />
-              <Line type="monotone" dataKey="p10" stroke={K.textMuted} strokeDasharray="3 2" strokeWidth={1} dot={false} name="10th" />
-              <Line type="monotone" dataKey="p50" stroke={K.textMuted} strokeWidth={1} dot={false} name="Bootstrap median" />
+              <Area type="monotone" dataKey="p90" stroke="none" fill="url(#bqband90)" dot={false} activeDot={false} name="90th pct" />
+              <Area type="monotone" dataKey="p75" stroke="none" fill="url(#bqband75)" dot={false} activeDot={false} name="75th pct" />
+              <Area type="monotone" dataKey="p25" stroke="none" fill="url(#bqband90)" dot={false} activeDot={false} fillOpacity={0} name="25th pct" />
+              <Line type="monotone" dataKey="p90" stroke={K.textMuted} strokeDasharray="3 2" strokeWidth={1} dot={false} activeDot={false} name="90th" />
+              <Line type="monotone" dataKey="p10" stroke={K.textMuted} strokeDasharray="3 2" strokeWidth={1} dot={false} activeDot={false} name="10th" />
+              <Line type="monotone" dataKey="p50" stroke={K.textMuted} strokeWidth={1} dot={false} activeDot={false} name="Bootstrap median" />
               <Line type="monotone" dataKey="benchmark" stroke={K.accent} strokeDasharray="2 2" strokeWidth={1.3} dot={false} name={benLabel} />
               <Line type="monotone" dataKey="equity" stroke={K.text} strokeWidth={2.2} dot={false} name="Strategy" />
             </AreaChart>
@@ -119,8 +120,8 @@ function BacktestResults({ result }) {
           <div style={{ display: "flex", gap: SP.md, marginTop: SP.xs, fontSize: 13, color: K.textMuted, flexWrap: "wrap" }}>
             <span style={{ color: K.text }}>— Strategy</span>
             <span style={{ color: K.accent }}>- - {benLabel}</span>
-            <span style={{ opacity: 0.8 }}>— Bootstrap median</span>
-            <span style={{ opacity: 0.6 }}>10th–90th pct band</span>
+            <span style={{ opacity: 0.8 }}>— Middle of the range</span>
+            <span style={{ opacity: 0.6 }}>Typical range, 10th to 90th percentile</span>
           </div>
         </div>
       </div>

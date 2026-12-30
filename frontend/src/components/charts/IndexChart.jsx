@@ -50,7 +50,7 @@ function IndexChart({ market }) {
     <figure className="index-chart">
       <div
         className="index-chart-plot" role="img"
-        aria-label={`${market.label} from ${shortDate(pts[0].date, true)} to ${shortDate(last.date, true)}, now ${fmt(last.level)}, with stress and crisis periods shaded`}
+        aria-label={`${market.label} from ${shortDate(pts[0].date, true)} to ${shortDate(last.date, true)}, last at ${fmt(last.level)}, with stress and crisis periods shaded`}
         onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={() => setHover(null)}
       >
         {bands.map((b, i) => (
@@ -72,7 +72,7 @@ function IndexChart({ market }) {
       </div>
       <div className="index-axis">{ticks.map((d, i) => <span key={i}>{monthYear(d)}</span>)}</div>
       <figcaption>
-        {market.label}{market.rebased ? ", starting at 100" : ""}. Now {fmt(last.level)}.{" "}
+        {market.label}{market.rebased ? ", starting at 100" : ""}, {fmt(last.level)} on {shortDate(last.date)}.{" "}
         {bands.length > 0 ? bands.some(b => b.regime === "crisis") ? "Shaded periods are stress, and the brighter shade is crisis." : "Shaded periods are when the market was in stress." : "No stress or crisis periods in this window."}
       </figcaption>
     </figure>

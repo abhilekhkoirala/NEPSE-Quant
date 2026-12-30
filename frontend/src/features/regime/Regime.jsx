@@ -1,13 +1,15 @@
+import { useMemo } from "react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts";
 import { K, SP, RADIUS, TTP, REGIME_LABELS, ROW } from "../../components/common/theme.js";
 import { SL } from "../../components/layout/Panel.jsx";
 import { MetricRow } from "../../components/common/MetricCard.jsx";
-import { RegimeTerrain } from "../../components/charts/RegimeTerrain.jsx";
+import { RegimeMountains } from "../../components/charts/RegimeMountains.jsx";
 import { Heatmap } from "../../components/charts/Heatmap.jsx";
 import { IndexChart } from "../../components/charts/IndexChart.jsx";
 import { FilingsPanel } from "./FilingsPanel.jsx";
 import { ExposurePanel } from "./ExposurePanel.jsx";
 import { monthYear } from "../../lib/format.js";
+import { sectorCorrelation } from "../../lib/sectors.js";
 import { RegimeAlerts } from "./RegimeAlerts.jsx";
 
 // Market structure, read top to bottom as one analytical conclusion:
@@ -32,12 +34,11 @@ function Regime({ result, newsData = [] }) {
   const avgCorrAll = corrCount > 0 ? +(corrSum / corrCount).toFixed(3) : 0;
   const corrAlert = avgCorrAll > 0.7;
 
-  // Same nearest-epsilon homology lookup RegimeTerrain uses for its own
-  // β1 footer stat — repeated here (not imported) since it's a two-line
-  // pure function, not worth a shared module for.
   const eps = last.intEps ?? 0.9;
   const homo = result.homoData || [];
   const nearestHomo = homo.reduce((best, p) => (best == null || Math.abs(p.eps - eps) < Math.abs(best.eps - eps)) ? p : best, null) || { β1: 0 };
+
+  const sectors = useMemo(() => sectorCorrelation(result), [result]);
 
   // Same 60-day change the Signals table shows.
   const breadth = { up: 0, down: 0 };
@@ -62,9 +63,13 @@ function Regime({ result, newsData = [] }) {
     </div>
 
     <hr className="divider" />
-    <SL >How stocks move together</SL>
+    <SL style={{ marginBottom: 4 }}>How stocks move together</SL>
+    <p className="note" style={{ margin: `0 0 ${SP.lg}px`, fontSize: 15, maxWidth: 760 }}>
+      Peaks are where many stocks move alike, and flat ground is where they don't.
+      {sectors && ` ${sectors.closest.name} move together the most.${sectors.apart.name !== sectors.closest.name ? ` ${sectors.apart.name} follow the rest of the market the least.` : ""}`}
+    </p>
     <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "1fr 300px", gap: SP.xl }}>
-      <RegimeTerrain result={result} />
+      <RegimeMountains points={result.terrain?.points} />
       <div>
         <div style={{ fontSize: 13, color: K.textMuted, marginBottom: SP.sm }}>Correlation matrix</div>
         <Heatmap corr={result.corr} n={n} />
