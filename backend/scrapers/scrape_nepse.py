@@ -27,6 +27,8 @@ import json
 import os
 from datetime import datetime, timedelta
 
+from news_sentiment import sentiment_hint
+
 try:
     from bs4 import BeautifulSoup
     HAS_BS4 = True
@@ -347,7 +349,7 @@ def scrape_news(tickers: "list[str]") -> "list[dict]":
             mentioned       = sorted({t for t in ticker_set if re.search(r'\b' + re.escape(t) + r'\b', title_upper)})
 
             # Lightweight sentiment hint from keywords
-            sentiment = _sentiment_hint(title)
+            sentiment = sentiment_hint(title)
 
             all_items.append({
                 "title":             title,
@@ -390,7 +392,7 @@ def scrape_news(tickers: "list[str]") -> "list[dict]":
 
             title_upper = title.upper()
             mentioned   = sorted({t for t in ticker_set if re.search(r'\b' + re.escape(t) + r'\b', title_upper)})
-            sentiment   = _sentiment_hint(title)
+            sentiment   = sentiment_hint(title)
 
             all_items.append({
                 "title":             title,
@@ -417,25 +419,6 @@ def scrape_news(tickers: "list[str]") -> "list[dict]":
     result = deduped[:NEWS_MAX_ITEMS]
     print(f"  Total unique news items: {len(result)}")
     return result
-
-
-def _sentiment_hint(title: str) -> str:
-    """
-    Returns 'positive', 'negative', or 'neutral' based on keyword scan.
-    This is purely lexical — NOT a true NLP model.
-    The AI analysis layer should apply proper contextual reasoning.
-    """
-    words = set(re.findall(r"[a-z]+", title.lower()))
-    pos_kw = {"surge", "rally", "gain", "profit", "dividend", "bonus", "growth",
-              "record", "bullish", "rise", "soar", "increase", "expand", "upgrade",
-              "buyback", "strong", "beat", "recover", "ipo", "fpo", "approved"}
-    neg_kw = {"fall", "drop", "loss", "decline", "bearish", "crash", "default",
-              "suspend", "halt", "delist", "probe", "fraud", "risk",
-              "penalty", "fine", "miss", "warn", "debt"}
-    score = len(words & pos_kw) - len(words & neg_kw)
-    if score > 0:   return "positive"
-    if score < 0:   return "negative"
-    return "neutral"
 
 
 def liquidity_score(series: pd.Series) -> float:

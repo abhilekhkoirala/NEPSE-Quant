@@ -29,6 +29,8 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
 
+from news_sentiment import sentiment_hint
+
 # ── Settings ───────────────────────────────────────────────────────────────
 MAX_ITEMS_PER_SOURCE = 30
 OUTPUT_FILE          = "nepse_news.json"
@@ -71,32 +73,6 @@ GNEWS_POLITICAL_QUERIES = [
     "Nepal+import+export+trade+policy+ban",
     "Nepal+electricity+energy+hydropower+policy",
 ]
-
-# ── Sentiment keywords ─────────────────────────────────────────────────────
-# Market-specific positive signals
-_POS = {
-    "surge","rally","gain","profit","dividend","bonus","growth","record",
-    "bullish","rise","soar","increase","expand","upgrade","buyback",
-    "strong","beat","recover","ipo","fpo","listing","allotment","approved",
-    "ease","surplus","inflow","remittance","stable",
-    "reform","invest","development","infrastructure","export",
-}
-# Market-specific negative signals — NRB/political terms weighted negatively
-_NEG = {
-    "fall","drop","loss","decline","bearish","crash","default","suspend",
-    "halt","delist","probe","fraud","risk","penalty","fine","miss","warn",
-    "debt","violation","action","tighten","hike","inflation","deficit",
-    "instability","crisis","protest","strike","ban","restrict","shortage",
-    "sanction","corruption","scandal","arrest","raid","seized","laundering",
-    "collapse","dissolved","deadlock","dispute",
-    "flood","earthquake","disaster","outage","smuggling",
-}
-
-def sentiment_hint(text: str) -> str:
-    words = set(re.findall(r"[a-z]+", text.lower()))
-    score = len(words & _POS) - len(words & _NEG)
-    return "positive" if score > 0 else "negative" if score < 0 else "neutral"
-
 
 # ── Company name → ticker lookup ──────────────────────────────────────────
 # Fallback aliases for common short names / abbreviations; automatically

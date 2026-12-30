@@ -4,6 +4,7 @@ import { PageHeader } from "../../components/layout/PageHeader.jsx";
 import { SL } from "../../components/layout/Panel.jsx";
 import { IndexChart } from "../../components/charts/IndexChart.jsx";
 import { shortDate, safeUrl } from "../../lib/format.js";
+import { describeFilings } from "../../lib/filings.js";
 import { rankStocks } from "../../lib/ranking.js";
 import { TopRanking } from "./TopRanking.jsx";
 import { StockPickerPanel } from "./StockPickerPanel.jsx";
@@ -60,7 +61,7 @@ function buildChanges({ result, ranked, topN, filings, held, goTo }) {
   if (top) {
     items.push({
       head: `${top.tickers.find(t => held.has(t)) ?? top.tickers[0]}${mine.length ? ", which you hold," : ""} ${CATALYST_HEADLINES[top.catalyst_type] || CATALYST_HEADLINES.other}`,
-      text: top.summary,
+      text: describeFilings([top])[0]?.text ?? top.summary,
       href: safeUrl(top.source_url),
     });
   }
@@ -75,12 +76,14 @@ function buildChanges({ result, ranked, topN, filings, held, goTo }) {
   }
 
   const rs = result.regimeSeries;
+  // The same date as in the headline. A reading's own date is a day earlier.
+  const since = shortDate(result.market?.currentRegimeSince, true);
   for (let i = rs.length - 1; i > 0 && items.length < 3; i--) {
     if (rs[i].regime !== rs[i - 1].regime) {
       const name = r => (REGIME_LABELS[r] || r).toLowerCase();
       items.unshift({
         head: `The market moved from ${name(rs[i - 1].regime)} to ${name(rs[i].regime)}.`,
-        text: rs[i].date ? `That was on ${shortDate(rs[i].date, true)}, and it is the latest change.` : "That is the latest change.",
+        text: since ? `That was on ${since}, and it is the latest change.` : "That is the latest change.",
         onClick: () => goTo("regime"),
       });
       break;

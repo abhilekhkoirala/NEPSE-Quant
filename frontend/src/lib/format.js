@@ -18,8 +18,15 @@ function monthOfYear(iso) {
   return isNaN(d) ? "" : d.toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
 }
 
+// "+1.4%" or "−0.7%", and plain "0%" when it rounds to nothing.
+function signedPct(v, digits = 1) {
+  if (!Number.isFinite(v)) return "—";
+  const text = Math.abs(v).toFixed(digits);
+  return Number(text) === 0 ? "0%" : `${v > 0 ? "+" : "−"}${text}%`;
+}
+
 function safeUrl(u) {
   return typeof u === "string" && /^https?:\/\//i.test(u.trim()) ? u.trim() : null;
 }
 
-export { shortDate, monthYear, monthOfYear, safeUrl };
+export { shortDate, monthYear, monthOfYear, signedPct, safeUrl };

@@ -22,7 +22,9 @@ function requireCurrent(req, res) {
 // column the Signals tab shows against the previous run).
 router.get("/", (req, res) => {
   const result = requireCurrent(req, res); if (!result) return;
-  res.json({ asOf: result.computedAt, signalData: result.signalData, prevSignals: result.prevSignals });
+  const { standings } = getStockPicks(result);
+  const signalData = result.signalData.map(d => ({ ...d, short: standings[d.ticker] ?? null }));
+  res.json({ asOf: result.computedAt, signalData, prevSignals: result.prevSignals });
 });
 
 // Fixed path /picks MUST precede /:ticker so Express does not match "picks" as a ticker.

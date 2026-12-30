@@ -1,173 +1,67 @@
-import { K, SP, RADIUS } from "../../components/common/theme.js";
-import { SL } from "../../components/layout/Panel.jsx";
+import { useState } from "react";
+import { rs } from "../../components/common/PercentLines.jsx";
+import { Line, ShowMore } from "../../components/common/Lines.jsx";
 
-// Diffing the user's holdings against the model's target weights, and the
-// merolagani price-fallback fetch for tickers missing from the CSV, both
-// used to run in the browser (direct fetch(merolagani.com), subject to
-// CORS). Both now happen server-side in one request —
-// GET /api/portfolio/bridge-trades — see
-// backend/src/quant/portfolioTools.js:buildBridgeTrades and
-// backend/src/services/portfolioService.js:getBridgeTrades. Because the
-// fallback fetch is resolved before the response comes back, there's no
-// "fetching…" transient state to show anymore — a stock is either priced
-// (csv or merolagani) or listed in missingFromPrices.
-// PortfolioPage makes the request, because its headline and drawing use it too.
-function BridgeTrades({ data, error }) {
-  if (!data && !error) return <div style={{ padding: SP.md, fontSize: 14, color: K.textSecondary }}>Resolving prices and building bridge trades…</div>;
-  if (error) return <div style={{ padding: SP.md, fontSize: 14, color: K.negative }}>{error.message}</div>;
+const shares = n => `${n.toLocaleString("en-US")} share${n === 1 ? "" : "s"}`;
+const sum = (rows, f) => rows.reduce((a, r) => a + f(r), 0);
+const andList = xs => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
 
-  const { bridge, missingFromPrices, pricedValue, hasPriceData, totalEstCost, currentCoveragePct, targetCoveragePct, orphanCount } = data;
-  const orphanRows = bridge.filter(b => b.noSignal);
-
-  return (<div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SP.xl }}>
-    <div style={{ minWidth: 0 }}>
-      <SL >Trades to match the model</SL>
-      {missingFromPrices.length > 0 && (
-        <div style={{ marginBottom: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 13, color: K.warning }}>
-          <div style={{ fontWeight: 600, marginBottom: 4 }}>Could not price {missingFromPrices.length} holding{missingFromPrices.length > 1 ? "s" : ""} — excluded from current % and value:</div>
-          <div style={{ color: K.textMuted }}>{missingFromPrices.join(", ")}</div>
-        </div>
-      )}
-      {orphanCount > 0 && (
-        <div style={{ marginBottom: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.negative}14`, border: `1px solid ${K.negative}33`, borderRadius: RADIUS.sm, fontSize: 13, color: K.negative }}>
-          <div style={{ fontWeight: 600, marginBottom: 4 }}>{orphanCount} holding{orphanCount > 1 ? "s" : ""} not covered by the model — shown as Sell:</div>
-          <div style={{ color: K.textMuted }}>{orphanRows.map(r => r.ticker).join(", ")}</div>
-        </div>
-      )}
-      <div className="data-table-scroll">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>Symbol</th>
-              <th className="num" data-align="right">Cur %</th>
-              <th className="num" data-align="right">Tgt %</th>
-              <th>Action</th>
-              <th className="num" data-align="right">Units</th>
-              <th className="num" data-align="right">Est. Cost</th>
-            </tr>
-          </thead>
-          <tbody>
-            {bridge.map(b => {
-              const { costData } = b;
-              return (
-                <tr key={b.ticker} style={{ opacity: b.missingPrice ? 0.5 : 1 }}>
-                  <td style={{ color: b.noSignal ? K.warning : K.text, fontFamily: K.fontMono, fontWeight: 600 }}>{b.ticker}{b.noSignal ? " *" : ""}</td>
-                  <td className="num" data-align="right" style={{ color: K.textSecondary }}>
-                    {b.missingPrice ? "N/A" : `${(b.currentWeight * 100).toFixed(1)}%`}
-                    {b.priceSource === "merolagani" && <span style={{ fontSize: 12, color: K.accent, marginLeft: 3 }}>ML</span>}
-                  </td>
-                  <td className="num" data-align="right" style={{ color: K.text }}>{b.noSignal ? "—" : `${(b.targetWeight * 100).toFixed(1)}%`}</td>
-                  <td style={{ fontSize: 13, color: b.action === "BUY" ? K.positive : b.action === "SELL" ? K.negative : K.textMuted }}>{b.action}</td>
-                  <td className="num" data-align="right" style={{ color: b.units === null ? K.textMuted : b.units === 0 ? K.warning : K.text }}>
-                    {b.units === null ? (b.missingPrice ? "N/A" : "—") : b.units === 0 ? "< 1 unit" : Math.abs(b.units)}
-                  </td>
-                  <td className="num" data-align="right" style={{ color: costData ? (b.action === "SELL" ? K.negative : K.warning) : K.textMuted }}>
-                    {costData ? `Rs. ${Math.round(costData.total).toLocaleString()}` : "—"}
-                    {b.action === "SELL" && costData && <span style={{ fontSize: 12, color: K.textMuted, display: "block" }}>+CGT if profit</span>}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-          {bridge.length > 0 && (
-            <tfoot>
-              <tr style={{ fontWeight: 600 }}>
-                <td style={{ color: K.textMuted, fontSize: 13, borderBottom: "none" }}>Total</td>
-                <td className="num" data-align="right" style={{ color: K.text, borderBottom: "none" }}>{hasPriceData ? `${currentCoveragePct.toFixed(1)}%` : "—"}</td>
-                <td className="num" data-align="right" style={{ color: K.text, borderBottom: "none" }}>{targetCoveragePct.toFixed(1)}%</td>
-                <td style={{ borderBottom: "none" }} />
-                <td style={{ borderBottom: "none" }} />
-                <td className="num" data-align="right" style={{ color: K.warning, borderBottom: "none" }}>{totalEstCost > 0 ? `Rs. ${Math.round(totalEstCost).toLocaleString()}` : "—"}</td>
-              </tr>
-            </tfoot>
-          )}
-        </table>
-      </div>
-      {orphanCount > 0 && <div style={{ fontSize: 13, color: K.textMuted, marginTop: SP.sm }}>* Not covered by the model. Consider reviewing or exiting.</div>}
-    </div>
-
-    <div>
-      <SL>Value and costs</SL>
-      {missingFromPrices.length > 0 && hasPriceData && (
-        <div style={{ marginBottom: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 13, color: K.warning }}>
-          Portfolio value is partial — {missingFromPrices.length} holding{missingFromPrices.length > 1 ? "s" : ""} could not be priced.
-        </div>
-      )}
-      {!hasPriceData && (
-        <div style={{ marginBottom: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 13, color: K.warning }}>
-          Price data unavailable for all holdings — portfolio value cannot be calculated.
-        </div>
-      )}
-      <div style={{ padding: SP.xl, background: K.surfaceElevated, border: `1px solid ${K.border}`, borderRadius: RADIUS.md, textAlign: "center", marginBottom: SP.lg }}>
-        <div style={{ fontSize: 13, color: K.textSecondary, marginBottom: SP.sm }}>
-          Estimated portfolio value{missingFromPrices.length > 0 ? " (partial)" : ""}
-        </div>
-        <div style={{ fontSize: 26, color: hasPriceData ? K.text : K.textMuted, fontFamily: K.fontMono }}>
-          {hasPriceData ? `Rs. ${pricedValue.toLocaleString()}` : "—"}
-        </div>
-        {hasPriceData && (
-          <div style={{ fontSize: 13, color: K.textMuted, marginTop: SP.xs }}>
-            Current % based on Rs.{pricedValue.toLocaleString()} total
-          </div>
-        )}
-      </div>
-
-      {hasPriceData && (() => {
-        const tradesWithCost = bridge
-          .filter(b => b.action !== "HOLD" && b.units !== null && b.units !== 0 && b.costData)
-          .map(b => ({ ...b, turnover: b.price * Math.abs(b.units), cost: b.costData }));
-
-        if (tradesWithCost.length === 0) return null;
-
-        const totalTurnover = tradesWithCost.reduce((s, t) => s + t.turnover, 0);
-        const totalBroker = tradesWithCost.reduce((s, t) => s + t.cost.broker, 0);
-        const totalSEBON = tradesWithCost.reduce((s, t) => s + t.cost.sebon, 0);
-        const totalNEPSE = tradesWithCost.reduce((s, t) => s + t.cost.nepse, 0);
-        const totalDP = tradesWithCost.reduce((s, t) => s + t.cost.dp, 0);
-        const totalAllFees = totalBroker + totalSEBON + totalDP;
-        const effectiveRate = totalTurnover > 0 ? (totalAllFees / totalTurnover * 100) : 0;
-
-        const feeRow = (label, value, color = K.textSecondary, note = "") => (
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: `${SP.xs + 1}px 0`, borderBottom: `1px solid ${K.border}`, fontSize: 14 }}>
-            <span style={{ color: K.textSecondary, fontSize: 13 }}>{label}{note && <span style={{ color: K.textMuted, fontSize: 13, marginLeft: 4 }}>{note}</span>}</span>
-            <span style={{ color, fontFamily: K.fontMono }}>{typeof value === "string" ? value : `Rs. ${Math.round(value).toLocaleString()}`}</span>
-          </div>
-        );
-
-        return (
-          <div style={{ padding: `${SP.md + 2}px ${SP.lg}px`, background: K.surfaceElevated, border: `1px solid ${K.border}`, borderRadius: RADIUS.md }}>
-            <div style={{ fontSize: 14, fontWeight: 600, color: K.text, marginBottom: SP.md }}>Trading costs, May 2024 rates</div>
-            {feeRow("Total Turnover", totalTurnover, K.text)}
-            {feeRow("Broker Commission", totalBroker, K.text, "(0.24–0.36% tiered, min Rs. 10)")}
-            {feeRow("SEBON Fee", totalSEBON, K.textSecondary, "(0.015%)")}
-            {feeRow("NEPSE Share (incl. in broker)", totalNEPSE, K.textMuted, "(20% of broker, not extra)")}
-            {feeRow("DP Charge", totalDP, K.textSecondary, `(Rs. 25 × ${tradesWithCost.length} trades)`)}
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: `${SP.sm}px 0`, marginTop: SP.xs, borderTop: `1px solid ${K.borderStrong}`, fontSize: 14, fontWeight: 600 }}>
-              <span style={{ color: K.text }}>Total fees (excl. CGT)</span>
-              <span style={{ color: K.text, fontFamily: K.fontMono }}>{`Rs. ${Math.round(totalAllFees).toLocaleString()}`}</span>
-            </div>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: K.textMuted, marginTop: SP.xs }}>
-              <span>Effective fee rate</span>
-              <span style={{ color: K.textSecondary, fontFamily: K.fontMono }}>{effectiveRate.toFixed(3)}% of turnover</span>
-            </div>
-            {tradesWithCost.some(t => t.action === "SELL") && (
-              <div style={{ marginTop: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.negative}14`, border: `1px solid ${K.negative}33`, borderRadius: RADIUS.sm, fontSize: 13, color: K.textSecondary, lineHeight: 1.7 }}>
-                <span style={{ color: K.negative, fontWeight: 600 }}>Capital gains tax (sellers — effective 22 Sept 2026)</span><br />
-                Resident individuals: <span style={{ color: K.text }}>3.75%</span> if held &gt;365 days · <span style={{ color: K.text }}>5.0%</span> if held ≤365 days · Institutional: <span style={{ color: K.text }}>10%</span><br />
-                {tradesWithCost.some(t => t.action === "SELL" && t.cost?.cgtIncluded === false)
-                  ? <em>Tax not included in totals above — upload buy cost basis (WACC) to compute sell CGT.</em>
-                  : <span>CGT included above from uploaded cost basis.</span>}
-              </div>
-            )}
-            <div style={{ marginTop: SP.sm, fontSize: 13, color: K.textMuted, lineHeight: 1.6 }}>
-              Rates per SEBON circular, effective May 14 2024. DP charge Rs. 25/transaction.<br />
-              These are estimates — verify with your broker before executing.
-            </div>
-          </div>
-        );
-      })()}
-    </div>
-  </div>);
+function Side({ title, rows, empty, onSelectTicker }) {
+  return (
+    <section>
+      <h2 className="calm-title" style={{ marginBottom: 4 }}>{title}</h2>
+      <p className="calm-about" style={{ marginTop: 0 }}>{rows.length ? rs(sum(rows, r => r.value)) : empty}</p>
+      <ShowMore items={rows} first={8} render={r => (
+        <button key={r.ticker} type="button" className="side-row" onClick={() => onSelectTicker?.(r.ticker)}>
+          <span className="side-name">{r.ticker}</span><span className="mono secondary">{shares(r.units)}</span>
+        </button>
+      )} />
+    </section>
+  );
 }
 
-export { BridgeTrades };
+// What to sell on one side and what to buy on the other. The amounts, prices
+// and fees come from GET /api/portfolio/bridge-trades; this only adds them up.
+// PortfolioPage makes the request, because its headline uses it too.
+function BridgeTrades({ data, error, inCash, onSelectTicker }) {
+  const [costs, setCosts] = useState(false);
+  if (error) return <p className="note" role="alert">{error.message}</p>;
+  if (!data) return <p className="note">Working out your trades…</p>;
+
+  const trades = data.bridge.filter(b => b.action !== "HOLD" && b.units > 0 && b.price)
+    .map(b => ({ ...b, value: b.units * b.price })).sort((a, b) => b.value - a.value);
+  const sell = trades.filter(b => b.action === "SELL"), buy = trades.filter(b => b.action === "BUY");
+  const orphans = data.bridge.filter(b => b.noSignal).map(b => b.ticker);
+  const fee = k => sum(trades, t => t.costData?.[k] || 0);
+  const fees = fee("broker") + fee("sebon") + fee("dp"), tax = fee("cgt");
+  const taxKnown = sell.every(t => t.costData?.cgtIncluded !== false);
+
+  return (<>
+    {trades.length > 0 ? (
+      <div className="columns sides">
+        <Side title="Sell" rows={sell} empty="Nothing to sell." onSelectTicker={onSelectTicker} />
+        <Side title="Buy" rows={buy} empty={inCash ? "Nothing to buy. The model is in cash." : "Nothing to buy."} onSelectTicker={onSelectTicker} />
+      </div>
+    ) : <p className="note">{data.hasPriceData ? "No trades needed." : "None of your stocks has a price right now, so there are no trades to show."}</p>}
+
+    {trades.length > 0 && (
+      <p className="calm-foot">
+        <span>Trading costs about {rs(fees)}{!sell.length ? "" : taxKnown ? `, and tax on profits about ${rs(tax)}` : ", before tax on any profit"}.</span>
+        <button type="button" className="link" aria-expanded={costs} onClick={() => setCosts(c => !c)}>{costs ? "Hide the costs" : "See the costs"}</button>
+      </p>
+    )}
+    {costs && (
+      <div style={{ marginTop: 16 }}>
+        <Line wide name="Broker" text="0.24% to 0.36% of each trade, at least Rs. 10. This includes NEPSE's share." end={rs(fee("broker"))} />
+        <Line wide name="SEBON" text="0.015% of each trade." end={rs(fee("sebon"))} />
+        <Line wide name="DP charge" text="Rs. 25 for each trade." end={rs(fee("dp"))} />
+        {sell.length > 0 && <Line wide name="Tax on profits" text={taxKnown ? "5% if you held for a year or less, 3.75% if longer." : "5% if you held for a year or less, 3.75% if longer. Add what you paid (WACC) to your file to work it out."} end={taxKnown ? rs(tax) : "—"} />}
+        <p className="note">These are estimates. Check prices and fees with your broker before you trade.</p>
+      </div>
+    )}
+    {orphans.length > 0 && <p className="note">The model doesn't cover {andList(orphans)}, so it lists {orphans.length === 1 ? "it" : "them"} to sell. Decide on {orphans.length === 1 ? "that one" : "those"} yourself.</p>}
+    {data.missingFromPrices.length > 0 && <p className="note">No price was found for {andList(data.missingFromPrices)}, so {data.missingFromPrices.length === 1 ? "it is" : "they are"} left out.</p>}
+  </>);
+}
+
+export { BridgeTrades, andList };

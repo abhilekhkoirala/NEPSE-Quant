@@ -4,7 +4,6 @@ import { GapChart } from "../../components/charts/GapChart.jsx";
 import { More } from "../../components/common/More.jsx";
 import { Tabs } from "../../components/common/Tabs.jsx";
 import portfolioApi from "../../lib/api/portfolio.js";
-import { PortfolioSnapshot } from "./PortfolioSnapshot.jsx";
 import { PortfolioUpload } from "./PortfolioUpload.jsx";
 import { PortfolioTab } from "./PortfolioTab.jsx";
 import { OptimalHoldings } from "./OptimalHoldings.jsx";
@@ -21,7 +20,7 @@ const MAX_ROWS = 24;
 
 // Your holdings against the model: the headline and the drawing say how far
 // apart they are, and the tabs hold the tools to close the gap.
-function PortfolioPage({ result, userPortfolioCount, refreshKey, onUploaded, initialSub }) {
+function PortfolioPage({ result, userPortfolioCount, refreshKey, onUploaded, initialSub, onSelectTicker }) {
   const has = userPortfolioCount > 0;
   const [sub, setSub] = useState(initialSub || "bridge");
   const [trades, setTrades] = useState({ data: null, error: null });
@@ -50,8 +49,9 @@ function PortfolioPage({ result, userPortfolioCount, refreshKey, onUploaded, ini
     : !data ? "Your portfolio."
       : count === 0 ? "You match the model." : `${count} trade${count === 1 ? "" : "s"} to match the model.`;
   const worth = data?.hasPriceData ? ` worth Rs. ${Math.round(data.pricedValue).toLocaleString()}` : "";
+  const priced = userPortfolioCount - (data?.hasPriceData ? data.missingFromPrices?.length || 0 : 0);
   const subtitle = !has ? "Add your holdings to see what the model would change."
-    : `You hold ${userPortfolioCount} stock${userPortfolioCount === 1 ? "" : "s"}${worth}.${inCash ? " The model is fully in cash, so it would sell everything." : ""}`;
+    : `You hold ${priced} stock${priced === 1 ? "" : "s"}${worth}.${inCash ? " The model is fully in cash, so it would sell everything." : ""}`;
 
   return (
     <div>
@@ -64,18 +64,17 @@ function PortfolioPage({ result, userPortfolioCount, refreshKey, onUploaded, ini
       {has ? (<>
       <div style={{ height: 40 }} />
       <Tabs items={SUB_TABS} active={sub} onChange={setSub} />
-      <div className="grid-table-scroll" style={{ paddingTop: 12 }}>
-        {sub === "holdings" && <PortfolioTab result={result} userPortfolioCount={userPortfolioCount} refreshKey={refreshKey} />}
-        {sub === "optimal" && <OptimalHoldings result={result} refreshKey={refreshKey} />}
-        {sub === "cash" && <CashAllocator result={result} />}
-        {sub === "bridge" && <BridgeTrades {...trades} />}
+      <div style={{ paddingTop: 12 }}>
+        {sub === "holdings" && <PortfolioTab result={result} refreshKey={refreshKey} onSelectTicker={onSelectTicker} />}
+        {sub === "optimal" && <OptimalHoldings result={result} refreshKey={refreshKey} onSelectTicker={onSelectTicker} />}
+        {sub === "cash" && <CashAllocator result={result} onSelectTicker={onSelectTicker} />}
+        {sub === "bridge" && <BridgeTrades {...trades} inCash={inCash} onSelectTicker={onSelectTicker} />}
       </div>
       </>) : (<>
-        <More title="Invest cash"><CashAllocator result={result} /></More>
-        <More title="Model portfolio"><OptimalHoldings result={result} refreshKey={refreshKey} /></More>
+        <More title="Invest cash"><CashAllocator result={result} onSelectTicker={onSelectTicker} /></More>
+        <More title="Model portfolio"><OptimalHoldings result={result} refreshKey={refreshKey} onSelectTicker={onSelectTicker} /></More>
       </>)}
 
-      <More title="What the model holds, and its track record"><PortfolioSnapshot result={result} /></More>
       {has && <More title="Import a new portfolio file"><PortfolioUpload onUploaded={onUploaded} /></More>}
     </div>
   );

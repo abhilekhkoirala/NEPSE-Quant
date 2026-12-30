@@ -46,24 +46,5 @@ const SP = { xs: 4, sm: 8, md: 12, lg: 16, xl: 24, xxl: 32, xxxl: 40, huge: 48 }
 // Kept small deliberately (4–6px) — no 8–20px "modern SaaS card" radii.
 const RADIUS = { sm: 4, md: 6, lg: 6 };
 
-// Regimes are written in neutral text. Green and red stay reserved for gains,
-// losses, buys and sells; the index chart shades stress and crisis in grey.
-const REGIME_COLORS = { calm: K.text, stress: K.textSecondary, crisis: K.textSecondary, fragmented: K.textSecondary };
 const REGIME_LABELS = { calm: "Calm", stress: "Stress", crisis: "Crisis", fragmented: "Fragmented" };
-// Categorical palette for sectors — deliberately kept out of the
-// green/red/amber/blue semantic range so a sector tag is never
-// mistaken for a gain/loss/warning/selection signal.
-const SEC_COLOR_PALETTE = [
-  "#7BA7D9", "#B08968", "#9C8AA5", "#6FAE8C", "#C9A66B", "#8A8FBF",
-  "#A87C7C", "#6B8E9E", "#A69C6B", "#7C93A8", "#5C8FA6", "#8FA6C9",
-];
-const FALLBACK_SEC_NAMES = ["Commercial Bank", "Finance", "Hydropower", "Non-Life Insurance", "Other"];
-
-function buildSecColors(secNames) {
-  return secNames.map((_, i) => SEC_COLOR_PALETTE[i % SEC_COLOR_PALETTE.length]);
-}
-
-// Shared row style for label/value list rows (stat lists, snapshots).
-const ROW = { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: `1px solid ${K.border}`, fontSize: 14 };
-
-export { K, SP, RADIUS, FALLBACK_SEC_NAMES, SEC_COLOR_PALETTE, buildSecColors, REGIME_COLORS, REGIME_LABELS, ROW };
+export { K, SP, RADIUS, REGIME_LABELS };

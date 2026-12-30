@@ -24,7 +24,7 @@ function StockPickerPanel({ picks, total, onSelectTicker, onSeeAll }) {
 
   return (
     <section aria-label="Stock picker">
-      <div className="tabs calm-tabs" role="tablist" aria-label="Stock picker">
+      <div className="tabs" role="tablist" aria-label="Stock picker">
         {VIEWS.map(v => (
           <button key={v.id} role="tab" aria-selected={view === v.id} className={`tab-item${view === v.id ? " active" : ""}`}
             onClick={() => { setView(v.id); setAll(false); }}>{v.label}</button>

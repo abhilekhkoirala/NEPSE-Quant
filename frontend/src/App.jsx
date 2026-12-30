@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { K, SP, RADIUS } from "./components/common/theme.js";
 import { NavItem } from "./components/navigation/NavItem.jsx";
+import { PhoneMenu } from "./components/navigation/PhoneMenu.jsx";
 import { PageError } from "./components/layout/PageError.jsx";
 import { Loading } from "./components/layout/Loading.jsx";
 import { Today } from "./features/today/Today.jsx";
@@ -257,6 +258,7 @@ export default function App() {
       <nav className="topbar-nav" aria-label="Main">
         {TABS.map(t => <NavItem key={t.id} label={t.navLabel} active={!activeStock && t.id === tab} onClick={() => goTo(t.id)} />)}
       </nav>
+      <PhoneMenu tabs={TABS} current={activeStock ? null : tab} onPick={goTo} />
       {result.asOfDate && <span className="topbar-status">Prices from {shortDate(result.asOfDate)}</span>}
     </header>
 
@@ -276,10 +278,10 @@ export default function App() {
           <>
             {tab === "today" && <Today result={result} portfolioCount={portfolioCount} refreshKey={portfolioVersion} goTo={goTo} onSelectTicker={openStock} />}
             {tab === "backtest" && <BacktestPage result={result} params={params} setParams={setParams} onRun={runPipeline} running={running} lastRun={formatComputedAt(result.computedAt)} />}
-            {tab === "signals" && <Signals result={result} newsData={newsData} onSelectTicker={openStock} />}
+            {tab === "signals" && <Signals result={result} onSelectTicker={openStock} />}
             {tab === "regime" && <Regime result={result} onSelectTicker={openStock} onFilingsRefreshed={handleFilingsRefreshed} />}
-            {tab === "portfolio" && <PortfolioPage initialSub={portfolioSub} result={result} userPortfolioCount={portfolioCount} refreshKey={portfolioVersion} onUploaded={handlePortfolioUploaded} />}
-            {tab === "ipo" && <IPOTab result={result} />}
+            {tab === "portfolio" && <PortfolioPage initialSub={portfolioSub} result={result} userPortfolioCount={portfolioCount} refreshKey={portfolioVersion} onUploaded={handlePortfolioUploaded} onSelectTicker={openStock} />}
+            {tab === "ipo" && <IPOTab />}
             {tab === "analyst" && <AIAnalysis result={result} newsData={newsData} />}
           </>
         )}
