@@ -1,25 +1,13 @@
 import { useState, useMemo } from "react";
 import { K } from "../../components/common/theme.js";
+import { Line, ShowMore } from "../../components/common/Lines.jsx";
 import { PageHeader } from "../../components/layout/PageHeader.jsx";
 import { SL } from "../../components/layout/Panel.jsx";
-import { Sparkline } from "../../components/charts/Sparkline.jsx";
 import { rankStocks, moveText } from "../../lib/ranking.js";
 import { unit, smooth, linePath, closed } from "../../lib/ridges.js";
 
-const COLUMNS = [
-  { key: "rank", label: "Rank", num: true, sortable: true },
-  { key: "ticker", label: "Ticker" },
-  { key: "sector", label: "Sector" },
-  { key: "price", label: "Price", num: true, sortable: true },
-  { key: "chg", label: "60 days", num: true, sortable: true },
-  { key: "trend", label: "Trend" },
-  { key: "signal", label: "Signal", num: true, sortable: true, title: "Model score, adjusted for news and filings" },
-  { key: "weight", label: "Weight", num: true, sortable: true, title: "Share of the portfolio the model would hold" },
-  { key: "news", label: "News", title: "Headlines from the last 7 days" },
-  { key: "delta", label: "Change", num: true, sortable: true, title: "Signal change since the last run" },
-];
-const FACTORS = [["near52w", "Near 52-week high"], ["lowVol", "Low volatility"], ["sectorMom", "Sector momentum"], ["topo", "Network"]];
-const RIDGES = 16, ROW_H = 43, TOP = 84, W = 560, SHORT = 25;
+const FACTORS = [["near52w", "Near 52-week high"], ["lowVol", "Low volatility"], ["sectorMom", "Sector momentum"], ["topo", "Similar stocks"]];
+const RIDGES = 16, ROW_H = 43, TOP = 84, W = 560;
 
 const fmtPrice = v => (Number.isFinite(v) ? v.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : "—");
 const signed = (v, d) => `${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(d)}`;
@@ -76,24 +64,19 @@ function RidgeList({ rows, selected, onPick }) {
   );
 }
 
-// Reads only from the composed result/newsData props. The one calculation is a
-// tally of recent headlines per stock.
-function Signals({ result, newsData = [], onSelectTicker }) {
+// The strongest stocks as ridges, then every other stock on one line each.
+function Signals({ result, onSelectTicker }) {
   const [search, setSearch] = useState("");
   const [sector, setSector] = useState("all");
   const [selectedTicker, setSelectedTicker] = useState(null);
-  const [sort, setSort] = useState({ key: "rank", dir: 1 });
-  const [all, setAll] = useState(false);
   const topN = result.params?.topN ?? 18;
 
   const ranked = useMemo(() => rankStocks(result).map(d => {
     const path = d.sparkline60 || [];
-    const prev = result.prevSignals?.[d.ticker];
     return {
       ...d, path,
       chg: path.length > 1 ? path[path.length - 1] / path[0] - 1 : null,
       price: result.lastPriceByTicker?.[d.ticker] ?? null,
-      delta: prev != null ? d.signal - prev : null,
     };
   }), [result]);
   const sectors = useMemo(() => Array.from(new Set(result.signalData.map(d => d.sector))).sort(), [result.signalData]);
@@ -103,32 +86,11 @@ function Signals({ result, newsData = [], onSelectTicker }) {
     return ranked.filter(d => (sector === "all" || d.sector === sector) && (d.ticker.toLowerCase().includes(q) || d.sector.toLowerCase().includes(q)));
   }, [ranked, sector, search]);
   const ridges = useMemo(() => matches.slice(0, RIDGES), [matches]);
-  // Stocks without a value stay last in both directions.
-  const sorted = [...matches].sort((a, b) => {
-    const x = a[sort.key], y = b[sort.key];
-    if (x == null || y == null) return (x == null) - (y == null) || a.rank - b.rank;
-    return (x - y || a.rank - b.rank) * sort.dir;
-  });
-  const shown = all ? sorted : sorted.slice(0, SHORT);
-  const toggleSort = key => setSort(s => s.key === key ? { key, dir: -s.dir } : { key, dir: key === "rank" ? 1 : -1 });
+  const rest = matches.slice(RIDGES);
 
   const sel = ridges.find(d => d.ticker === selectedTicker) || ridges[0];
   // The side panel is hidden on narrow screens, so a tap opens the stock instead.
   const pick = t => (window.matchMedia("(max-width: 1100px)").matches ? onSelectTicker?.(t) : setSelectedTicker(t));
-
-  const tickerSentiment = useMemo(() => {
-    const out = {};
-    const cutoff = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-    for (const item of newsData) {
-      if (!item.tickers_mentioned?.length || (item.date && item.date < cutoff)) continue;
-      for (const t of item.tickers_mentioned) {
-        out[t] ||= { pos: 0, neg: 0 };
-        if (item.sentiment_hint === "positive") out[t].pos++;
-        if (item.sentiment_hint === "negative") out[t].neg++;
-      }
-    }
-    return out;
-  }, [newsData]);
 
   return (<div>
     <PageHeader title={`${ranked.length} stocks, strongest first.`} subtitle="Select a stock to see what drives it."
@@ -157,52 +119,20 @@ function Signals({ result, newsData = [], onSelectTicker }) {
           </div>
           <SL>What drives it</SL>
           <FactorBars factors={sel.factors} />
-          <button type="button" className="link" style={{ minHeight: 44, marginTop: 8 }} onClick={() => onSelectTicker?.(sel.ticker)}>Open tearsheet</button>
+          <button type="button" className="link" style={{ minHeight: 44, marginTop: 8 }} onClick={() => onSelectTicker?.(sel.ticker)}>Open its page</button>
         </aside>
       </div>
     )}
 
-    {sel && (<>
-      <hr className="divider" />
-      <SL right={matches.length === ranked.length ? null : `${matches.length} of ${ranked.length} stocks`}>The full ranking</SL>
-      <div className="data-table-scroll">
-        <table className="data-table">
-          <thead>
-            <tr>
-              {COLUMNS.map(c => (
-                <th key={c.key} className={c.num ? "num" : undefined} data-align={c.num ? "right" : undefined} title={c.title}
-                  aria-sort={sort.key === c.key ? (sort.dir === 1 ? "ascending" : "descending") : undefined}>
-                  {c.sortable
-                    ? <button className={`th-sort${sort.key === c.key ? " sort-active" : ""}`} onClick={() => toggleSort(c.key)}>{c.label}{sort.key === c.key ? (sort.dir === 1 ? " ↑" : " ↓") : ""}</button>
-                    : c.label}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {shown.map(d => {
-              const ns = tickerSentiment[d.ticker];
-              const news = !ns ? ["—", K.textMuted] : ns.neg > ns.pos ? ["Bad", K.negative] : ns.pos > ns.neg ? ["Good", K.positive] : ["Mixed", K.textSecondary];
-              return (
-                <tr key={d.ticker} className="clickable" onClick={() => onSelectTicker?.(d.ticker)}>
-                  <td className="num" data-align="right" style={{ color: K.textMuted }}>{d.rank}</td>
-                  <td style={{ whiteSpace: "nowrap" }}><button type="button" className="ticker-btn" onClick={e => { e.stopPropagation(); onSelectTicker?.(d.ticker); }}>{d.ticker}</button> <span className="secondary" style={{ fontSize: 13 }}>{moveText(d, topN)}</span></td>
-                  <td className="secondary">{d.sector}</td>
-                  <td className="num" data-align="right">{fmtPrice(d.price)}</td>
-                  <td className="num" data-align="right" style={{ color: d.chg == null ? K.textMuted : d.chg >= 0 ? K.positive : K.negative }}>{d.chg == null ? "—" : `${signed(d.chg * 100, 1)}%`}</td>
-                  <td><Sparkline data={d.path} color={K.textSecondary} /></td>
-                  <td className="num" data-align="right">{d.signal.toFixed(2)}</td>
-                  <td className="num" data-align="right">{(d.weight * 100).toFixed(1)}%</td>
-                  <td style={{ color: news[1] }}>{news[0]}</td>
-                  <td className="num" data-align="right" style={{ color: d.delta == null || Math.abs(d.delta) < 0.005 ? K.textMuted : d.delta > 0 ? K.positive : K.negative }}>{d.delta == null || Math.abs(d.delta) < 0.005 ? "—" : signed(d.delta, 2)}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-      {sorted.length > SHORT && <button type="button" className="btn btn-lg" style={{ marginTop: 20 }} onClick={() => setAll(a => !a)}>{all ? `Show the first ${SHORT}` : `Show all ${sorted.length}`}</button>}
-    </>)}
+    {rest.length > 0 && (
+      <section className="calm-section">
+        <h2 className="calm-title" style={{ marginBottom: 4 }}>{matches.length === ranked.length ? `All ${ranked.length} stocks` : `${matches.length} stocks match`}</h2>
+        <p className="calm-about" style={{ marginTop: 0 }}>The next ones after the {RIDGES} above.</p>
+        <ShowMore key={`${sector}|${search}`} items={rest} first={10} step={25} render={d => (
+          <Line key={d.ticker} name={<><span className="calm-rank">{d.rank}</span>{d.ticker}</>} text={d.short} end={fmtPrice(d.price)} onClick={() => onSelectTicker?.(d.ticker)} />
+        )} />
+      </section>
+    )}
   </div>);
 }
 

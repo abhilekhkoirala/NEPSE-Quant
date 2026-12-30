@@ -1,18 +1,11 @@
-// Status/type color tokens for the IPO tab. Kept as plain hex (not
-// imported from theme.js) since these are IPO-domain categorical
-// mappings, not the shared design-system palette — but chosen to sit
-// alongside it: open/upcoming/allotment/closed echo the app's
-// accent/text/muted steps.
-const STATUS_COLORS = { open: "#6E9BF2", upcoming: "#F2F4F7", approved: "#F2F4F7", allotment: "#A9B0BA", closed: "#8D949F", unknown: "#8D949F" };
 const STATUS_LABELS = { open: "Open", upcoming: "Upcoming", approved: "Approved", allotment: "Allotment", closed: "Closed", unknown: "Unknown" };
-const TYPE_COLORS = { Ordinary: "#7BA7D9", FPO: "#9C8AA5", Rights: "#6FAE8C", Debenture: "#B08968", "Mutual Fund": "#A87C7C" };
 
 // The scraped feed blends three sources (NepseAlpha, SEBON, Merolagani)
 // with inconsistent status strings — some wrapped in the source site's
 // own HTML (e.g. "<span style=\"color:#E81E62\">Closed</span>"), some
 // blank. normalizeStatus() strips markup and buckets to one of the
 // categories above so a status the scraper didn't clean up still gets a
-// sensible label/color instead of showing raw HTML as text.
+// sensible label instead of showing raw HTML as text.
 function normalizeStatus(raw) {
   const clean = String(raw || "").replace(/<[^>]*>/g, "").trim().toLowerCase();
   if (clean.includes("open")) return "open";
@@ -29,4 +22,4 @@ function stripHtml(raw) {
   return String(raw ?? "").replace(/<[^>]*>/g, "").trim();
 }
 
-export { STATUS_COLORS, STATUS_LABELS, TYPE_COLORS, normalizeStatus, stripHtml };
+export { STATUS_LABELS, normalizeStatus, stripHtml };

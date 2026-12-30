@@ -199,6 +199,28 @@ function _shortReason(setup, d, peer, reasons, sectorRank) {
   return cat && (d.catalyst?.score ?? 0) > 0 ? `${base}, plus a ${cat}.` : `${base}.`;
 }
 
+// One short sentence for any stock in the ranking, strong or weak. Same wording
+// and cut-offs as the picks, so a stock reads the same on every page.
+function _standing(d, rank, total, sectorRank, sectorCount) {
+  if (d.signal === 0) return "Not enough trading to score.";
+  const upper = rank <= total / 2;
+  const z = k => _z(d, k);
+  const cat = _describeCatalyst(d.catalyst);
+  const plus = cat && !_hasFilingRedFlag(d.catalyst) && (d.catalyst.score ?? 0) > 0 ? `, plus a ${cat}` : "";
+  const parts = [];
+  if (upper) {
+    if (z("near52w") > NEAR_HIGH_Z) parts.push("near its yearly high");
+    if (z("lowVol") > STEADY_Z) parts.push("small daily moves");
+    if (sectorRank != null && sectorRank <= 3) parts.push(sectorRank === 1 ? "in the strongest sector" : "in a strong sector");
+  } else {
+    if (z("near52w") < -NEAR_HIGH_Z) parts.push("far below its yearly high");
+    if (z("lowVol") < -STEADY_Z) parts.push("large daily moves");
+    if (sectorRank != null && sectorRank > sectorCount - 3) parts.push("in a weak sector");
+  }
+  const base = parts.length ? _capitalise(parts.slice(0, 2).join(", ")) : upper ? "Better than most overall" : "Weaker than most overall";
+  return `${base}${plus}.`;
+}
+
 function _buildRiskNote(d, peer, marketGate, volAnn) {
   const flags = [];
   if (d.catalyst?.lockinWarning) flags.push("Lock-in expiry supply risk");
@@ -383,6 +405,10 @@ function buildStockPicks(result) {
   cautionCandidates.sort((a, b) => b.sev - a.sev);
   const cautions = cautionCandidates.slice(0, 6).map(c => c.entry);
 
+  const standings = Object.fromEntries(signalData.map((d, i) => (
+    [d.ticker, _standing(d, i + 1, signalData.length, sectorRankByName[d.sector]?.rank ?? null, sectorRankings.length)]
+  )));
+
   return {
     asOfDate: dates?.[dates.length - 1] ?? null,
     bench20: bench20 != null ? +bench20.toFixed(4) : null,
@@ -393,6 +419,7 @@ function buildStockPicks(result) {
     catalysts,
     cautions,
     peerByTicker,
+    standings,
   };
 }
 

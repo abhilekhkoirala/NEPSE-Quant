@@ -40,4 +40,16 @@ function parseIssueDate(text) {
   return isNaN(d) ? null : d;
 }
 
-export { parseIssueDate };
+// Notices often name the days only in their text: "from 28th Poush - 4th Magh,
+// 2083" or "from 17th - 22nd Poush, 2083".
+function parseIssueRange(text) {
+  const m = String(text ?? "").match(/from\s+(\d{1,2})(?:st|nd|rd|th)?\s*([A-Za-z]+)?\s*(?:-|–|to)\s*(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+),?\s+(20\d{2})/i);
+  if (!m) return null;
+  const [, d1, m1, d2, m2, year] = m;
+  const close = parseIssueDate(`${d2} ${m2} ${year}`);
+  let open = parseIssueDate(`${d1} ${m1 || m2} ${year}`);
+  if (open && close && open > close) open = parseIssueDate(`${d1} ${m1 || m2} ${year - 1}`);
+  return open && close && open <= close ? { open, close } : null;
+}
+
+export { parseIssueDate, parseIssueRange };

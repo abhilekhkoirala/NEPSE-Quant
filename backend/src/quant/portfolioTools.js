@@ -189,13 +189,18 @@ function buildBridgeTrades({ signalData, tickers, lastPrices, userPortfolio, fal
     const currentWeight = hasPriceData ? currentValue / safeTotalValue : 0;
     const targetWeight = d.weight;
     const diff = targetWeight - currentWeight;
-    const action = diff > 0.01 ? "BUY" : diff < -0.01 ? "SELL" : "HOLD";
+    // A target of zero means leaving the stock, however small the holding is.
+    const exit = Boolean(userPos) && targetWeight <= 0;
+    const action = exit ? "SELL" : diff > 0.01 ? "BUY" : diff < -0.01 ? "SELL" : "HOLD";
     let units = null;
     if (currentPrice !== null) {
       const rawUnits = Math.abs(diff * safeTotalValue) / currentPrice;
       // Consistent non-negative share count for both BUY and SELL (direction is in `action`)
       units = action === "HOLD" ? 0 : Math.floor(rawUnits);
-      if (action === "SELL" && userPos) {
+      if (exit) {
+        // Going through weights and back can land just under the real count.
+        units = Math.floor(userPos.quantity);
+      } else if (action === "SELL" && userPos) {
         units = Math.min(units, Math.floor(userPos.quantity));
       }
     }

@@ -53,6 +53,8 @@ function _computeRiskShares(rawWeights, corrFlat, vols, nS, shrinkage = 0.25) {
   return Object.fromEntries(held.map((i, a) => [i, +((contrib[a] / portVar) * 100).toFixed(1)]));
 }
 
+const CLOSEST = 6;
+
 function buildStockTearsheet(rawTicker, result, filingFeatures = null, newsItems = []) {
   const ticker = String(rawTicker || "").toUpperCase();
   const idx = result.tickers.indexOf(ticker);
@@ -73,7 +75,9 @@ function buildStockTearsheet(rawTicker, result, filingFeatures = null, newsItems
   const volAnn = Number.isFinite(result.vols?.[idx]) ? +(result.vols[idx] * Math.sqrt(252) * 100).toFixed(1) : null;
   const beta = Number.isFinite(result.betas?.[idx]) ? +result.betas[idx].toFixed(2) : null;
 
-  // Diversifiers: top 5 lowest-correlated liquid stocks across NEPSE
+  // Every other liquid stock by correlation: the lowest are the diversifiers,
+  // and the highest are the closest, whatever sector they are in.
+  const closest = [];
   const rankByTicker = Object.fromEntries(result.signalData.map((d, i) => [d.ticker, i + 1]));
   const diversifiers = [];
   if (result.corr && result.corr.length === nS * nS) {
@@ -90,6 +94,7 @@ function buildStockTearsheet(rawTicker, result, filingFeatures = null, newsItems
       });
     }
     diversifiers.sort((a, b) => a.corr - b.corr);
+    closest.push(...diversifiers.slice(-CLOSEST).reverse());
   }
 
   // Per-ticker corporate filing timeline from announcementsExtracted
@@ -150,6 +155,7 @@ function buildStockTearsheet(rawTicker, result, filingFeatures = null, newsItems
     signal: +sig.signal.toFixed(3),
     prevSignal: result.prevSignals?.[ticker] ?? null,
     setup,
+    short: matchedPick?.short || picks.standings[ticker],
     why,
     risk,
     marketGate: picks.marketGate,
@@ -178,6 +184,7 @@ function buildStockTearsheet(rawTicker, result, filingFeatures = null, newsItems
     })),
     leadingPeers: peerInfo.leadingPeers || [],
     diversifiers: diversifiers.slice(0, 5),
+    closest,
     priceHistory,
     filings,
     recentNews,

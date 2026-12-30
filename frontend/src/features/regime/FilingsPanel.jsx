@@ -60,7 +60,7 @@ function FilingsPanel({ onSelectTicker, onRefreshed }) {
     </section>
 
     <section className="calm-section" aria-label="Company filings">
-      <div className="tabs calm-tabs" role="tablist" aria-label="Company filings">
+      <div className="tabs" role="tablist" aria-label="Company filings">
         {FILTERS.map(f => (
           <button key={f.id} type="button" role="tab" aria-selected={filter === f.id} className={`tab-item${filter === f.id ? " active" : ""}`}
             onClick={() => { setFilter(f.id); setAll(false); }}>{f.label}</button>

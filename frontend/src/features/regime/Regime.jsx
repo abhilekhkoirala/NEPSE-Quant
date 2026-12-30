@@ -9,7 +9,7 @@ import { FilingsPanel } from "./FilingsPanel.jsx";
 import { ExposurePanel } from "./ExposurePanel.jsx";
 import { monthOfYear } from "../../lib/format.js";
 import { sectorCorrelation, sectorGrid } from "../../lib/sectors.js";
-import { RegimeAlerts } from "./RegimeAlerts.jsx";
+import { RegimeStory } from "./RegimeStory.jsx";
 
 // The news filter in one sentence. The limits are the backend's defaults, see
 // backend/src/quant/newsSentiment.js.
@@ -89,7 +89,7 @@ function Regime({ result, onSelectTicker, onFilingsRefreshed }) {
         ))}
       </div>
     </More>
-    <More title="Every regime change"><RegimeAlerts result={result} /></More>
+    <More title="How the market got here"><RegimeStory result={result} /></More>
   </div>);
 }
 

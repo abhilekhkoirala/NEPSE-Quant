@@ -1054,5 +1054,15 @@ class SnapshotPublishTests(unittest.TestCase):
             self.assertIn(f"LLM_FEATURES_MAX_LAG_MS = {sync.LLM_MAX_LAG_DAYS} * 86400_000", f.read())
 
 
+class NewsSentimentTests(unittest.TestCase):
+    def test_headline_verbs_count_in_any_form(self):
+        for bad in ("NEPSE nosedives 19.98 points", "NEPSE falls 14.21 points", "Index fell again", "NEPSE sheds another 14 points",
+                    "Shares turnover declines 32 percent", "Trading suspended in one stock"):
+            self.assertEqual(snews.sentiment_hint(bad), "negative", bad)
+        for good in ("NEPSE rises by 7.52 points", "Index climbed", "NEPSE gains 7 points"):
+            self.assertEqual(sn.sentiment_hint(good), "positive", good)
+        self.assertEqual(snews.sentiment_hint("NEPSE to remain closed for three days"), "neutral")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -266,6 +266,19 @@ test("buildBridgeTrades uses consistent non-negative units for SELL trades", () 
   }
 });
 
+test("buildBridgeTrades sells every share of a stock whose target is zero", () => {
+  const quantities = [110, 90, 7, 333, 1];
+  const names = quantities.map((_, i) => `S${i}`);
+  const out = buildBridgeTrades({
+    signalData: names.map(ticker => ({ ticker, weight: 0, signal: 0.1, sector: "Other" })),
+    tickers: names,
+    lastPrices: [431.7, 612.3, 1023.9, 88.1, 210],
+    userPortfolio: names.map((symbol, i) => ({ symbol, quantity: quantities[i] })),
+  });
+  assert.deepEqual(names.map(t => out.bridge.find(b => b.ticker === t).units), quantities);
+  assert.ok(out.bridge.every(b => b.action === "SELL"), "a holding under 1% is sold too");
+});
+
 test("scheduler shouldScrapeNow uses drift-safe 15-minute window at 4 PM NPT", () => {
   assert.equal(shouldScrapeNow(new Date("2026-12-21T10:22:00Z")), true, "Monday");
   assert.equal(shouldScrapeNow(new Date("2026-12-25T10:20:00Z")), true, "Friday is a trading day since April 2026");
