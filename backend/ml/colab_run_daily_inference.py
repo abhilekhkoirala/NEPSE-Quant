@@ -12,6 +12,7 @@ Designed for Colab L4 (24 GB VRAM, `< 1 CU/day`):
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -29,8 +30,11 @@ except ImportError:
     HAS_UNSLOTH = False
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from extract_features import count_uncached_llm_targets, extract_all
+from extract_features import _build_feature_cache, count_uncached_llm_targets, extract_all
 from inkling_client import parse_json_object
+
+
+MAX_SEQ_LENGTH = 4096
 
 
 class _CachedOnlyClient:
@@ -59,38 +63,46 @@ def _validate_adapter_dir(adapter_dir: str) -> None:
             )
 
 
-def load_incremental_cache(candidate_paths: list, adapter_dir: str = "") -> "tuple[dict | None, str | None]":
-    """Load the newest usable prior feature file for incremental caching.
+def model_label(model_id: str, adapter_dir: str = "") -> str:
+    """Name stored with every extraction and used as the cache key.
 
-    Automatically invalidates the cache if trained adapter weights in `adapter_dir`
-    were modified *after* the cached feature snapshot (e.g. right after retraining SFT).
+    An adapter is identified by a hash of its contents, not by its folder or file
+    times: Colab and Modal keep the same adapter in different folders, a git clone
+    resets file times, and retrained weights must never reuse old extractions.
     """
-    adapter_mtime = None
-    if adapter_dir:
-        for fname in ("adapter_model.safetensors", "adapter_model.bin", "adapter_config.json"):
-            p = os.path.join(adapter_dir, fname)
-            if os.path.exists(p):
-                adapter_mtime = os.path.getmtime(p)
-                break
+    if not adapter_dir:
+        return model_id
+    digest = hashlib.sha256()
+    for fname in ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin"):
+        path = os.path.join(adapter_dir, fname)
+        if not os.path.exists(path):
+            continue
+        digest.update(fname.encode())
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+    return f"{model_id}+sft-{digest.hexdigest()[:12]}"
 
+
+def load_incremental_cache(candidate_paths: list, expected_model: str) -> "tuple[dict | None, str | None]":
+    """Return the first prior feature file holding extractions from `expected_model`.
+
+    Files from another model, another adapter or an older parser are skipped, and the
+    next candidate is tried.
+    """
     for path in candidate_paths:
         if not path or not os.path.exists(path):
             continue
         try:
-            cache_mtime = os.path.getmtime(path)
-            if adapter_mtime is not None and adapter_mtime > cache_mtime:
-                print(
-                    f"  [cache] Ignoring {path}: adapter weights in '{adapter_dir}' are newer than cache "
-                    "(re-extracting fresh).",
-                    flush=True,
-                )
-                return None, None
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict):
-                return data, path
         except Exception as exc:
             print(f"  [cache] Warning: could not read cache '{path}': {exc}", flush=True)
+            continue
+        cached_nrb, ann_cache = _build_feature_cache(data, f"inkling-2:{expected_model}")
+        if cached_nrb or ann_cache:
+            return data, path
+        print(f"  [cache] Ignoring {path}: nothing in it was extracted by {expected_model}.", flush=True)
     return None, None
 
 
@@ -102,7 +114,7 @@ class LocalHFInklingClient:
 
         _validate_adapter_dir(adapter_dir)
 
-        self.model = adapter_dir if adapter_dir else model_id
+        self.model = model_label(model_id, adapter_dir)
         self.reasoning_effort = reasoning_effort
 
         if HAS_UNSLOTH:
@@ -110,7 +122,7 @@ class LocalHFInklingClient:
             print(f"Loading {target} via Unsloth FastModel (4-bit MoE) on {torch.cuda.get_device_name(0)}...")
             self.hf_model, self.processor = FastModel.from_pretrained(
                 model_name=target,
-                max_seq_length=4096,
+                max_seq_length=MAX_SEQ_LENGTH,
                 load_in_4bit=True,
                 full_finetuning=False,
             )
@@ -140,35 +152,68 @@ class LocalHFInklingClient:
     def is_reachable(self) -> bool:
         return True
 
-    def extract_json(self, system_prompt: str, user_prompt: str, max_tokens: int = 1200, **kwargs):
-        import torch
-
+    def _render(self, system_prompt: str, user_prompt: str) -> str:
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
         try:
-            prompt = self.processor.apply_chat_template(
+            return self.processor.apply_chat_template(
                 messages,
                 tokenize=False,
                 add_generation_prompt=True,
                 reasoning_effort=self.reasoning_effort,
             )
         except TypeError:
-            prompt = self.processor.apply_chat_template(
+            return self.processor.apply_chat_template(
                 messages,
                 tokenize=False,
                 add_generation_prompt=True,
             )
 
+    def _fit_prompt(self, system_prompt: str, user_prompt: str, max_prompt_tokens: int) -> str:
+        """Shorten the document, never the template around it. Cutting the finished
+        prompt would drop the tokens that tell the model to start its answer."""
+        def count(text):
+            return len(self.tokenizer(text, add_special_tokens=False)["input_ids"])
+
+        prompt = self._render(system_prompt, user_prompt)
+        for _ in range(4):
+            excess = count(prompt) - max_prompt_tokens
+            if excess <= 0:
+                break
+            ids = self.tokenizer(user_prompt, add_special_tokens=False)["input_ids"]
+            user_prompt = self.tokenizer.decode(ids[: max(0, len(ids) - excess - 16)], skip_special_tokens=True)
+            prompt = self._render(system_prompt, user_prompt)
+        return prompt
+
+    def _pad_token_id(self):
+        """generate() needs one id, but some tokenizers list several end tokens."""
+        for value in (self.tokenizer.pad_token_id, self.tokenizer.eos_token_id):
+            if isinstance(value, (list, tuple)):
+                value = value[0] if value else None
+            if value is not None:
+                return int(value)
+        return None
+
+    def extract_json(self, system_prompt: str, user_prompt: str, max_tokens: int = 1200, **kwargs):
+        import torch
+
+        prompt = self._fit_prompt(system_prompt, user_prompt, MAX_SEQ_LENGTH - max_tokens)
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.hf_model.device)
-        with torch.no_grad():
-            out_ids = self.hf_model.generate(
-                **inputs,
-                max_new_tokens=max_tokens,
-                do_sample=False,
-                pad_token_id=self.tokenizer.eos_token_id,
-            )
+        try:
+            with torch.no_grad():
+                out_ids = self.hf_model.generate(
+                    **inputs,
+                    max_new_tokens=max_tokens,
+                    do_sample=False,
+                    pad_token_id=self._pad_token_id(),
+                )
+        except torch.cuda.OutOfMemoryError:
+            # One document falls back to the rule-based parser instead of ending the run
+            print("  Warning: GPU ran out of memory on this document, using the rule-based parser.", flush=True)
+            torch.cuda.empty_cache()
+            return None
         gen_ids = out_ids[0][inputs["input_ids"].shape[1] :]
         # Keep special tokens so parse_json_object() cleanly splits on <|content_text|> (M19)
         text = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
@@ -226,14 +271,14 @@ def main():
     with open(raw_path, "r", encoding="utf-8") as f:
         raw_payload = json.load(f)
 
-    expected_model = args.adapter_dir if args.adapter_dir else args.model
+    expected_model = model_label(args.model, args.adapter_dir)
     out_path = os.path.join(args.data_dir, "nepse_filing_features.json")
 
     cached_features = None
     cache_src = None
     if not args.no_cache:
         candidates = [args.cache_from] if args.cache_from else [args.drive_out, out_path]
-        cached_features, cache_src = load_incremental_cache(candidates, adapter_dir=args.adapter_dir)
+        cached_features, cache_src = load_incremental_cache(candidates, expected_model)
 
     pending_nrb, pending_anns = count_uncached_llm_targets(
         raw_payload,

@@ -35,7 +35,9 @@ function explain(result, invested) {
   const holds = invested === 0 ? "The model is fully in cash" : `The model is ${invested}% invested`;
   if (!(tg?.maLen > 0) || !Number.isFinite(tg.pctVsMA)) return `${start}${holds}.`;
   const where = `${Math.abs(tg.pctVsMA).toFixed(1)}% ${tg.pctVsMA >= 0 ? "above" : "below"} its ${tg.maLen}-day average`;
-  return tg.currentScale < 1 ? `${start}${holds}, because the index is ${where}.` : `${start}${holds}. The index is ${where}.`;
+  if (!(tg.currentScale < 1)) return `${start}${holds}. The index is ${where}.`;
+  return tg.pctVsMA < 0 ? `${start}${holds}, because the index is ${where}.`
+    : `${start}${holds}. The index is ${where}, but the rise is not confirmed yet.`;
 }
 
 function buildChanges({ result, ranked, topN, filings, held, goTo }) {

@@ -6,11 +6,12 @@
 // documented static-site fallback behavior.
 import { spawn } from "child_process";
 import { existsSync, mkdirSync, readFileSync, statSync } from "fs";
-import { join } from "path";
-import { DATA_DIR } from "./dataService.js";
+import { dirname, join } from "path";
+import { fileURLToPath } from "url";
+import { DATA_DIR, isRemoteSyncMode, syncRemoteData } from "./dataService.js";
 import { IPO_STATIC_DATA } from "../data/ipoDefaults.js";
 
-const SCRAPERS_DIR = join(DATA_DIR, "..", "scrapers");
+const SCRAPERS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "scrapers");
 const IPO_OUT = join(DATA_DIR, "ipo_data.json");
 const IPO_SCRAPER_FILE = join(SCRAPERS_DIR, "scrape_ipo.py");
 const IPO_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -47,7 +48,13 @@ function getStatus() {
     return { exists: false, hint: `Run scrape_ipo.py to generate ${IPO_OUT}` };
   }
   const stat = statSync(IPO_OUT);
-  const json = JSON.parse(readFileSync(IPO_OUT, "utf8"));
+  let json;
+  try {
+    json = JSON.parse(readFileSync(IPO_OUT, "utf8")) ?? {};
+  } catch (err) {
+    console.warn(`[ipo] ${IPO_OUT} is unreadable: ${err.message}`);
+    return { exists: true, unreadable: true, fileModified: stat.mtime.toISOString(), scrapeTime: null, count: 0 };
+  }
   return {
     exists: true,
     fileModified: stat.mtime.toISOString(),
@@ -56,7 +63,16 @@ function getStatus() {
   };
 }
 
-function runIpoScraper() {
+async function runIpoScraper() {
+  // Cloud Run has no scraper files or browser; the daily job publishes the list.
+  if (isRemoteSyncMode()) {
+    const res = await syncRemoteData({ onlyFiles: ["ipo_data.json"] });
+    if (res.status === "already_running") {
+      throw Object.assign(new Error("A data sync is already running, please wait."), { code: "ALREADY_RUNNING" });
+    }
+    if (!res.ok) throw new Error(`IPO sync failed: ${res.errors.map(e => e.error).join("; ") || res.status}`);
+    return refreshCache();
+  }
   return new Promise((resolve, reject) => {
     if (!existsSync(IPO_SCRAPER_FILE)) {
       return reject(new Error(`scrape_ipo.py not found at ${IPO_SCRAPER_FILE}`));

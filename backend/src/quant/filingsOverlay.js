@@ -11,6 +11,13 @@ function _isStale(dateStr, maxAgeDays, nowMs = Date.now()) {
   return (nowMs - parsed) > maxAgeDays * 86400000;
 }
 
+// True when a per-ticker filing record is recent enough to act on or display.
+function isFreshFilingRecord(rec, { maxAgeDays = 30, nowMs = Date.now() } = {}) {
+  if (!rec || typeof rec !== "object") return false;
+  // M10: Use only the record's own dates (never fall back to scrape date)
+  return !_isStale(rec.published_at || rec.date || rec.first_seen_at, maxAgeDays, nowMs);
+}
+
 function filingCatalystOverlay(tickers, filingFeatures, { maxAgeDays = 30, nowMs = Date.now() } = {}) {
   const nS = tickers?.length || 0;
   const adj = new Array(nS).fill(0);
@@ -22,11 +29,7 @@ function filingCatalystOverlay(tickers, filingFeatures, { maxAgeDays = 30, nowMs
   const table = filingFeatures.bySymbol || {};
   for (let i = 0; i < nS; i++) {
     const rec = table[tickers[i]];
-    if (!rec || typeof rec !== "object") continue;
-
-    // M10: Use only the record's own published_at / date / first_seen_at (never fall back to scrape date)
-    const recDate = rec.published_at || rec.date || rec.first_seen_at;
-    if (_isStale(recDate, maxAgeDays, nowMs)) continue;
+    if (!isFreshFilingRecord(rec, { maxAgeDays, nowMs })) continue;
 
     let score = Number.isFinite(rec.catalyst_score) ? rec.catalyst_score : 0;
     if (rec.lockin_expiry_warning) score = Math.min(score, -0.55);
@@ -80,4 +83,4 @@ function computeNrbMacroScale(filingFeatures, { maxAgeDays = 120, nowMs = Date.n
   };
 }
 
-export { filingCatalystOverlay, computeNrbMacroScale };
+export { isFreshFilingRecord, filingCatalystOverlay, computeNrbMacroScale };

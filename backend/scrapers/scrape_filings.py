@@ -135,7 +135,12 @@ def _extract_iso_date(text: str, max_date: "str | None" = None) -> "str | None":
             return None
         return iso_str
 
-    for m in re.finditer(r"\b(20\d{2}-\d{2}-\d{2})\b", norm):
+    # No \b after the day: Merolagani sends "2026-12-30T00:00:00" and "0T" has no word boundary
+    for m in re.finditer(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)", norm):
+        try:
+            datetime.strptime(m.group(1), "%Y-%m-%d")
+        except ValueError:
+            continue
         cand = _accept(m.group(1))
         if cand:
             return cand
@@ -320,6 +325,14 @@ def _extract_pdf_text(pdf_bytes: bytes, max_pages: int = MAX_PDF_PAGES) -> tuple
         return "", 0
 
 
+def recent_year_tags(now_dt: datetime) -> tuple:
+    """This year and last year, in both AD and Bikram Sambat, as they appear in NRB
+    titles and links. The BS year starts in mid-April."""
+    ad = now_dt.year
+    bs = ad + (57 if (now_dt.month, now_dt.day) >= (4, 14) else 56)
+    return str(ad), str(ad - 1), str(bs), str(bs - 1)
+
+
 def scrape_nrb_macro_documents(max_pdfs: int = MAX_NRB_PDFS) -> "tuple[list, bool]":
     """Discover and parse recent NRB Monetary Policy & Macroeconomic PDFs from
     both the NRB homepage and the Monetary Policy archive (including English PDFs
@@ -329,6 +342,7 @@ def scrape_nrb_macro_documents(max_pdfs: int = MAX_NRB_PDFS) -> "tuple[list, boo
     now_dt = datetime.now(NPT_TZ)
     now_npt = now_dt.isoformat()
     today_npt = now_dt.strftime("%Y-%m-%d")
+    recent_years = recent_year_tags(now_dt)
 
     candidates = []
     seen_urls = set()
@@ -356,7 +370,7 @@ def scrape_nrb_macro_documents(max_pdfs: int = MAX_NRB_PDFS) -> "tuple[list, boo
                     seen_urls.add(href)
                     is_eng = "english" in low_h or "english" in low_t or "macroeconomic report" in low_t
                     is_rev = "review" in low_h or "review" in low_t
-                    is_recent = any(y in low_h or y in low_t for y in ("2083", "2082", "2026", "2025"))
+                    is_recent = any(y in low_h or y in low_t for y in recent_years)
                     priority = (
                         (5 if is_recent else 0)
                         + (4 if is_eng else 0)
@@ -374,10 +388,11 @@ def scrape_nrb_macro_documents(max_pdfs: int = MAX_NRB_PDFS) -> "tuple[list, boo
     for _, title, href in candidates:
         if len(docs) >= max_pdfs:
             break
-        raw_base = os.path.basename(href.rstrip("/").split("?")[0])
-        url_hash = hashlib.md5(href.encode()).hexdigest()[:10]
-        fname = raw_base if raw_base.lower().endswith(".pdf") else f"nrb_{url_hash}.pdf"
+        # Named by link, not by file name: two reports can share a file name, and
+        # redirect links have none. The .url file remembers where a redirect led.
+        fname = f"nrb_{hashlib.md5(href.encode()).hexdigest()[:16]}.pdf"
         cache_path = os.path.join(PDF_CACHE_DIR, fname)
+        url_path = cache_path + ".url"
         pdf_bytes = None
         from_cache = False
         final_url = href
@@ -388,6 +403,9 @@ def scrape_nrb_macro_documents(max_pdfs: int = MAX_NRB_PDFS) -> "tuple[list, boo
             if _is_valid_pdf_bytes(cached):
                 pdf_bytes = cached
                 from_cache = True
+                if os.path.exists(url_path):
+                    with open(url_path, encoding="utf-8") as f:
+                        final_url = f.read().strip() or href
             else:
                 print(f"  Warning: Removing invalid cached non-PDF file {cache_path}")
                 os.remove(cache_path)
@@ -403,11 +421,6 @@ def scrape_nrb_macro_documents(max_pdfs: int = MAX_NRB_PDFS) -> "tuple[list, boo
                 if not _is_valid_pdf_bytes(candidate_bytes):
                     continue
                 pdf_bytes = candidate_bytes
-                # Prefer real PDF basename after redirect if available
-                redir_base = os.path.basename(final_url.rstrip("/").split("?")[0])
-                if redir_base.lower().endswith(".pdf"):
-                    fname = redir_base
-                    cache_path = os.path.join(PDF_CACHE_DIR, fname)
             except Exception as e:
                 print(f"  Warning: Could not download NRB PDF {href}: {e}")
                 continue
@@ -425,6 +438,8 @@ def scrape_nrb_macro_documents(max_pdfs: int = MAX_NRB_PDFS) -> "tuple[list, boo
         if not from_cache:
             with open(cache_path, "wb") as f:
                 f.write(pdf_bytes)
+            with open(url_path, "w", encoding="utf-8") as f:
+                f.write(final_url)
 
         published_at = _extract_iso_date(title, max_date=today_npt) or _extract_iso_date(final_url, max_date=today_npt)
         doc_id = hashlib.sha1(final_url.encode("utf-8")).hexdigest()[:16]
@@ -572,7 +587,7 @@ def main():
     print(f"\n  Saved: {RAW_OUT}")
     print(f"  Archived point-in-time snapshot: {hist_path}")
     print("=" * 60)
-    if not ann_ok or not nrb_ok:
+    if stale_sources:
         sys.exit(2)
 
 

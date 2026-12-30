@@ -6,6 +6,27 @@
 function corrGet(C, n, i, j) { return C[i * n + j]; }
 
 
+// Correlation of two return rows using only the days both have, for pairs where
+// one was not listed for the whole window. Means and variances come from the same
+// days as the covariance, otherwise the result can fall outside [-1, 1].
+function _overlapCorr(ri, rj, w, T) {
+  let n = 0, sw = 0, si = 0, sj = 0;
+  for (let t = 0; t < T; t++) {
+    if (!Number.isFinite(ri[t]) || !Number.isFinite(rj[t])) continue;
+    n++; sw += w[t]; si += w[t] * ri[t]; sj += w[t] * rj[t];
+  }
+  if (n < Math.min(10, T) || sw <= 0) return 0; // too few shared days to say anything
+  const mi = si / sw, mj = sj / sw;
+  let cij = 0, cii = 0, cjj = 0;
+  for (let t = 0; t < T; t++) {
+    if (!Number.isFinite(ri[t]) || !Number.isFinite(rj[t])) continue;
+    const a = ri[t] - mi, b = rj[t] - mj;
+    cij += w[t] * a * b; cii += w[t] * a * a; cjj += w[t] * b * b;
+  }
+  const denom = Math.sqrt(cii * cjj);
+  return denom > 1e-18 ? Math.max(-1, Math.min(1, cij / denom)) : 0;
+}
+
 function corrMatEWMA(rets, s, e, lambda=0.94, dates=null) {
   const n = rets.length;
   const T = Math.max(0, e - s);
@@ -76,8 +97,14 @@ function corrMatEWMA(rets, s, e, lambda=0.94, dates=null) {
         C[j * n + i] = 0;
         continue;
       }
-      let wsum = 0, cov = 0, overlap = 0;
       const ri = r[i], rj = r[j];
+      if (activeCount[i] < T || activeCount[j] < T) {
+        const val = _overlapCorr(ri, rj, w, T);
+        C[i * n + j] = val;
+        C[j * n + i] = val;
+        continue;
+      }
+      let wsum = 0, cov = 0, overlap = 0;
       const mi = mu[i], mj = mu[j];
       for (let t = 0; t < T; t++) {
         const xi = ri[t], xj = rj[t];

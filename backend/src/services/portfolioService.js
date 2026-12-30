@@ -1,4 +1,4 @@
-// The user's holdings (uploaded portfolio.csv override, or the bundled
+// One visitor's holdings (their own upload, or the local portfolio.csv
 // default) plus the three portfolio-facing calculations that used to live
 // inside React components: Optimal Holdings, Cash Allocator, and Bridge
 // Trades (Live Mirror). See quant/portfolioTools.js for the actual
@@ -7,29 +7,22 @@
 // missing from the CSV via the merolagani fallback before handing off to
 // the pure calculation.
 import { getCurrent } from "./pipelineService.js";
-import { loadDefaultPortfolio, parsePortfolioCSV } from "./dataService.js";
-import { fetchMerolaganiProfileCached } from "../data/externalFetch.js";
+import { loadDefaultPortfolio } from "./dataService.js";
+import { fetchMerolaganiProfileCached, isTickerSymbol } from "../data/externalFetch.js";
 import { buildOptimalHoldings, buildCashAllocation, buildBridgeTrades, resolvePortfolioHoldings } from "../quant/portfolioTools.js";
 import { build5YearProjection, buildEqualWeightProjection } from "../quant/projections.js";
 
-let _currentPortfolio = null; // null => fall back to backend/data/portfolio.csv
+const MAX_PRICE_LOOKUPS = 25;      // per request, for stocks missing from the price file
+const PRICE_LOOKUP_CONCURRENCY = 4;
 
-function getCurrentPortfolio() {
-  if (_currentPortfolio) return _currentPortfolio;
-  return loadDefaultPortfolio();
+// `visitor` is the state from visitorSession.js, or null. Nothing here is shared
+// between visitors.
+function portfolioOf(visitor) {
+  return visitor?.portfolio || loadDefaultPortfolio();
 }
 
-function setPortfolioFromCSV(csvText) {
-  const parsed = parsePortfolioCSV(csvText);
-  // Only replace the active portfolio if parsing actually yielded valid holdings
-  if (parsed.length > 0) {
-    _currentPortfolio = parsed;
-  }
-  return parsed;
-}
-
-function requirePipeline() {
-  const result = getCurrent();
+function requirePipeline(visitor) {
+  const result = getCurrent(visitor?.params);
   if (!result) {
     const err = new Error("Pipeline has not run yet — call POST /api/backtests first.");
     err.code = "NO_PIPELINE_RESULT";
@@ -38,9 +31,9 @@ function requirePipeline() {
   return result;
 }
 
-function getHoldings() {
-  const result = requirePipeline();
-  const portfolio = getCurrentPortfolio();
+function getHoldings(visitor) {
+  const result = requirePipeline(visitor);
+  const portfolio = portfolioOf(visitor);
   const resolved = resolvePortfolioHoldings(portfolio, result.tickers, result.lastPrices).map(e => {
     const signalRow = e.resolvedSymbol ? result.signalData.find(d => d.ticker === e.resolvedSymbol) : null;
     const value = e.price ? e.quantity * e.price : null;
@@ -71,9 +64,9 @@ function getHoldings() {
   };
 }
 
-async function getOptimalHoldings() {
-  const result = requirePipeline();
-  const portfolio = getCurrentPortfolio();
+async function getOptimalHoldings(visitor) {
+  const result = requirePipeline(visitor);
+  const portfolio = portfolioOf(visitor);
   const fallbackPrices = await resolveMissingPrices(portfolio, result.tickers, result.lastPrices);
   const holdings = buildOptimalHoldings({
     signalData: result.signalData, tickers: result.tickers, lastPrices: result.lastPrices,
@@ -91,8 +84,8 @@ async function getOptimalHoldings() {
   return { ...holdings, projection };
 }
 
-function getCashAllocation({ cash, topN = 10, riskMode = "balanced" }) {
-  const result = requirePipeline();
+function getCashAllocation(visitor, { cash, topN = 10, riskMode = "balanced" }) {
+  const result = requirePipeline(visitor);
   const allocation = buildCashAllocation({
     signalData: result.signalData, tickers: result.tickers, returns: result.returns,
     lastPrices: result.lastPrices, cash, topN, riskMode,
@@ -114,22 +107,27 @@ function getCashAllocation({ cash, topN = 10, riskMode = "balanced" }) {
 // refetch every ticker every time).
 async function resolveMissingPrices(userPortfolio, tickers, lastPrices) {
   const resolved = resolvePortfolioHoldings(userPortfolio, tickers, lastPrices);
-  const missing = resolved.filter(e => e.price === null);
+  const missing = resolved
+    .filter(e => e.price === null && isTickerSymbol(e.resolvedSymbol || e.symbol))
+    .slice(0, MAX_PRICE_LOOKUPS);
   const fallbackPrices = {};
-  await Promise.all(missing.map(async e => {
-    try {
-      const profile = await fetchMerolaganiProfileCached(e.resolvedSymbol || e.symbol);
-      if (profile?.price) fallbackPrices[e.symbol] = profile.price;
-    } catch {
-      // leave unresolved — buildBridgeTrades reports it via missingFromPrices
+  const worker = async () => {
+    for (let e = missing.shift(); e; e = missing.shift()) {
+      try {
+        const profile = await fetchMerolaganiProfileCached(e.resolvedSymbol || e.symbol);
+        if (profile?.price) fallbackPrices[e.symbol] = profile.price;
+      } catch {
+        // leave unresolved — buildBridgeTrades reports it via missingFromPrices
+      }
     }
-  }));
+  };
+  await Promise.all(Array.from({ length: PRICE_LOOKUP_CONCURRENCY }, worker));
   return fallbackPrices;
 }
 
-async function getBridgeTrades() {
-  const result = requirePipeline();
-  const portfolio = getCurrentPortfolio();
+async function getBridgeTrades(visitor) {
+  const result = requirePipeline(visitor);
+  const portfolio = portfolioOf(visitor);
   const fallbackPrices = await resolveMissingPrices(portfolio, result.tickers, result.lastPrices);
   return buildBridgeTrades({
     signalData: result.signalData, tickers: result.tickers, lastPrices: result.lastPrices,
@@ -138,6 +136,6 @@ async function getBridgeTrades() {
 }
 
 export {
-  getCurrentPortfolio, setPortfolioFromCSV, getHoldings,
+  portfolioOf, getHoldings,
   getOptimalHoldings, getCashAllocation, getBridgeTrades,
 };

@@ -96,72 +96,66 @@ function buildWeights(sig, sectors, volScales, nSectors, betas = null, regime = 
   return enforceJointCaps(rawW, sectors, nSectors, safeMaxPos, SECTOR_CAP);
 }
 
-// Conviction-budgeted Equal Risk Contribution (ERC / Risk Parity) weights over
-// the selected M stocks using Ledoit-Wolf constant-correlation shrinkage (delta=0.25)
-// on the EWMA correlation matrix. Uses fast multiplicative risk-budget updates
-// (Maillard/Spinu fixed-point; <0.05ms for M<=30) so correlated stock clusters
-// cannot silently dominate portfolio risk.
-function computeERCWeights(selectedIndices, corrFlat, nS, volScales, budgets, volFloor = 0.006, shrinkage = 0.25) {
-  const M = selectedIndices.length;
-  if (M === 0) return [];
-  if (M === 1) return [1.0];
+const VOL_FLOOR = 0.006;
 
+// How much pairwise correlations are shrunk toward zero. Less in risky markets,
+// when stocks really do fall together.
+function ercShrinkage(regime) {
+  return regime === "stress" || regime === "crisis" ? 0.15 : 0.25;
+}
+
+// M x M covariance of the selected stocks, off-diagonals shrunk toward zero:
+// (1 - shrinkage) * Sigma + shrinkage * diag(Sigma). Used both to size positions
+// and to report their risk shares, so the two always agree.
+function buildShrunkCov(selectedIndices, corrFlat, nS, volScales, shrinkage, volFloor = VOL_FLOOR) {
+  const M = selectedIndices.length;
   const sig = selectedIndices.map(i => Math.max(volFloor, volScales[i] || 0.02));
-  // Build shrunk M x M covariance matrix: (1 - delta) * Sigma + delta * diag(Sigma)
   const cov = new Float64Array(M * M);
   for (let a = 0; a < M; a++) {
-    const ia = selectedIndices[a];
     cov[a * M + a] = sig[a] * sig[a];
     for (let b = a + 1; b < M; b++) {
-      const ib = selectedIndices[b];
-      const rawRho = corrFlat[ia * nS + ib];
+      const rawRho = corrFlat[selectedIndices[a] * nS + selectedIndices[b]];
       const rho = Number.isFinite(rawRho) ? Math.max(-0.95, Math.min(0.95, rawRho)) : 0;
       const c = (1 - shrinkage) * rho * sig[a] * sig[b];
       cov[a * M + b] = c;
       cov[b * M + a] = c;
     }
   }
+  return cov;
+}
 
-  // Normalize risk budgets b_a > 0 summing to 1
+// Conviction-budgeted Equal Risk Contribution (risk parity) weights: stock a
+// contributes the share budgets[a] of portfolio variance, so a cluster of
+// correlated stocks cannot dominate. Solved by cyclical coordinate descent
+// (Griveau-Billion, Richard & Roncalli 2013), which converges for any positive
+// definite covariance, including strongly negative correlations.
+function computeERCWeights(selectedIndices, corrFlat, nS, volScales, budgets, volFloor = VOL_FLOOR, shrinkage = 0.25) {
+  const M = selectedIndices.length;
+  if (M === 0) return [];
+  if (M === 1) return [1.0];
+
+  const cov = buildShrunkCov(selectedIndices, corrFlat, nS, volScales, shrinkage, volFloor);
   const bSum = budgets.reduce((acc, x) => acc + Math.max(1e-6, x), 0) || 1;
   const bNorm = budgets.map(x => Math.max(1e-6, x) / bSum);
 
-  // Initialize with budget / vol
-  let w = sig.map((s, a) => bNorm[a] / s);
-  let wSum = w.reduce((acc, x) => acc + x, 0) || 1;
-  w = w.map(x => x / wSum);
-
-  // Multiplicative ERC fixed-point iteration with damping for guaranteed stability
-  for (let iter = 0; iter < 30; iter++) {
-    const Sw = new Float64Array(M);
-    let portVar = 0;
+  // Minimise 0.5 x'Cx - sum(b * ln x): each coordinate has a closed-form positive root.
+  const x = bNorm.map((b, a) => Math.sqrt(b) / Math.sqrt(cov[a * M + a]));
+  for (let iter = 0; iter < 200; iter++) {
+    let maxRel = 0;
     for (let a = 0; a < M; a++) {
-      let s = 0;
       const off = a * M;
-      for (let b = 0; b < M; b++) s += cov[off + b] * w[b];
-      Sw[a] = Math.max(1e-12, s);
-      portVar += w[a] * Sw[a];
+      let c = 0;
+      for (let b = 0; b < M; b++) if (b !== a) c += cov[off + b] * x[b];
+      const v = cov[off + a];
+      const next = (-c + Math.sqrt(c * c + 4 * v * bNorm[a])) / (2 * v);
+      maxRel = Math.max(maxRel, Math.abs(next - x[a]) / x[a]);
+      x[a] = next;
     }
-    if (portVar <= 1e-14) break;
-    const nextW = new Array(M);
-    let nSum = 0;
-    for (let a = 0; a < M; a++) {
-      // Target: w_a * (Sw)_a / portVar = bNorm[a]
-      const target = (bNorm[a] * portVar) / Sw[a];
-      const updated = Math.max(1e-8, 0.5 * w[a] + 0.5 * target);
-      nextW[a] = updated;
-      nSum += updated;
-    }
-    if (nSum <= 1e-12) break;
-    let maxDiff = 0;
-    for (let a = 0; a < M; a++) {
-      const nw = nextW[a] / nSum;
-      maxDiff = Math.max(maxDiff, Math.abs(nw - w[a]));
-      w[a] = nw;
-    }
-    if (maxDiff < 1e-6) break;
+    if (maxRel < 1e-8) break;
   }
-  return w;
+  const sum = x.reduce((acc, v) => acc + v, 0);
+  if (!Number.isFinite(sum) || sum <= 0) return bNorm; // only if the inputs were not finite
+  return x.map(v => v / sum);
 }
 
 // Concentrated Global Top-N allocator with Rank-Buffer Hysteresis & optional ERC covariance risk parity.
@@ -185,7 +179,7 @@ function buildTopNWeights(sig, sectors, volScales, nSectors, opts = {}) {
   } = opts;
 
   const nS = sig.length;
-  const volFloor = 0.006;
+  const volFloor = VOL_FLOOR;
   const safeMaxPos = Math.max(0.02, Math.min(1, Number.isFinite(maxPos) ? maxPos : 0.15));
   const safeSectorCap = Math.max(safeMaxPos, Math.min(1, Number.isFinite(sectorCap) ? sectorCap : 0.35));
 
@@ -256,7 +250,7 @@ function buildTopNWeights(sig, sectors, volScales, nSectors, opts = {}) {
       const betaAdj = (betas && isRisky) ? Math.max(0.6, betaVal > 1.2 ? betaVal * 1.4 : betaVal) : 1.0;
       return conv / betaAdj;
     });
-    const ercW = computeERCWeights(selIdx, corrFlat, nS, volScales, budgets, volFloor, isRisky ? 0.15 : 0.25);
+    const ercW = computeERCWeights(selIdx, corrFlat, nS, volScales, budgets, volFloor, ercShrinkage(regime));
     for (let k = 0; k < M; k++) rawW[selIdx[k]] = ercW[k];
   } else {
     selected.forEach(({ i }, pos) => {
@@ -273,4 +267,4 @@ function buildTopNWeights(sig, sectors, volScales, nSectors, opts = {}) {
   return enforceJointCaps(rawW, sectors, nSectors, safeMaxPos, safeSectorCap);
 }
 
-export { buildWeights, buildTopNWeights, computeERCWeights };
+export { buildWeights, buildTopNWeights, computeERCWeights, buildShrunkCov, ercShrinkage };

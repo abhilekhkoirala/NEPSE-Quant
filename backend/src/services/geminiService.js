@@ -13,8 +13,7 @@ import { loadNews } from "./newsService.js";
 
 const GEMINI_MODEL = "gemini-3.6-flash";
 
-function buildSystemContext() {
-  const result = getCurrent();
+function buildSystemContext(result = getCurrent()) {
   if (!result) {
     return "You are a NEPSE quantitative analyst for the NEPSEQuant engine. No backtest has been run yet in this session, so no quantitative metrics are available — let the user know a run is needed first.";
   }
@@ -105,26 +104,26 @@ function buildSystemContext() {
   ].filter(Boolean).join("\n");
 }
 
-async function ask(history) {
+async function ask(history, params = null) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     const err = new Error("GEMINI_API_KEY not set in server environment");
     err.code = "NO_API_KEY";
     throw err;
   }
-  const systemCtx = buildSystemContext();
+  const systemCtx = buildSystemContext(getCurrent(params));
   const contents = history.map(m => ({
     role: m.role === "assistant" ? "model" : "user",
     parts: [{ text: String(m.content) }],
   }));
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30_000);
   let response;
   try {
     response = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
       body: JSON.stringify({
         contents,
         systemInstruction: { parts: [{ text: systemCtx }] },

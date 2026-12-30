@@ -5,6 +5,10 @@
 // — moved here verbatim (see quant/*.js for the individual formulas), with
 // the result cached in memory so the various /api/* read-endpoints can
 // serve slices of it without recomputing.
+//
+// Two kinds of result are kept apart: the shared one always uses
+// DEFAULT_PARAMS on the latest data and is what every visitor sees; a run with
+// custom parameters is only returned to the visitor who asked for it.
 import { corrMatEWMA } from "../quant/correlation.js";
 import {
   zscore, activeMaskAt, applyFilterMultipliers,
@@ -16,13 +20,22 @@ import { rollingRegime, buildRegimeMap, regimeScale, computeTrendGate, computeHo
 import { walkForward } from "../quant/backtest.js";
 import { buildTopNWeights } from "../quant/portfolioWeights.js";
 import { applyNewsSentimentOverlay, computeNewsSentimentRegimeScale } from "../quant/newsSentiment.js";
-import { filingCatalystOverlay, computeNrbMacroScale } from "../quant/filingsOverlay.js";
-import { loadFundamentals, loadFilingFeatures } from "./dataService.js";
+import { filingCatalystOverlay, computeNrbMacroScale, isFreshFilingRecord } from "../quant/filingsOverlay.js";
+import { loadFundamentals, loadFilingFeatures, loadRaw, getDataVersion } from "./dataService.js";
+import { loadNews } from "./newsService.js";
 import { EWMA_LAMBDA, DEFAULT_PARAMS } from "../config/constants.js";
 
-let _current = null; // the last computed pipeline result (in-memory cache)
+let _current = null;          // shared result: DEFAULT_PARAMS on the latest data
 let _runCounter = 0;
+const _customRuns = new Map(); // params key -> result, oldest first
+const MAX_CUSTOM_RUNS = 8;
+const MAX_WAITING_RUNS = 12;
 
+let _queue = Promise.resolve(); // one heavy computation at a time
+let _waiting = 0;
+const _inFlight = new Map();    // identical requests share one computation
+
+// Computes one result. Pure with respect to the shared caches above.
 async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
   const p = { ...DEFAULT_PARAMS, ...params };
   const raw = rawData;
@@ -68,6 +81,8 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
 
   const rawBlended = lowVolFinal.map((lv, i) => lv * wLV + near52wFinal[i] * w52 + sectorMomFinal[i] * wSM + topoSig[i] * wTopo);
   const blendedFinal = zscore(rawBlended, liquidFinal);
+  // Plain z-scores, for rules that must not move when the blend weights adapt.
+  const factorZ = rawBlended.map((_, i) => ({ near52w: +near52wFinal[i].toFixed(3), lowVol: +lowVolFinal[i].toFixed(3) }));
   // Per-stock contribution of each factor to the blend above, for display only.
   const factorParts = rawBlended.map((_, i) => ({
     near52w: +(near52wFinal[i] * w52).toFixed(3),
@@ -76,12 +91,17 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
     topo: +(topoSig[i] * wTopo).toFixed(3),
   }));
 
+  // Freshness is measured from the last price date, not the server clock, so the
+  // website and the daily paper-ledger job score the same data the same way.
+  const lastDateMs = Date.parse(raw.dates?.[raw.dates.length - 1] || "");
+  const nowMs = Number.isFinite(lastDateMs) ? lastDateMs + 86400000 - 1 : Date.now();
+
   // Apply live news sentiment + live-only fundamentals + live-only Inkling-2 filing catalysts (zero historical lookahead)
-  const rawOverlaid = applyNewsSentimentOverlay(blendedFinal, raw.tickers, newsItems);
+  const rawOverlaid = applyNewsSentimentOverlay(blendedFinal, raw.tickers, newsItems, { nowMs });
   const fundamentals = loadFundamentals();
   const filingFeatures = loadFilingFeatures();
   const fundAdj = fundamentalQualityOverlay(raw.tickers, fundamentals);
-  const catalystAdj = filingCatalystOverlay(raw.tickers, filingFeatures);
+  const catalystAdj = filingCatalystOverlay(raw.tickers, filingFeatures, { nowMs });
   const withOverlays = rawOverlaid.map((s, i) => s + fundAdj[i] * 0.35 + catalystAdj[i] * 0.30);
   const overlaidSignal = zscore(withOverlays, liquidFinal);
 
@@ -148,8 +168,8 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
     bearFloor: p.bearFloor,
   });
 
-  const newsSentiment = computeNewsSentimentRegimeScale(newsItems);
-  const nrbMacro = computeNrbMacroScale(filingFeatures);
+  const newsSentiment = computeNewsSentimentRegimeScale(newsItems, { nowMs });
+  const nrbMacro = computeNrbMacroScale(filingFeatures, { nowMs });
   const combinedScale = Math.max(0, Math.min(1.0, rscale * liveTrendGate.currentScale * newsSentiment.scale * nrbMacro.scale));
   const weights = rawWfinal.map(x => x * combinedScale);
 
@@ -170,7 +190,7 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
   const signalData = raw.tickers
     .map((t, i) => {
       const f = fundTable[t];
-      const cat = filingTable[t];
+      const cat = isFreshFilingRecord(filingTable[t], { nowMs }) ? filingTable[t] : null;
       return {
         ticker: t,
         signal: +filteredFinal[i].toFixed(5),
@@ -180,6 +200,8 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
         sector: raw.sectorNames[raw.sectors[i]] ?? "Other",
         sparkline60: sparkline60ByTicker[t],
         factors: factorParts[i],
+        factorZ: factorZ[i],
+        liquid: Boolean(liquidFinal[i]),
         overlays: {
           news: +((rawOverlaid[i] - blendedFinal[i])).toFixed(3),
           fundamentals: +(fundAdj[i] * 0.35).toFixed(3),
@@ -205,11 +227,8 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
         } : null,
       };
     })
-    .sort((a, b) => b.signal - a.signal);
-
-  const prevSignals = _current
-    ? Object.fromEntries(_current.signalData.map(d => [d.ticker, d.signal]))
-    : {};
+    // Illiquid stocks score a neutral 0, which would otherwise rank them above real, tradeable names.
+    .sort((a, b) => (Number(b.liquid) - Number(a.liquid)) || (b.signal - a.signal));
 
   const homoData = computeHomology(Cfinal);
 
@@ -219,7 +238,7 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
   const benchmarkLabel = raw.benchmarkReturns ? "NEPSE Index" : "Equal-Weight";
 
   _runCounter += 1;
-  _current = {
+  return {
     id: _runCounter,
     params: p,
     tickers: raw.tickers,
@@ -259,15 +278,96 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
     signalData,
     lastRegime,
     newsSentiment,
-    prevSignals,
+    prevSignals: {},
     terrain: { points: terrainPoints, density: { grid: Array.from(grid), max, cols: 22, rows: 14 } },
     computedAt: new Date().toISOString(),
   };
+}
+
+const _signalMap = result => Object.fromEntries(result.signalData.map(d => [d.ticker, d.signal]));
+const _lastDate = result => result.dates?.[result.dates.length - 1] || "";
+
+function _paramsKey(params) {
+  const p = { ...DEFAULT_PARAMS, ...params };
+  return Object.keys(DEFAULT_PARAMS).map(k => `${k}=${p[k]}`).join("&");
+}
+const _DEFAULT_KEY = _paramsKey(DEFAULT_PARAMS);
+
+function _enqueue(key, job) {
+  const running = _inFlight.get(key);
+  if (running) return running;
+  if (_waiting >= MAX_WAITING_RUNS) {
+    return Promise.reject(Object.assign(new Error("Too many calculations are waiting, please try again in a minute."), { code: "BUSY" }));
+  }
+  _waiting += 1;
+  const p = _queue.then(job).finally(() => {
+    _waiting -= 1;
+    _inFlight.delete(key);
+  });
+  _inFlight.set(key, p);
+  _queue = p.catch(() => {});
+  return p;
+}
+
+// Computes (or reuses) the shared result on the latest data. `prevSignals` holds
+// the scores from the previous trading day, so recomputing the same day's data
+// does not reset every change to zero.
+async function refreshDefault() {
+  const version = getDataVersion();
+  if (_current && _current.dataVersion === version) return _current;
+  await _enqueue(`default@${version}`, async () => {
+    if (_current && _current.dataVersion === getDataVersion()) return;
+    const raw = loadRaw();
+    if (!raw) return;
+    const startedAt = getDataVersion();
+    const result = await runPipeline(raw, DEFAULT_PARAMS, loadNews().items || []);
+    result.dataVersion = startedAt;
+    if (_current) {
+      result.prevSignals = _lastDate(result) > _lastDate(_current) ? _signalMap(_current) : _current.prevSignals;
+    }
+    _current = result;
+  });
+  // Files changed while this was computing: go round once more on the new data.
+  if (_current && _current.dataVersion !== getDataVersion()) return refreshDefault();
   return _current;
 }
 
-function getCurrent() {
+// Result for one visitor's parameters. Changes are shown against the shared result.
+async function getOrRunCustom(params) {
+  const key = _paramsKey(params);
+  const base = await refreshDefault();
+  if (key === _DEFAULT_KEY || !base) return base;
+  const version = getDataVersion();
+  const cached = _customRuns.get(key);
+  if (cached?.dataVersion === version) return cached;
+  return _enqueue(`${key}@${version}`, async () => {
+    const result = await runPipeline(loadRaw(), params, loadNews().items || []);
+    result.dataVersion = version;
+    result.prevSignals = _signalMap(_current);
+    _customRuns.delete(key);
+    _customRuns.set(key, result);
+    while (_customRuns.size > MAX_CUSTOM_RUNS) _customRuns.delete(_customRuns.keys().next().value);
+    return result;
+  });
+}
+
+// Called after new data lands: updates the shared result, then the custom runs
+// that visitors still have open.
+async function refreshAll() {
+  const base = await refreshDefault();
+  for (const old of [..._customRuns.values()]) {
+    if (old.dataVersion !== getDataVersion()) await getOrRunCustom(old.params);
+  }
+  return base;
+}
+
+// The visitor's own run while it is cached, otherwise the shared result.
+function getCurrent(params = null) {
+  if (params) {
+    const own = _customRuns.get(_paramsKey(params));
+    if (own) return own;
+  }
   return _current;
 }
 
-export { runPipeline, getCurrent };
+export { runPipeline, refreshDefault, refreshAll, getOrRunCustom, getCurrent };

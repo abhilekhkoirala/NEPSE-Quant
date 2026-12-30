@@ -5,10 +5,8 @@
 // layer. For now it's the same setInterval-based check the original app
 // used, moved verbatim, just calling back into dataService.runScraper().
 import { runScraper, loadRaw, runFundamentalsScraper, shouldRefreshFundamentals, runFilingsRefresh } from "../services/dataService.js";
-import { runPipeline, getCurrent } from "../services/pipelineService.js";
-import { loadNews } from "../services/newsService.js";
+import { refreshAll } from "../services/pipelineService.js";
 import { runIpoScraper } from "../services/ipoService.js";
-import { DEFAULT_PARAMS } from "../config/constants.js";
 
 // NEPSE market closes at 3:00 PM NPT (UTC+5:45). Scrapes at 4:00 PM NPT to
 // ensure data is published. Checked every minute across a 15-minute window
@@ -24,7 +22,7 @@ function shouldScrapeNow(now = new Date()) {
   const dayOfWeek = nepalDate.getUTCDay();
   const dateStr = nepalDate.toISOString().slice(0, 10);
 
-  const isNepseWeekday = dayOfWeek >= 0 && dayOfWeek <= 4; // Sun–Thu
+  const isNepseWeekday = dayOfWeek >= 1 && dayOfWeek <= 5; // Mon–Fri since April 2026
   const isTargetWindow = nepalHour === 16 && nepalMin < 15;
   const notYetRunToday = lastScheduledScrape !== dateStr;
 
@@ -58,9 +56,7 @@ async function runDailyRefreshCycle(dateStr) {
   // Automatically re-run the quant pipeline on the freshly scraped prices, filings & news
   const raw = loadRaw();
   if (raw) {
-    const activeParams = getCurrent()?.params || DEFAULT_PARAMS;
-    const news = loadNews();
-    await runPipeline(raw, activeParams, news.items || []);
+    await refreshAll();
     console.log("[scheduler] Pipeline automatically recomputed on fresh data.");
   }
 
@@ -86,7 +82,7 @@ function startScheduler() {
         });
     }
   }, 60 * 1000);
-  console.log("[scheduler] Auto-scrape + auto-recompute active — runs daily at 4:00 PM NPT (Sun–Thu)");
+  console.log("[scheduler] Auto-scrape + auto-recompute active — runs daily at 4:00 PM NPT (Mon–Fri)");
 }
 
 function getLastScheduledScrape() { return lastScheduledScrape; }

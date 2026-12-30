@@ -18,7 +18,7 @@ This folder implements **Brain 2 (Unstructured Document & Event Intelligence)** 
 | `generate_gold_sft.py` | Optional Gemini (`gemini-helium`) teacher with native PDF reading, 100% excerpt grounding checks, isolated `--dry-run` (`.dry_run.jsonl`), and `.bak` backup guard | Local CPU + `GEMINI_API_KEY` |
 | `train_sft_colab.py` | Unsloth `FastModel` 4-bit NF4 QLoRA SFT trainer (`UNSLOTH_NF4_HYBRID_EXPERTS_ONLY=1`, reply-header unmasking, full-dataset mask verification, `--resume-from-checkpoint`, isolated `-dry-run/` output, peak VRAM 90% guard, live JSON generation check) | Colab `--gpu A100` / `--gpu H100` |
 | `train_grpo_colab.py` | Experimental calculator-graded GRPO trainer (`trl.GRPOTrainer`) with isolated `-dry-run/` output (off by default; only run if SFT beats deterministic parsing on held-out filings) | Colab `--gpu A100` (80 GB) / `--gpu H100` |
-| `colab_run_daily_inference.py` | Incremental daily Inkling-2-Mini extraction using `sft-adapter/final` (`UNSLOTH_NF4_HYBRID_EXPERTS_ONLY=1`, auto-caches unchanged filings from `--drive-out`, invalidates on retrained adapter weights, skips GPU model load on 100% cache hit, optional `--max-announcements` / `--no-cache`) + Drive sync | Colab `--gpu L4` (`~17.6 GB` VRAM; ~2–3 min incremental) |
+| `colab_run_daily_inference.py` | Incremental daily Inkling-2-Mini extraction using `sft-adapter/final` (`UNSLOTH_NF4_HYBRID_EXPERTS_ONLY=1`, auto-caches unchanged filings from `--drive-out`, keyed by a hash of the adapter so retrained weights are never served old extractions, skips GPU model load on 100% cache hit, optional `--max-announcements` / `--no-cache`) + Drive sync | Colab `--gpu L4` (`~17.6 GB` VRAM; ~2–3 min incremental) |
 
 ---
 
@@ -69,7 +69,7 @@ python3 backend/ml/train_sft_colab.py \
 Use `--resume-from-checkpoint latest` if a Colab session disconnects mid-run.
 
 ### 5. Daily Incremental Inference (`L4` 24 GB — requires >= 18 GB VRAM; T4 15 GB will OOM)
-Uses the SFT adapter by default (`sft-adapter/final`; verified cold run on Colab L4 at **17.56 / 22.0 GB** peak VRAM with 100% valid JSON on 40/40 filings). Subsequent runs automatically reuse unchanged NRB PDFs and announcements from `--drive-out` (skipping GPU weight loading entirely on 100% cache hits, and auto-invalidating whenever `sft-adapter/final` weights are retrained):
+Uses the SFT adapter by default (`sft-adapter/final`; verified cold run on Colab L4 at **17.56 / 22.0 GB** peak VRAM with 100% valid JSON on 40/40 filings). Subsequent runs automatically reuse unchanged NRB PDFs and announcements from `--drive-out` (skipping GPU weight loading entirely on 100% cache hits, and re-extracting whenever the contents of `sft-adapter/final` change, wherever the folder lives):
 ```bash
 python3 backend/ml/colab_run_daily_inference.py \
   --data-dir backend/data \
@@ -79,7 +79,7 @@ python3 backend/ml/colab_run_daily_inference.py \
 Pass `--no-cache` to force a full re-extraction or `--max-announcements N` to cap the newest N ticker-tagged notices sent to Inkling-2.
 
 ### 6. Hands-Free Automated Daily Brain 2 (Modal Serverless L4 — Option B)
-To run your exact trained `sft-adapter/final` automatically every **Sun–Thu at 4:05 PM NPT** (5 minutes before the GitHub Actions price & paper-ledger workflow) and push `nepse_filing_features.json` straight to `origin/data-snapshot` (~2–3 min/day with incremental caching ≈ **\$0.90/month** out of Modal's \$30/month free credits):
+To run your exact trained `sft-adapter/final` automatically every **Mon–Fri at 3:50 PM NPT** (20 minutes before the GitHub Actions price & paper-ledger workflow) and push `nepse_filing_features.json` straight to `origin/data-snapshot` (~2–3 min/day with incremental caching ≈ **\$0.90/month** out of Modal's \$30/month free credits):
 ```bash
 pip install modal && modal setup
 modal secret create nepse-quant-github GITHUB_TOKEN=<your_fine_grained_repo_token>

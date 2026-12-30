@@ -1,15 +1,13 @@
 // Serves structured NEPSE corporate filings & NRB macro features extracted
 // by Inkling-2 (or deterministic offline parser), plus on-demand refresh.
 import { Router } from "express";
-import { asyncRoute } from "./_utils.js";
+import { asyncRoute, sendError } from "./_utils.js";
 import {
   loadFilingFeatures,
   runFilingsRefresh,
   isFilingsScraperRunning,
-  loadRaw,
 } from "../services/dataService.js";
-import { loadNews } from "../services/newsService.js";
-import { getCurrent, runPipeline } from "../services/pipelineService.js";
+import { getCurrent, refreshAll } from "../services/pipelineService.js";
 
 const router = Router();
 
@@ -55,15 +53,13 @@ router.post("/refresh", asyncRoute(async (req, res) => {
     });
   }
   const status = await runFilingsRefresh();
+  if (status === "error") {
+    return sendError(res, 502, "REFRESH_FAILED", "Could not refresh filings. The previous data is still shown.");
+  }
   const features = loadFilingFeatures();
 
   // Recompute live pipeline so signals & NRB macro stance reflect the fresh extraction
-  const cur = getCurrent();
-  const raw = loadRaw();
-  if (cur && raw) {
-    const news = loadNews();
-    await runPipeline(raw, cur.params, news.items || []);
-  }
+  if (getCurrent()) await refreshAll();
 
   res.json({
     status,

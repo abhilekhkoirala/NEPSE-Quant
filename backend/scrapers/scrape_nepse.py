@@ -24,6 +24,7 @@ import sys
 import re
 import csv
 import json
+import os
 from datetime import datetime, timedelta
 
 try:
@@ -37,6 +38,10 @@ MIN_TRADING_DAYS  = 400    # Must have at least this many days of raw data
 MIN_COVERAGE_PCT  = 0.45   # Must have traded on ≥45% of available calendar days
 MAX_STOCKS        = 300    # Cap at 300 most liquid stocks to keep CSV manageable
 MAX_STALE_DAYS    = 45     # Exclude stocks whose last trade is older than this many calendar days
+# A scrape below these limits is treated as an outage and the previous files are
+# kept. Same limits as backend/src/data/validate.js.
+MIN_UNIVERSE      = 150
+MAX_UNIVERSE_DROP = 0.20
 # ───────────────────────────────────────────────────────────────────────────
 
 # ── News scraping settings ─────────────────────────────────────────────────
@@ -207,7 +212,23 @@ def _get_session() -> requests.Session:
     return sess
 
 
-def scrape_ticker_ohlcv(symbol: str) -> "tuple[pd.Series, pd.Series]":
+def session_dates(timestamps) -> pd.DatetimeIndex:
+    """Trading day of each chart timestamp.
+
+    Merolagani stamps a session at 20:45 UTC of that same day (the 15:00 Nepal
+    close with the +5:45 offset added instead of subtracted), so the UTC calendar
+    date is the session date. Converting to Nepal time lands on the next day.
+    """
+    return pd.to_datetime(timestamps, unit="s", utc=True).normalize().tz_localize(None)
+
+
+def has_late_dates(index, lookback: int = 60) -> bool:
+    """NEPSE never trades on Saturday, so several recent Saturdays mean the chart
+    timestamps changed meaning and every date is off by one."""
+    return int(sum(1 for d in index[-lookback:] if d.dayofweek == 5)) >= 3
+
+
+def scrape_ticker_ohlcv(symbol: str, attempts: int = 2) -> "tuple[pd.Series, pd.Series]":
     """
     Fetches daily closing prices AND daily NPR turnover (close * volume) from
     Merolagani chart API in a single request.
@@ -215,11 +236,17 @@ def scrape_ticker_ohlcv(symbol: str) -> "tuple[pd.Series, pd.Series]":
     """
     url = API_URL.format(symbol=symbol)
 
-    try:
-        resp = _get_session().get(url, timeout=20)
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception:
+    data = None
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = _get_session().get(url, timeout=20)
+            resp.raise_for_status()
+            data = resp.json()
+            break
+        except Exception:
+            if attempt < attempts:
+                time.sleep(1.5 * attempt)
+    if not isinstance(data, dict):
         empty = pd.Series(dtype=float, name=symbol)
         return empty, empty
 
@@ -231,12 +258,7 @@ def scrape_ticker_ohlcv(symbol: str) -> "tuple[pd.Series, pd.Series]":
         empty = pd.Series(dtype=float, name=symbol)
         return empty, empty
 
-    dates = (
-        pd.to_datetime(timestamps, unit="s", utc=True)
-        .tz_convert("Asia/Kathmandu")
-        .normalize()
-        .tz_localize(None)
-    )
+    dates = session_dates(timestamps)
     close_s = pd.Series(closes, index=dates, name=symbol, dtype=float)
     close_s = close_s[~close_s.index.duplicated(keep="last")].sort_index()
 
@@ -441,6 +463,43 @@ def drop_holiday_rows(df: pd.DataFrame, min_moved_ratio: float = 0.10) -> pd.Dat
     return df.loc[keep]
 
 
+def previous_tickers(path: str = "nepse_prices.csv") -> list:
+    """Ticker columns of the last good price file ([] when there is none)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [h.strip() for h in f.readline().rstrip("\r\n").split(",")[1:] if h.strip()]
+    except OSError:
+        return []
+
+
+def find_scrape_problems(prices: pd.DataFrame, index_series: pd.Series, prev_tickers: list) -> list:
+    """Reasons this scrape must not replace the previous files ([] when it is good)."""
+    problems = []
+    n = len(prices.columns)
+    if n < MIN_UNIVERSE:
+        problems.append(f"only {n} stocks scraped (need {MIN_UNIVERSE})")
+    if prev_tickers and n < len(prev_tickers) * (1 - MAX_UNIVERSE_DROP):
+        problems.append(f"{n} stocks scraped, down from {len(prev_tickers)} in the previous file")
+    if has_late_dates(prices.index):
+        problems.append("recent price dates fall on Saturdays, so the dates are off by one")
+    if index_series.empty:
+        problems.append("the NEPSE index could not be fetched")
+    elif len(prices) and index_series.index[-1] != prices.index[-1]:
+        problems.append(
+            f"the NEPSE index ends {index_series.index[-1].date()} but prices end {prices.index[-1].date()}"
+        )
+    return problems
+
+
+def write_together(files: "dict[str, str]") -> None:
+    """Write every file to a temporary name first, then swap them all in."""
+    for path, text in files.items():
+        with open(path + ".tmp", "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+    for path in files:
+        os.replace(path + ".tmp", path)
+
+
 def main():
     print("=" * 60)
     print("  NEPSE Full-Universe Scraper — Merolagani Chart API")
@@ -510,30 +569,32 @@ def main():
 
     turn_df = pd.concat(all_turns, axis=1, sort=True).sort_index().reindex(df.index).fillna(0.0)
 
-    # Step 4: Save prices & turnover CSVs
-    prices_path = "nepse_prices.csv"
+    # Step 4: Fetch the true NEPSE index benchmark
+    nepse_idx, _ = scrape_ticker_ohlcv("NEPSE", attempts=4)
+
+    # Step 5: Refuse a partial scrape. Missing stocks would look like delistings to
+    # the paper ledger, and an index that lags the prices would record 0% returns.
+    problems = find_scrape_problems(df, nepse_idx, previous_tickers())
+    if problems:
+        print("\n  ERROR: incomplete scrape, keeping the previous files untouched:")
+        for p in problems:
+            print(f"    - {p}")
+        sys.exit(1)
+
+    # Step 6: Save the four market files together
+    prices_path, turnover_path = "nepse_prices.csv", "nepse_turnover.csv"
+    sectors_path, index_path = "nepse_sectors.csv", "nepse_index.csv"
     df.index.name = "Date"
-    df.to_csv(prices_path)
-
-    turnover_path = "nepse_turnover.csv"
     turn_df.index.name = "Date"
-    turn_df.to_csv(turnover_path)
-
-    # Step 5: Save sector mapping CSV
-    sectors_path = "nepse_sectors.csv"
+    idx_df = nepse_idx.rename("NEPSE").to_frame()
+    idx_df.index.name = "Date"
     sector_df = pd.DataFrame(liquid_meta)[["symbol", "name", "sector"]]
-    sector_df.to_csv(sectors_path, index=False)
-
-    # Step 6: Fetch & save true NEPSE Index benchmark separately
-    index_path = "nepse_index.csv"
-    nepse_idx, _ = scrape_ticker_ohlcv("NEPSE")
-    if not nepse_idx.empty:
-        idx_df = nepse_idx.rename("NEPSE").to_frame()
-        idx_df.index.name = "Date"
-        idx_df.to_csv(index_path)
-        print(f"  Saved: {index_path}  ({len(idx_df)} index trading days)")
-    else:
-        print("  ⚠  Could not fetch NEPSE index series — nepse_index.csv not updated.")
+    write_together({
+        prices_path: df.to_csv(),
+        turnover_path: turn_df.to_csv(),
+        sectors_path: sector_df.to_csv(index=False),
+        index_path: idx_df.to_csv(),
+    })
 
     print("\n" + "=" * 60)
     print(f"  Done!")
@@ -545,12 +606,17 @@ def main():
     print(f"\n  Saved: {prices_path}")
     print(f"  Saved: {turnover_path}")
     print(f"  Saved: {sectors_path}")
+    print(f"  Saved: {index_path}  ({len(idx_df)} index trading days)")
 
     # Step 7: Scrape and save news
     print("\n" + "=" * 60)
     print("  Scraping NEPSE market news…")
     all_symbols = [c["symbol"] for c in liquid_meta]
     news = scrape_news(all_symbols)
+    if not news:
+        print(f"  No news scraped, keeping the previous {NEWS_OUTPUT_FILE}")
+        print("=" * 60)
+        return
     news_meta = {
         "scraped_at": datetime.now().isoformat(),
         "item_count": len(news),

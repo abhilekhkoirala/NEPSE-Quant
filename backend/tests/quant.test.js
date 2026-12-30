@@ -13,7 +13,7 @@ import { scoreIPO } from "../src/quant/ipoScoring.js";
 import { buildBridgeTrades } from "../src/quant/portfolioTools.js";
 import { parseCSVData, parseIndexCSV, parseTurnoverCSV, generateData } from "../src/data/csv.js";
 import { runPipeline } from "../src/services/pipelineService.js";
-import { setPortfolioFromCSV, getCurrentPortfolio } from "../src/services/portfolioService.js";
+import { parsePortfolioCSV } from "../src/services/dataService.js";
 import { buildSystemContext } from "../src/services/geminiService.js";
 import { shouldScrapeNow } from "../src/workers/scheduler.js";
 import { filingCatalystOverlay, computeNrbMacroScale } from "../src/quant/filingsOverlay.js";
@@ -139,7 +139,7 @@ test("pipelineService preserves combinedScale and zero-lookahead isolation of li
     assert.ok(totalWeight < 0.25, `crisis regime must scale down live weights (got ${totalWeight})`);
   }
   // Gemini system context should include actual top signals and Trend Gate state
-  const ctx = buildSystemContext();
+  const ctx = buildSystemContext(res);
   assert.ok(ctx.includes("Top 15 Quant Signals"), "Gemini context must include per-ticker quant signals");
   assert.ok(ctx.includes("Dual-Momentum Trend Gate"), "Gemini context must include Trend Gate state");
   assert.ok(ctx.includes(res.signalData[0].ticker), "Gemini context must include top-ranked ticker");
@@ -248,14 +248,6 @@ test("scoreIPO strips HTML tags from NepseAlpha status", () => {
   assert.equal(openHtml.statScore, 20);
 });
 
-test("setPortfolioFromCSV does not wipe prior valid portfolio on bad CSV", () => {
-  const good = setPortfolioFromCSV("Scrip,Current Balance\nNABIL,100\nNICA,50\n");
-  assert.equal(good.length, 2);
-  const bad = setPortfolioFromCSV("BadCol1,BadCol2\nfoo,bar\n");
-  assert.equal(bad.length, 0);
-  assert.equal(getCurrentPortfolio().length, 2, "invalid upload must preserve prior valid portfolio");
-});
-
 test("buildBridgeTrades uses consistent non-negative units for SELL trades", () => {
   const out = buildBridgeTrades({
     signalData: [{ ticker: "NABIL", weight: 0.2, signal: 1.0, sector: "Commercial Bank" }],
@@ -275,9 +267,11 @@ test("buildBridgeTrades uses consistent non-negative units for SELL trades", () 
 });
 
 test("scheduler shouldScrapeNow uses drift-safe 15-minute window at 4 PM NPT", () => {
-  assert.equal(shouldScrapeNow(new Date("2026-12-20T10:22:00Z")), true);
-  assert.equal(shouldScrapeNow(new Date("2026-12-25T10:20:00Z")), false);
-  assert.equal(shouldScrapeNow(new Date("2026-12-20T10:35:00Z")), false);
+  assert.equal(shouldScrapeNow(new Date("2026-12-21T10:22:00Z")), true, "Monday");
+  assert.equal(shouldScrapeNow(new Date("2026-12-25T10:20:00Z")), true, "Friday is a trading day since April 2026");
+  assert.equal(shouldScrapeNow(new Date("2026-12-26T10:20:00Z")), false, "Saturday");
+  assert.equal(shouldScrapeNow(new Date("2026-12-27T10:20:00Z")), false, "Sunday");
+  assert.equal(shouldScrapeNow(new Date("2026-12-21T10:35:00Z")), false);
 });
 
 import { getCgtRates } from "../src/config/constants.js";
@@ -317,7 +311,7 @@ test("C9 dated NEPSE CGT rates, WACC CSV upload parsing, and sell tax handling",
   assert.deepEqual(getCgtRates("2026-10-01", "institutional"), { shortTerm: 0.10, longTerm: 0.10 });
 
   // Portfolio CSV upload parses optional WACC and Holding Days columns (C9)
-  const uploaded = setPortfolioFromCSV("Scrip,Current Balance,WACC,Holding Days\nNABIL,100,400,400\nNICA,50,300,120\n");
+  const uploaded = parsePortfolioCSV("Scrip,Current Balance,WACC,Holding Days\nNABIL,100,400,400\nNICA,50,300,120\n");
   assert.equal(uploaded[0].wacc, 400);
   assert.equal(uploaded[0].holdingDays, 400);
   assert.equal(uploaded[1].wacc, 300);
@@ -386,7 +380,7 @@ test("S2 comma-formatted portfolio CSV numbers (WACC, quantity, holding days) pa
     'NABIL,"1,000","1,200.50","1,400"',
     'NICA,"100","1,200.50","400"',
   ].join("\n");
-  const parsed = setPortfolioFromCSV(csv);
+  const parsed = parsePortfolioCSV(csv);
   assert.equal(parsed[0].quantity, 1000);
   assert.equal(parsed[0].wacc, 1200.5);
   assert.equal(parsed[0].holdingDays, 1400);
@@ -529,7 +523,10 @@ test("buildMarketHistory lines up dates, levels and the regime in force", async 
   assert.equal(last.level, 2500);
   assert.ok(Math.abs(out.points[48].level - 2500 * Math.exp(-0.01)) < 0.01);
   assert.equal(out.points.find(p => p.date === "d70").regime, "stress");
-  assert.equal(out.currentRegimeSince, "d80");
+  assert.equal(out.points.find(p => p.date === "d80").regime, "stress");
+  assert.equal(out.currentRegimeSince, "d81", "first session shown in the new regime");
+  const switched = buildMarketHistory({ benchmarkSeries, dates, regimeSeries: [...regimeSeries, { day: 100, regime: "stress" }], lastLevel: 2500 }, 50);
+  assert.equal(switched.currentRegimeSince, "d100", "a reading after the last close counts from today");
   assert.equal(out.rebased, false);
   assert.equal(buildMarketHistory({ benchmarkSeries, dates, regimeSeries }, 50).rebased, true);
   assert.equal(buildMarketHistory({ benchmarkSeries: [], dates, regimeSeries }), null);
@@ -597,12 +594,12 @@ test("buildStockPicks surfaces healthy Peer Catch-Up setups and rejects falling 
     nrbMacro: { stance: "neutral" },
     params: { topN: 4 },
     signalData: [
-      { ticker: "LEAD1", sector: "Commercial Banks", signal: 1.2, weight: 0, fullBullWeight: 0.35, factors: { near52w: 0.9, lowVol: 0.6, sectorMom: 0.7, topo: 0.2 }, overlays: { qualityMult: 1 }, catalyst: { score: 0.45, bonusPct: 15, types: ["bonus_share"] } },
-      { ticker: "LEAD2", sector: "Commercial Banks", signal: 1.0, weight: 0, fullBullWeight: 0.30, factors: { near52w: 0.7, lowVol: 0.5, sectorMom: 0.7, topo: 0.1 }, overlays: { qualityMult: 1 }, catalyst: null },
-      { ticker: "CATCH", sector: "Commercial Banks", signal: 0.6, weight: 0, fullBullWeight: 0.20, factors: { near52w: 0.2, lowVol: 0.45, sectorMom: 0.7, topo: 0.0 }, overlays: { qualityMult: 1 }, catalyst: null },
-      { ticker: "FLAGGED", sector: "Commercial Banks", signal: 0.1, weight: 0, fullBullWeight: 0.0, factors: { near52w: 0.2, lowVol: 0.4, sectorMom: 0.7, topo: 0.0 }, overlays: { qualityMult: 1 }, catalyst: { score: -0.85, types: ["red_flag"] } },
-      { ticker: "UTIL1", sector: "Hydro", signal: -0.1, weight: 0, fullBullWeight: 0.15, factors: { near52w: -0.2, lowVol: 0.1, sectorMom: -0.3, topo: 0.0 }, overlays: { qualityMult: 1 }, catalyst: null },
-      { ticker: "KNIFE", sector: "Commercial Banks", signal: -1.1, weight: 0, fullBullWeight: 0.0, factors: { near52w: -1.5, lowVol: -1.2, sectorMom: 0.7, topo: -0.2 }, overlays: { qualityMult: 1 }, catalyst: null },
+      { ticker: "LEAD1", sector: "Commercial Banks", signal: 1.2, weight: 0, fullBullWeight: 0.35, factors: { near52w: 0.9, lowVol: 0.6, sectorMom: 0.7, topo: 0.2 }, factorZ: { near52w: 1.64, lowVol: 2.4 }, overlays: { qualityMult: 1 }, catalyst: { score: 0.45, bonusPct: 15, types: ["bonus_share"] } },
+      { ticker: "LEAD2", sector: "Commercial Banks", signal: 1.0, weight: 0, fullBullWeight: 0.30, factors: { near52w: 0.7, lowVol: 0.5, sectorMom: 0.7, topo: 0.1 }, factorZ: { near52w: 1.27, lowVol: 2.0 }, overlays: { qualityMult: 1 }, catalyst: null },
+      { ticker: "CATCH", sector: "Commercial Banks", signal: 0.6, weight: 0, fullBullWeight: 0.20, factors: { near52w: 0.2, lowVol: 0.45, sectorMom: 0.7, topo: 0.0 }, factorZ: { near52w: 0.36, lowVol: 1.8 }, overlays: { qualityMult: 1 }, catalyst: null },
+      { ticker: "FLAGGED", sector: "Commercial Banks", signal: 0.1, weight: 0, fullBullWeight: 0.0, factors: { near52w: 0.2, lowVol: 0.4, sectorMom: 0.7, topo: 0.0 }, factorZ: { near52w: 0.36, lowVol: 1.6 }, overlays: { qualityMult: 1 }, catalyst: { score: -0.85, types: ["red_flag"] } },
+      { ticker: "UTIL1", sector: "Hydro", signal: -0.1, weight: 0, fullBullWeight: 0.15, factors: { near52w: -0.2, lowVol: 0.1, sectorMom: -0.3, topo: 0.0 }, factorZ: { near52w: -0.36, lowVol: 0.4 }, overlays: { qualityMult: 1 }, catalyst: null },
+      { ticker: "KNIFE", sector: "Commercial Banks", signal: -1.1, weight: 0, fullBullWeight: 0.0, factors: { near52w: -1.5, lowVol: -1.2, sectorMom: 0.7, topo: -0.2 }, factorZ: { near52w: -2.73, lowVol: -4.8 }, overlays: { qualityMult: 1 }, catalyst: null },
     ],
   };
 
@@ -659,9 +656,9 @@ test("buildStockTearsheet and _computeRiskShares return valid ERC risk shares an
     params: { topN: 3 },
     prevSignals: { AAA: 0.7 },
     signalData: [
-      { ticker: "AAA", sector: "Banks", signal: 0.9, weight: 0.35, fullBullWeight: 0.35, factors: { near52w: 0.4, lowVol: 0.5, sectorMom: 0.3, topo: 0.1 }, overlays: { news: 0, fundamentals: 0.1, catalyst: 0, qualityMult: 1 } },
-      { ticker: "BBB", sector: "Banks", signal: 0.8, weight: 0.35, fullBullWeight: 0.35, factors: { near52w: 0.6, lowVol: 0.3, sectorMom: 0.3, topo: 0.0 }, overlays: { news: 0, fundamentals: 0, catalyst: 0, qualityMult: 1 } },
-      { ticker: "CCC", sector: "Hydro", signal: 0.5, weight: 0.30, fullBullWeight: 0.30, factors: { near52w: 0.1, lowVol: 0.6, sectorMom: -0.1, topo: 0.2 }, overlays: { news: 0, fundamentals: 0, catalyst: 0, qualityMult: 1 } },
+      { ticker: "AAA", sector: "Banks", signal: 0.9, weight: 0.35, fullBullWeight: 0.35, factors: { near52w: 0.4, lowVol: 0.5, sectorMom: 0.3, topo: 0.1 }, factorZ: { near52w: 0.73, lowVol: 2.0 }, overlays: { news: 0, fundamentals: 0.1, catalyst: 0, qualityMult: 1 } },
+      { ticker: "BBB", sector: "Banks", signal: 0.8, weight: 0.35, fullBullWeight: 0.35, factors: { near52w: 0.6, lowVol: 0.3, sectorMom: 0.3, topo: 0.0 }, factorZ: { near52w: 1.09, lowVol: 1.2 }, overlays: { news: 0, fundamentals: 0, catalyst: 0, qualityMult: 1 } },
+      { ticker: "CCC", sector: "Hydro", signal: 0.5, weight: 0.30, fullBullWeight: 0.30, factors: { near52w: 0.1, lowVol: 0.6, sectorMom: -0.1, topo: 0.2 }, factorZ: { near52w: 0.18, lowVol: 2.4 }, overlays: { news: 0, fundamentals: 0, catalyst: 0, qualityMult: 1 } },
     ],
   };
 

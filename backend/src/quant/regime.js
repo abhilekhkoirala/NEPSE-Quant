@@ -71,8 +71,15 @@ async function rollingRegime(rets, win=180, step=20, dates=null) {
     return cnt > 0 ? s / cnt : 0;
   });
 
+  // Readings every `step` sessions, plus one after the last close, so the live
+  // regime is never up to step-1 sessions old. Nothing in the backtest uses the
+  // extra one: it only applies from the session after the data ends.
+  const evalDays = [];
+  for (let t = win; t < nD; t += step) evalDays.push(t);
+  if (nD > win) evalDays.push(nD);
+
   const features = [];
-  for (let t = win; t < nD; t += step) {
+  for (const t of evalDays) {
     const C = corrMatEWMA(rets, t - win, t, EWMA_LAMBDA, dates);
     const topo = topoFeatures(C);
     // Realised total vol (for display) + downside semivariance vol (for risk gating)
@@ -93,9 +100,11 @@ async function rollingRegime(rets, win=180, step=20, dates=null) {
     if (lb.length < 10) return { ...f, regime: "calm" };
 
     const pct = (arr, val) => {
-      const sorted = [...arr].sort((a, b) => a - b);
-      const rank = sorted.filter(x => x <= val).length;
-      return rank / sorted.length;
+      // Midpoint rank: the graph features sit on a 0.05 grid, so ties are common
+      // and must not push a typical value to the top of its range.
+      let below = 0, equal = 0;
+      for (const x of arr) { if (x < val) below++; else if (x === val) equal++; }
+      return (below + equal / 2) / arr.length;
     };
 
     // For crisis features: low intEps/cycBirth = bad, high avgCorr/downsideVol = bad
@@ -134,12 +143,16 @@ async function rollingRegime(rets, win=180, step=20, dates=null) {
 
   // Strictly causal confirmation: entering crisis requires 2 consecutive
   // past/current crisis readings (raw[k-1] and raw[k]). A single-step spike
-  // downgrades to stress rather than peeking ahead at raw[k+1].
+  // downgrades to stress rather than peeking ahead at raw[k+1]. The two readings
+  // must be at least half a step apart: the extra final reading can fall a day or
+  // two after a regular one, which would be the same spike counted twice.
   const series = [];
   let confirmed = "calm";
   for (let k = 0; k < raw.length; k++) {
     const cur = raw[k].regime;
-    const prevRaw = k > 0 ? raw[k - 1].regime : null;
+    let j = k - 1;
+    while (j >= 0 && raw[k].day - raw[j].day < step / 2) j--;
+    const prevRaw = j >= 0 ? raw[j].regime : null;
     if (cur !== confirmed) {
       if (cur === "crisis" && prevRaw !== "crisis") {
         confirmed = "stress";

@@ -9,9 +9,9 @@
 // the frontend can tell whether the params it's looking at are stale.
 import { Router } from "express";
 import { asyncRoute, sendError } from "./_utils.js";
-import { runPipeline, getCurrent } from "../services/pipelineService.js";
+import { getOrRunCustom, getCurrent } from "../services/pipelineService.js";
 import { loadRaw } from "../services/dataService.js";
-import { loadNews } from "../services/newsService.js";
+import { getVisitor, updateVisitor } from "../services/visitorSession.js";
 import { DEFAULT_PARAMS, CGT_SHORT_TERM_RATE } from "../config/constants.js";
 import { bootstrapEquityBand, equityAtOrBefore } from "../quant/backtest.js";
 
@@ -79,8 +79,11 @@ function sanitizeParams(input) {
   const out = { ...DEFAULT_PARAMS };
   if (!input || typeof input !== "object") return { params: out, error: null };
   for (const [k, [min, max]] of Object.entries(PARAM_BOUNDS)) {
-    if (input[k] === undefined) continue;
-    const val = Number(input[k]);
+    const given = input[k];
+    // A blank field means "use the default". Number(null), Number("") and
+    // Number(false) are all 0, which used to turn e.g. trading fees off.
+    if (given === undefined || given === null || (typeof given === "string" && !given.trim())) continue;
+    const val = typeof given === "number" || typeof given === "string" ? Number(given) : NaN;
     if (!Number.isFinite(val)) {
       return { params: null, error: `Parameter '${k}' must be a finite number.` };
     }
@@ -115,20 +118,22 @@ function shapeBacktestResponse(result) {
   };
 }
 
-// POST /api/backtests — run the pipeline with validated params (or DEFAULT_PARAMS)
+// POST /api/backtests — result for validated params (or DEFAULT_PARAMS). Custom
+// parameters are remembered for this visitor only, so their other tabs match.
 router.post("/", asyncRoute(async (req, res) => {
   const raw = loadRaw();
   if (!raw) return sendError(res, 404, "NO_DATA", "No price data loaded yet — call POST /api/stocks/refresh first.");
   const { params, error } = sanitizeParams(req.body?.params);
   if (error) return sendError(res, 400, "INVALID_PARAMS", error);
-  const news = loadNews();
-  const result = await runPipeline(raw, params, news.items || []);
+  const result = await getOrRunCustom(params);
+  const isCustom = result !== getCurrent();
+  if (isCustom || getVisitor(req)) updateVisitor(req, res, { params: isCustom ? params : null });
   res.json(shapeBacktestResponse(result));
 }));
 
 // GET /api/backtests/current — last computed run, no recompute.
 router.get("/current", (req, res) => {
-  const result = getCurrent();
+  const result = getCurrent(getVisitor(req)?.params);
   if (!result) return sendError(res, 409, "NO_PIPELINE_RESULT", "Pipeline has not run yet — call POST /api/backtests first.");
   res.json(shapeBacktestResponse(result));
 });
@@ -138,9 +143,10 @@ router.get("/current", (req, res) => {
 // confidence band). Split out from the main payload since it's a
 // resample, not part of the deterministic backtest result.
 router.get("/current/risk-band", (req, res) => {
-  const result = getCurrent();
+  const result = getCurrent(getVisitor(req)?.params);
   if (!result) return sendError(res, 409, "NO_PIPELINE_RESULT", "Pipeline has not run yet — call POST /api/backtests first.");
   res.json({ band: bootstrapEquityBand(result.curve) });
 });
 
+export { sanitizeParams };
 export default router;
