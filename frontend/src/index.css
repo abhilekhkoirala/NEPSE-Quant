@@ -308,6 +308,8 @@ input[type="range"]::-moz-range-thumb{
   hr.divider{ margin-top: 40px; }
   .metric-row{ grid-template-columns: 1fr 1fr !important; gap: 18px; }
   .index-chart-plot{ height: 200px; }
+  /* Top 5 only: the first column of four, plus one from the second. */
+  .rank-cols > div:nth-child(2) .rank-row:nth-child(n+2), .rank-cols > div:nth-child(n+3){ display: none; }
   .index-band span, .index-axis span:nth-child(even){ display: none; }
   .signal-detail{ grid-template-columns: minmax(0, 1fr); gap: 16px; }
 }
