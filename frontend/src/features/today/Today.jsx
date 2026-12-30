@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { K, REGIME_LABELS } from "../../components/common/theme.js";
+import { REGIME_LABELS } from "../../components/common/theme.js";
 import { PageHeader } from "../../components/layout/PageHeader.jsx";
 import { SL } from "../../components/layout/Panel.jsx";
 import { IndexChart } from "../../components/charts/IndexChart.jsx";
@@ -24,7 +24,7 @@ const CATALYST_HEADLINES = {
 };
 
 const list = xs => xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`;
-const fmtPct2 = v => (Number.isFinite(v) ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}%` : "—");
+const fmtPct = v => (Number.isFinite(v) ? `${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(1)}%` : "—");
 
 // Why the model holds what it holds, in one or two sentences. Only states what
 // the pipeline reported: the trend gate, the regime limit and the date it began.
@@ -48,7 +48,7 @@ function buildChanges({ result, ranked, topN, filings, held, goTo }) {
         joined.length && `${list(joined.slice(0, 3))} ${joined.length > 1 ? "are" : "is"} in`,
         left.length && `${list(left.slice(0, 3))} ${left.length > 1 ? "are" : "is"} out`,
       ].filter(Boolean).join(", ");
-      items.push({ head: `${head}.`, text: `The model's top ${topN} changed since the last run.`, link: "See the ranking", onClick: () => goTo("signals") });
+      items.push({ head: `${head}.`, text: `The model's top ${topN} changed since the last run.`, onClick: () => goTo("signals") });
     }
   }
 
@@ -58,8 +58,8 @@ function buildChanges({ result, ranked, topN, filings, held, goTo }) {
   if (top) {
     items.push({
       head: `${top.tickers.find(t => held.has(t)) ?? top.tickers[0]}${mine.length ? ", which you hold," : ""} ${CATALYST_HEADLINES[top.catalyst_type] || CATALYST_HEADLINES.other}`,
-      text: top.summary, clamp: true,
-      link: "Read the filing", href: safeUrl(top.source_url),
+      text: top.summary,
+      href: safeUrl(top.source_url),
     });
   }
 
@@ -68,7 +68,7 @@ function buildChanges({ result, ranked, topN, filings, held, goTo }) {
     items.push({
       head: `NRB policy reads as ${nrb.stance}.`,
       text: `The model's limit from policy is ${Math.round(nrb.macro_exposure_scale * 100)}%.`,
-      link: "Read the review", href: safeUrl(nrb.source_url),
+      href: safeUrl(nrb.source_url),
     });
   }
 
@@ -79,7 +79,7 @@ function buildChanges({ result, ranked, topN, filings, held, goTo }) {
       items.unshift({
         head: `The market moved from ${name(rs[i - 1].regime)} to ${name(rs[i].regime)}.`,
         text: rs[i].date ? `That was on ${shortDate(rs[i].date, true)}, and it is the latest change.` : "That is the latest change.",
-        link: "See the regime", onClick: () => goTo("regime"),
+        onClick: () => goTo("regime"),
       });
       break;
     }
@@ -90,13 +90,13 @@ function buildChanges({ result, ranked, topN, filings, held, goTo }) {
 function Today({ result, portfolioCount, refreshKey, goTo, onSelectTicker }) {
   const [bridge, setBridge] = useState(null);
   const [filings, setFilings] = useState(null);
-  const [picks, setPicks] = useState(null);
+  const [picks, setPicks] = useState(null); // null while loading, false if it failed
   const [ledger, setLedger] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
     filingsApi.getFilings().then(d => { if (!cancelled) setFilings(d); }).catch(() => {});
-    signalsApi.getPicks().then(d => { if (!cancelled) setPicks(d); }).catch(() => {});
+    signalsApi.getPicks().then(d => { if (!cancelled) setPicks(d); }).catch(() => { if (!cancelled) setPicks(false); });
     paperLedgerApi.getLedger().then(d => { if (!cancelled) setLedger(d); }).catch(() => {});
     return () => { cancelled = true; };
   }, [result.id]);
@@ -127,43 +127,35 @@ function Today({ result, portfolioCount, refreshKey, goTo, onSelectTicker }) {
       right={<button className="btn btn-primary btn-lg" onClick={() => goTo("portfolio", trades > 0 ? "bridge" : "holdings")}>{action}</button>} />
     <IndexChart market={result.market} />
 
-    <hr className="divider" />
-    <SL right={<button className="link" onClick={() => goTo("signals")}>All {ranked.length} stocks</button>}>Stock picker</SL>
-    {picks ? (
-      <StockPickerPanel picks={picks} onSelectTicker={onSelectTicker} />
-    ) : top.length === 0 ? (
-      <p className="note">No stocks pass the current filters. Loosen them on the Backtest page.</p>
-    ) : (
-      <TopRanking rows={top} topN={topN} onSelectTicker={onSelectTicker} />
-    )}
+    <div className="calm-section">
+      {picks ? (
+        <StockPickerPanel picks={picks} total={ranked.length} onSelectTicker={onSelectTicker} onSeeAll={() => goTo("signals")} />
+      ) : picks === null ? <div className="calm-wait" /> : top.length === 0 ? (
+        <p className="note">No stocks pass the current filters. Loosen them on the Backtest page.</p>
+      ) : (<>
+        <SL right={<button className="link" onClick={() => goTo("signals")}>All {ranked.length} stocks</button>}>Top of the ranking</SL>
+        <TopRanking rows={top} topN={topN} onSelectTicker={onSelectTicker} />
+      </>)}
+      {ledger?.loaded && ledger.sessions > 0 && (
+        <button type="button" className="calm-record" onClick={() => goTo("backtest")}>
+          After {ledger.sessions} trading day{ledger.sessions === 1 ? "" : "s"} live, the leaders are at {fmtPct(ledger.summary?.topLeaders?.retPct)} and the NEPSE Index is at {fmtPct(ledger.summary?.benchmark?.retPct)}.
+        </button>
+      )}
+    </div>
 
-    {ledger?.loaded && (
-      <div className="ledger-strip">
-        <span className="secondary">
-          {ledger.sessions === 0 ? `Live record starts from ${shortDate(ledger.inceptionDate)}` : `Live record, ${ledger.sessions} trading day${ledger.sessions === 1 ? "" : "s"}`}:{" "}
-          <span className="mono" style={{ color: K.text }}>Leaders {fmtPct2(ledger.summary?.topLeaders?.retPct)}</span>
-          {" · "}
-          <span className="mono" style={{ color: K.text }}>Catch-Up {fmtPct2(ledger.summary?.peerCatchUp?.retPct)}</span>
-          {" · "}
-          <span className="mono muted">NEPSE {fmtPct2(ledger.summary?.benchmark?.retPct)}</span>
-        </span>
-        <button type="button" className="link" onClick={() => goTo("backtest")}>See track record</button>
-      </div>
+    {changes.length > 0 && (
+      <section className="calm-section" aria-label="What changed">
+        <h2 className="calm-title">What changed</h2>
+        <div className="calm-list">
+          {changes.map(c => {
+            const body = <><span className="calm-head">{c.head}</span><span className="calm-text">{c.text}</span></>;
+            return c.href ? <a key={c.head} className="calm-row calm-change" href={c.href} target="_blank" rel="noopener noreferrer">{body}</a>
+              : c.onClick ? <button type="button" key={c.head} className="calm-row calm-change" onClick={c.onClick}>{body}</button>
+                : <div key={c.head} className="calm-row calm-change">{body}</div>;
+          })}
+        </div>
+      </section>
     )}
-
-    {changes.length > 0 && (<>
-      <hr className="divider" />
-      <SL>What changed</SL>
-      <div className="three-up">
-        {changes.map(c => (
-          <div className="change" key={c.head}>
-            <p className={c.clamp ? "clamp" : undefined}><strong>{c.head}</strong> {c.text}</p>
-            {c.href ? <a className="link" href={c.href} target="_blank" rel="noopener noreferrer">{c.link}</a>
-              : c.onClick ? <button className="link" onClick={c.onClick}>{c.link}</button> : null}
-          </div>
-        ))}
-      </div>
-    </>)}
   </>);
 }
 
