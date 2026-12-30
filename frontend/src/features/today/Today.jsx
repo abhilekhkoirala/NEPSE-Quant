@@ -26,20 +26,16 @@ const CATALYST_HEADLINES = {
 const list = xs => xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`;
 const fmtPct2 = v => (Number.isFinite(v) ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}%` : "—");
 
-// Why the model holds what it holds, in one line. Only states what the
-// pipeline reported: the trend gate, the regime limit and the date it began.
-function explain(result) {
+// Why the model holds what it holds, in one or two sentences. Only states what
+// the pipeline reported: the trend gate, the regime limit and the date it began.
+function explain(result, invested) {
   const since = shortDate(result.market?.currentRegimeSince, true);
   const tg = result.trendGateState;
-  const parts = [];
-  if (since) parts.push(`${REGIME_LABELS[result.lastRegime] || "This regime"} since ${since}.`);
-  if (tg?.maLen > 0 && Number.isFinite(tg.pctVsMA)) {
-    const side = tg.pctVsMA >= 0 ? "above" : "below";
-    const effect = tg.currentScale === 0 ? ", so the model holds no shares"
-      : tg.currentScale < 1 ? `, so the model limits shares to ${Math.round(tg.currentScale * 100)}%` : "";
-    parts.push(`The index is ${Math.abs(tg.pctVsMA).toFixed(1)}% ${side} its ${tg.maLen}-day average${effect}.`);
-  }
-  return parts.join(" ");
+  const start = since ? `${REGIME_LABELS[result.lastRegime] || "This regime"} since ${since}. ` : "";
+  const holds = invested === 0 ? "The model is fully in cash" : `The model is ${invested}% invested`;
+  if (!(tg?.maLen > 0) || !Number.isFinite(tg.pctVsMA)) return `${start}${holds}.`;
+  const where = `${Math.abs(tg.pctVsMA).toFixed(1)}% ${tg.pctVsMA >= 0 ? "above" : "below"} its ${tg.maLen}-day average`;
+  return tg.currentScale < 1 ? `${start}${holds}, because the index is ${where}.` : `${start}${holds}. The index is ${where}.`;
 }
 
 function buildChanges({ result, ranked, topN, filings, held, goTo }) {
@@ -61,7 +57,7 @@ function buildChanges({ result, ranked, topN, filings, held, goTo }) {
   const top = [...(mine.length ? mine : catalysts)].sort((a, b) => Math.abs(b.catalyst_score) - Math.abs(a.catalyst_score))[0];
   if (top) {
     items.push({
-      head: `${top.tickers[0]}${mine.length ? ", which you hold," : ""} ${CATALYST_HEADLINES[top.catalyst_type] || CATALYST_HEADLINES.other}`,
+      head: `${top.tickers.find(t => held.has(t)) ?? top.tickers[0]}${mine.length ? ", which you hold," : ""} ${CATALYST_HEADLINES[top.catalyst_type] || CATALYST_HEADLINES.other}`,
       text: top.summary, clamp: true,
       link: "Read the filing", href: safeUrl(top.source_url),
     });
@@ -120,16 +116,14 @@ function Today({ result, portfolioCount, refreshKey, goTo, onSelectTicker }) {
   const invested = Math.round(result.signalData.reduce((a, d) => a + Math.max(0, d.weight), 0) * 100);
   const regime = (REGIME_LABELS[result.lastRegime] || "unclear").toLowerCase();
   const state = regime === "calm" || regime === "fragmented" || regime === "unclear" ? regime : `in ${regime}`;
-  const title = invested === 0 && result.lastRegime === "calm"
-    ? "The market is calm, but the model is fully in cash."
-    : `The market is ${state}. The model is ${invested === 0 ? "fully in cash" : `${invested}% invested`}.`;
+  const title = `The market is ${state}.`;
 
   const trades = (bridge || []).filter(b => b.action !== "HOLD" && b.units !== 0).length;
   const action = portfolioCount === 0 ? "Import your portfolio"
     : trades > 0 ? `Review ${trades} trade${trades > 1 ? "s" : ""}` : "View your portfolio";
 
   return (<>
-    <PageHeader title={title} subtitle={explain(result)}
+    <PageHeader title={title} subtitle={explain(result, invested)}
       right={<button className="btn btn-primary btn-lg" onClick={() => goTo("portfolio", trades > 0 ? "bridge" : "holdings")}>{action}</button>} />
     <IndexChart market={result.market} />
 
@@ -146,7 +140,7 @@ function Today({ result, portfolioCount, refreshKey, goTo, onSelectTicker }) {
     {ledger?.loaded && (
       <div className="ledger-strip">
         <span className="secondary">
-          Live paper ledger ({ledger.sessions === 0 ? `Day 0 locked ${shortDate(ledger.inceptionDate)}` : `${ledger.sessions} session${ledger.sessions === 1 ? "" : "s"}`}):{" "}
+          {ledger.sessions === 0 ? `Live record starts from ${shortDate(ledger.inceptionDate)}` : `Live record, ${ledger.sessions} trading day${ledger.sessions === 1 ? "" : "s"}`}:{" "}
           <span className="mono" style={{ color: K.text }}>Leaders {fmtPct2(ledger.summary?.topLeaders?.retPct)}</span>
           {" · "}
           <span className="mono" style={{ color: K.text }}>Catch-Up {fmtPct2(ledger.summary?.peerCatchUp?.retPct)}</span>

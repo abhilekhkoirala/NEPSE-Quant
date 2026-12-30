@@ -23,12 +23,13 @@ const fmtPct = v => (Number.isFinite(v) ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`
 // lower-circuit exit locks — never backfills fabricated history.
 function PaperTrackRecord() {
   const [ledger, setLedger] = useState(null);
+  const [error, setError] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
     paperLedgerApi.getLedger()
       .then(res => { if (!cancelled) setLedger(res); })
-      .catch(() => {});
+      .catch(e => { if (!cancelled) setError(e.message); });
     return () => { cancelled = true; };
   }, []);
 
@@ -36,9 +37,11 @@ function PaperTrackRecord() {
     return (
       <div>
         <hr className="divider" />
-        <SL>Live paper track record</SL>
-        <p className="note" style={{ marginTop: 0 }}>
-          The daily out-of-sample paper ledger initializes on the next market-close run and grades every pick transparently against real NEPSE closes.
+        <SL>Since it went live</SL>
+        <p className="note" role={error ? "alert" : undefined} style={{ marginTop: 0, color: error ? K.negative : undefined }}>
+          {error ? `Could not load the live record: ${error}`
+            : ledger ? "The record starts at the next NEPSE close, and checks every pick against real prices."
+            : "Loading the live record…"}
         </p>
       </div>
     );
@@ -55,9 +58,9 @@ function PaperTrackRecord() {
   }));
 
   const items = [
-    { label: "Top Leaders (live)", value: fmtPct(s.topLeaders?.retPct), tone: (s.topLeaders?.retPct ?? 0) > 0 ? "positive" : (s.topLeaders?.retPct ?? 0) < 0 ? "negative" : "neutral" },
-    { label: "Peer Catch-Up (live)", value: fmtPct(s.peerCatchUp?.retPct), tone: (s.peerCatchUp?.retPct ?? 0) > 0 ? "positive" : (s.peerCatchUp?.retPct ?? 0) < 0 ? "negative" : "neutral" },
-    { label: "Balanced + Gate (live)", value: fmtPct(s.balanced?.retPct), tone: (s.balanced?.retPct ?? 0) > 0 ? "positive" : (s.balanced?.retPct ?? 0) < 0 ? "negative" : "neutral" },
+    { label: "Top Leaders", value: fmtPct(s.topLeaders?.retPct), tone: (s.topLeaders?.retPct ?? 0) > 0 ? "positive" : (s.topLeaders?.retPct ?? 0) < 0 ? "negative" : "neutral" },
+    { label: "Peer Catch-Up", value: fmtPct(s.peerCatchUp?.retPct), tone: (s.peerCatchUp?.retPct ?? 0) > 0 ? "positive" : (s.peerCatchUp?.retPct ?? 0) < 0 ? "negative" : "neutral" },
+    { label: "Balanced model", value: fmtPct(s.balanced?.retPct), tone: (s.balanced?.retPct ?? 0) > 0 ? "positive" : (s.balanced?.retPct ?? 0) < 0 ? "negative" : "neutral" },
     { label: "NEPSE Index", value: fmtPct(s.benchmark?.retPct), tone: (s.benchmark?.retPct ?? 0) > 0 ? "positive" : (s.benchmark?.retPct ?? 0) < 0 ? "negative" : "neutral" },
   ];
 
@@ -67,16 +70,16 @@ function PaperTrackRecord() {
   return (
     <div>
       <hr className="divider" />
-      <SL right={ledger.inceptionDate ? `Since ${shortDate(ledger.inceptionDate, true)} · ${ledger.sessions} session${ledger.sessions === 1 ? "" : "s"}` : undefined}>
-        Live paper track record (out-of-sample)
+      <SL right={ledger.inceptionDate ? `Since ${shortDate(ledger.inceptionDate, true)}, ${ledger.sessions} trading day${ledger.sessions === 1 ? "" : "s"}` : undefined}>
+        Since it went live
       </SL>
 
       <MetricRow columns={4} items={items} />
 
       <p className="note" style={{ marginTop: SP.sm }}>
         {ledger.sessions === 0
-          ? `Day 0 locked on ${shortDate(ledger.inceptionDate, true)} (${s.topLeaders?.holdingsCount || 0} Top Leaders, ${s.peerCatchUp?.holdingsCount || 0} Peer Catch-Up). First graded session records after the next NEPSE close with 0.45% brokerage, CGT, and lower-circuit locks.`
-          : `Graded daily at NEPSE close with 0.45%/side fees, dated CGT, and lower-circuit exit locks. Top Leaders max DD ${(s.topLeaders?.maxDD ?? 0).toFixed(1)}% · Peer Catch-Up max DD ${(s.peerCatchUp?.maxDD ?? 0).toFixed(1)}%.`}
+          ? `The picks were fixed on ${shortDate(ledger.inceptionDate, true)}. The first result comes after the next NEPSE close, and counts fees and tax.`
+          : `Checked at each NEPSE close, after fees and tax. Worst fall: Top Leaders ${(s.topLeaders?.maxDD ?? 0).toFixed(1)}%, Peer Catch-Up ${(s.peerCatchUp?.maxDD ?? 0).toFixed(1)}%.`}
       </p>
 
       {chartRows.length >= 2 && (

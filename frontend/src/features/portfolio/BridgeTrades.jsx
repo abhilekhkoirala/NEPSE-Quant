@@ -1,8 +1,5 @@
-import { useState, useEffect } from "react";
 import { K, SP, RADIUS } from "../../components/common/theme.js";
 import { SL } from "../../components/layout/Panel.jsx";
-import { EmptyState } from "../../components/common/EmptyState.jsx";
-import portfolioApi from "../../lib/api/portfolio.js";
 
 // Diffing the user's holdings against the model's target weights, and the
 // merolagani price-fallback fetch for tickers missing from the CSV, both
@@ -14,27 +11,8 @@ import portfolioApi from "../../lib/api/portfolio.js";
 // fallback fetch is resolved before the response comes back, there's no
 // "fetching…" transient state to show anymore — a stock is either priced
 // (csv or merolagani) or listed in missingFromPrices.
-function BridgeTrades({ result, userPortfolioCount, refreshKey }) {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState(null);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    portfolioApi.getBridgeTrades().then(d => { if (!cancelled) { setData(d); setLoading(false); } })
-      .catch(err => { if (!cancelled) { setError(err); setLoading(false); } });
-    return () => { cancelled = true; };
-  }, [result.id, refreshKey]);
-
-  if (userPortfolioCount === 0) {
-    return (
-      <EmptyState
-        title="No portfolio loaded"
-        description={<>Upload your portfolio CSV above (columns: <span style={{ fontFamily: K.fontMono, color: K.text }}>Scrip</span>, <span style={{ fontFamily: K.fontMono, color: K.text }}>Current Balance</span>) to see current weights and bridge trades.</>}
-      />
-    );
-  }
+// PortfolioPage makes the request, because its headline and drawing use it too.
+function BridgeTrades({ data, error, loading }) {
   if (loading) return <div style={{ padding: SP.md, fontSize: 14, color: K.textSecondary }}>Resolving prices and building bridge trades…</div>;
   if (error) return <div style={{ padding: SP.md, fontSize: 14, color: K.negative }}>{error.message}</div>;
 

@@ -1,22 +1,21 @@
 import { useMemo } from "react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts";
-import { K, SP, RADIUS, TTP, REGIME_LABELS, ROW } from "../../components/common/theme.js";
+import { K, SP, RADIUS, TTP, REGIME_LABELS, ROW, regimeDescriptor } from "../../components/common/theme.js";
 import { SL } from "../../components/layout/Panel.jsx";
 import { MetricRow } from "../../components/common/MetricCard.jsx";
 import { RegimeMountains } from "../../components/charts/RegimeMountains.jsx";
 import { Heatmap } from "../../components/charts/Heatmap.jsx";
-import { IndexChart } from "../../components/charts/IndexChart.jsx";
+import { More } from "../../components/common/More.jsx";
+import { PageHeader } from "../../components/layout/PageHeader.jsx";
 import { FilingsPanel } from "./FilingsPanel.jsx";
 import { ExposurePanel } from "./ExposurePanel.jsx";
-import { monthYear } from "../../lib/format.js";
+import { monthYear, monthOfYear } from "../../lib/format.js";
 import { sectorCorrelation } from "../../lib/sectors.js";
 import { RegimeAlerts } from "./RegimeAlerts.jsx";
 
-// Market structure, read top to bottom as one analytical conclusion:
-// current state → what it's built on (correlation structure) → how it
-// got here (history) → the numbers behind it → the news filter that can
-// override it → the full transition log for anyone who wants the detail.
-function Regime({ result, newsData = [], onSelectTicker }) {
+// How stocks move together, why the model holds what it holds, and the filings
+// behind the policy and dilution limits. The technical readings sit in a drawer.
+function Regime({ result, newsData = [], onSelectTicker, onFilingsRefreshed }) {
   const rs = result.regimeSeries;
   const counts = rs.reduce((g, p) => ({ ...g, [p.regime]: (g[p.regime] || 0) + 1 }), {});
   const last = rs[rs.length - 1] || {};
@@ -47,29 +46,42 @@ function Regime({ result, newsData = [], onSelectTicker }) {
     if (p?.length > 1) breadth[p[p.length - 1] >= p[0] ? "up" : "down"]++;
   });
 
+  // `last.avgCorr` is the reading the regime model uses.
+  const c = last.avgCorr;
+  const title = c == null ? "How stocks move together." : c > 0.6 ? "Stocks are moving together."
+    : c > 0.35 ? "Stocks are partly moving together." : "Stocks are moving on their own.";
+  const regimeName = (REGIME_LABELS[result.lastRegime] || "unclear").toLowerCase();
+  const share = reg => Math.round(((counts[reg] || 0) / (rs.length || 1)) * 100);
+
   return (<div>
-    <IndexChart market={result.market} />
+    <PageHeader title={title} subtitle={<>
+      The market is {["stress", "crisis"].includes(regimeName) ? "in " : ""}{regimeName}.
+      {sectors && ` ${sectors.closest.name} move together the most.${sectors.apart.name !== sectors.closest.name ? ` ${sectors.apart.name} follow the rest of the market the least.` : ""}`}
+    </>} />
+    <figure className="bleed" style={{ marginBottom: 0, marginTop: 0 }}>
+      <RegimeMountains points={result.terrain?.points} />
+      <figcaption className="bleed-pad"><p className="art-caption">Peaks are where many stocks move alike, and flat ground is where they don't.</p></figcaption>
+    </figure>
 
     <hr className="divider" />
-    <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SP.huge }}>
+    <div className="columns">
       <ExposurePanel result={result} />
-      <div>
-        <SL>Market today</SL>
-        <div style={ROW}><span style={{ color: K.textSecondary }}>Stocks up over 60 days</span><span style={{ fontFamily: K.fontMono }}>{breadth.up}</span></div>
-        <div style={ROW}><span style={{ color: K.textSecondary }}>Stocks down over 60 days</span><span style={{ fontFamily: K.fontMono }}>{breadth.down}</span></div>
-        <div style={ROW}><span style={{ color: K.textSecondary }}>Stocks covered</span><span style={{ fontFamily: K.fontMono }}>{n}</span></div>
-        <div style={ROW}><span style={{ color: K.textSecondary }}>News sentiment</span><span>{nsLabel}</span></div>
-      </div>
+      <section>
+        <SL right={rs[0]?.date ? `Since ${monthOfYear(rs[0].date)}` : null}>Time in each regime</SL>
+        {["calm", "stress", "fragmented", "crisis"].map(reg => (
+          <div key={reg} className="row"><span>{REGIME_LABELS[reg]}</span><span className="bar"><span style={{ width: `${share(reg)}%` }} /></span><span className="mono">{share(reg)}%</span></div>
+        ))}
+        <p className="note">{breadth.up} stocks are up over 60 days, and {breadth.down} are down.</p>
+      </section>
     </div>
 
     <hr className="divider" />
-    <SL style={{ marginBottom: 4 }}>How stocks move together</SL>
-    <p className="note" style={{ margin: `0 0 ${SP.lg}px`, fontSize: 15, maxWidth: 760 }}>
-      Peaks are where many stocks move alike, and flat ground is where they don't.
-      {sectors && ` ${sectors.closest.name} move together the most.${sectors.apart.name !== sectors.closest.name ? ` ${sectors.apart.name} follow the rest of the market the least.` : ""}`}
-    </p>
-    <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "1fr 300px", gap: SP.xl }}>
-      <RegimeMountains points={result.terrain?.points} />
+    <FilingsPanel onSelectTicker={onSelectTicker} onRefreshed={onFilingsRefreshed} />
+
+    <div style={{ height: 24 }} />
+    <More title="Technical readings and the news filter">
+      <p className="note" style={{ margin: "0 0 24px" }}>{regimeDescriptor(last.regime, last.avgCorr, last.realisedVol)}</p>
+      <div className="columns">
       <div>
         <div style={{ fontSize: 13, color: K.textMuted, marginBottom: SP.sm }}>Correlation matrix</div>
         <Heatmap corr={result.corr} n={n} />
@@ -83,10 +95,6 @@ function Regime({ result, newsData = [], onSelectTicker }) {
           </div>
         )}
       </div>
-    </div>
-
-    <hr className="divider" />
-    <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SP.huge }}>
       <div>
         <SL>Integration speed (ε)</SL>
         <ResponsiveContainer width="100%" height={140}>
@@ -99,21 +107,7 @@ function Regime({ result, newsData = [], onSelectTicker }) {
           </AreaChart>
         </ResponsiveContainer>
       </div>
-      <div>
-        <SL right={`${rs.length} readings`}>Time in each regime</SL>
-        {["calm", "stress", "crisis", "fragmented"].map(reg => (
-          <div key={reg} style={{ marginBottom: SP.sm + 2 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-              <span style={{ fontSize: 13, color: K.textSecondary }}>{REGIME_LABELS[reg]}</span>
-              <span style={{ fontSize: 13, fontFamily: K.fontMono, color: K.text }}>{(((counts[reg] || 0) / rs.length) * 100).toFixed(0)}%</span>
-            </div>
-            <div style={{ height: 5, background: K.border, borderRadius: 2, overflow: "hidden" }}>
-              <div style={{ height: "100%", width: `${(counts[reg] || 0) / rs.length * 100}%`, background: K.accent }} />
-            </div>
-          </div>
-        ))}
       </div>
-    </div>
 
     <hr className="divider" />
     <SL>Latest readings</SL>
@@ -174,11 +168,8 @@ function Regime({ result, newsData = [], onSelectTicker }) {
       </div>
     </div>)}
 
-    <hr className="divider" />
-    <FilingsPanel onSelectTicker={onSelectTicker} />
-
-    <hr className="divider" />
-    <RegimeAlerts result={result} />
+    </More>
+    <More title="Every regime change"><RegimeAlerts result={result} /></More>
   </div>);
 }
 

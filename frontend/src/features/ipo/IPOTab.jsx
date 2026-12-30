@@ -1,7 +1,10 @@
 import { useState, useEffect, useCallback } from "react";
 import { K, SP, RADIUS } from "../../components/common/theme.js";
 import { Panel, SL } from "../../components/layout/Panel.jsx";
-import { MetricRow } from "../../components/common/MetricCard.jsx";
+import { PageHeader } from "../../components/layout/PageHeader.jsx";
+import { IssueTimeline } from "../../components/charts/IssueTimeline.jsx";
+import { shortDate } from "../../lib/format.js";
+import { parseIssueDate } from "../../lib/issueDates.js";
 import { STATUS_COLORS, STATUS_LABELS, normalizeStatus, stripHtml } from "./constants.js";
 import iposApi from "../../lib/api/ipos.js";
 
@@ -83,47 +86,43 @@ function IPOTab({ result }) {
     });
 
   const filtered = filter === "all" ? scored : scored.filter(ipo => ipo.statusKey === filter);
-  const openCount = scored.filter(i => i.statusKey === "open").length;
-  const upcomingCount = scored.filter(i => i.statusKey === "upcoming" || i.statusKey === "approved").length;
-  const bestOpen = scored.filter(i => i.statusKey === "open").sort((a, b) => b.score.total - a.score.total)[0];
   const regime = result?.lastRegime || "calm";
-  const regimeGood = regime === "calm" || regime === "fragmented";
 
   const selKey = (ipo) => ipo.symbol || ipo.company || String(ipo.id);
+
+  // Dates decide what is open. The status text in the feed is often blank.
+  const DAY = 86400000;
+  const now = new Date();
+  const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const dated = scored.map(i => ({
+    key: selKey(i), name: i.company || i.symbol, label: i.symbol || String(i.company || "").split(" ")[0], score: i.score.total,
+    open: parseIssueDate(i.open_date || i.openDate), close: parseIssueDate(i.close_date || i.closeDate),
+  })).filter(i => i.open && i.close && i.close >= i.open && +i.close >= today && +i.open < today + 60 * DAY).sort((a, b) => a.open - b.open).slice(0, 8);
+  const openNow = dated.filter(i => +i.open <= today).sort((a, b) => a.close - b.close);
+  const next = dated.find(i => +i.open > today);
+  const iso = d => d.toISOString().slice(0, 10);
+  const title = loading ? "Looking for issues." : openNow.length === 0 ? "Nothing open today."
+    : openNow.length === 1 ? `${openNow[0].label} is open.` : `${openNow.length} issues are open.`;
+  const subtitle = loading ? "Reading the latest list." : [
+    openNow[0] && `${openNow[0].name} closes on ${shortDate(iso(openNow[0].close))}.`,
+    next && `${next.name} opens on ${shortDate(iso(next.open))}, with a score of ${next.score}.`,
+    !openNow[0] && !next && "No upcoming issue has a date yet.",
+  ].filter(Boolean).join(" ");
+
   const sel = selected ? scored.find(i => selKey(i) === selected) : null;
 
   return (
     <div>
-      <div className="filter-bar">
-        <div className="filter-bar-group">
-          <span className="pill" style={{ color: dataSource === "live" ? K.textSecondary : K.warning }}>
-            {dataSource === "live" ? "Live data" : "Example data, run scrape_ipo.py for a live feed"}
-          </span>
-          {scrapeTime && <span style={{ fontSize: 13, color: K.textMuted }}>Last scraped {new Date(scrapeTime).toLocaleString()}</span>}
-          <button onClick={handleRefresh} disabled={refreshing || loading} className="btn btn-ghost" style={{ padding: "4px 12px", fontSize: 13 }}>
-            {refreshing ? "Refreshing…" : "↻ Refresh"}
-          </button>
-        </div>
-        <div style={{ fontSize: 13, color: K.textSecondary }}>
-          Regime <span style={{ color: K.text, fontWeight: 600 }}>{titleCase(regime)}</span>
-          <span style={{ margin: "0 8px" }}>·</span>
-          Timing <span style={{ color: K.text }}>{regimeGood ? "Favourable" : "Caution"}</span>
-        </div>
-      </div>
-
-      <MetricRow columns={4} items={[
-        { label: "Open now", value: openCount },
-        { label: "Upcoming", value: upcomingCount },
-        { label: "Best open score", value: bestOpen ? bestOpen.score.total : "—", tone: "accent" },
-        { label: "Market regime", value: titleCase(regime), color: K.text },
-      ]} />
+      <PageHeader title={title} subtitle={subtitle}
+        right={<button onClick={handleRefresh} disabled={refreshing || loading} className="btn btn-lg">{refreshing ? "Refreshing…" : "Refresh"}</button>} />
+      {dated.length > 0 && <IssueTimeline issues={dated} today={today} />}
 
       <hr className="divider" />
 
       <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: sel ? "1fr 340px" : "1fr", gap: SP.xl, alignItems: "start" }}>
         <div style={{ minWidth: 0 }}>
           <div style={{ display: "flex", gap: SP.sm, marginBottom: SP.md, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}>
-            <SL style={{ marginBottom: 0 }} right={`${filtered.length} issue${filtered.length === 1 ? "" : "s"}`}>Calendar</SL>
+            <SL style={{ marginBottom: 0 }} right={`${filtered.length} issue${filtered.length === 1 ? "" : "s"}`}>All issues</SL>
             <div className="segments">
               {["all", "open", "upcoming", "approved", "allotment", "closed"].map((f, i, arr) => (
                 <button key={f} onClick={() => setFilter(f)} className={`btn-segment${filter === f ? " active" : ""}`} style={{ borderRadius: i === 0 ? "6px 0 0 6px" : i === arr.length - 1 ? "0 6px 6px 0" : 0, marginLeft: i > 0 ? -1 : 0 }}>
@@ -268,9 +267,10 @@ function IPOTab({ result }) {
       </div>
 
       {!sel && (
-        <div style={{ marginTop: SP.xl, fontSize: 13, color: K.textSecondary, lineHeight: 1.8 }}>
+        <div style={{ marginTop: SP.xl, fontSize: 15, color: K.textSecondary, lineHeight: 1.6, maxWidth: 760 }}>
           <SL>How scores work</SL>
-          Scores (0–100) combine four factors: <span style={{ color: K.text, fontWeight: 600 }}>Sector Alignment</span> (0–40, average ensemble signal of listed stocks in the same sector), <span style={{ color: K.text, fontWeight: 600 }}>Market Regime</span> (0–30, Calm=30, Fragmented=22, Stress=12, Crisis=4), <span style={{ color: K.text, fontWeight: 600 }}>Timing</span> (0–20, Open=20, Upcoming/Approved=14, Allotment=8), and <span style={{ color: K.text, fontWeight: 600 }}>Issue Type</span> (0–10, Ordinary=10, FPO=8, Debenture=6, Rights=5). Click any row for a full breakdown and listed peer signals.
+          A score out of 100 adds up four things: how strong listed stocks in the same sector are (40), the market regime (30), whether the issue is open or coming (20), and the type of issue (10). It says nothing about the company itself, so read the prospectus. Select an issue to see its breakdown.
+          <p className="note" style={{ fontSize: 13 }}>{dataSource === "live" ? `List last updated ${scrapeTime ? new Date(scrapeTime).toLocaleString() : "at an unknown time"}.` : "This is example data. Run scrape_ipo.py for the real list."}</p>
         </div>
       )}
     </div>

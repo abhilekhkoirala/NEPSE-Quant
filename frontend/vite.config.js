@@ -2,11 +2,10 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
 export default defineConfig({
-  // Relative base so the built assets resolve correctly whether this is
-  // served from a GitHub Pages project site (username.github.io/repo-name/)
-  // or from the root of a domain. Safe here because the app has no
-  // client-side router.
-  base: './',
+  // Absolute base: the app has real addresses (/stock/NABIL), and a relative
+  // base would make a refresh there look for its files under /stock/. To serve
+  // from a sub-path, set VITE_BASE, e.g. VITE_BASE=/repo-name/.
+  base: process.env.VITE_BASE || '/',
   plugins: [react()],
   // No dev-server proxy anymore: the frontend now talks to the backend
   // over a real absolute URL (VITE_API_BASE, see .env) with the backend's

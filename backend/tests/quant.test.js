@@ -535,6 +535,17 @@ test("buildMarketHistory lines up dates, levels and the regime in force", async 
   assert.equal(buildMarketHistory({ benchmarkSeries: [], dates, regimeSeries }), null);
 });
 
+test("buildSectorPaths averages each sector, skips gaps and drops very small sectors", async () => {
+  const { buildSectorPaths } = await import("../src/quant/marketHistory.js");
+  const returns = [[0.01, 0.01, 0.01], [0.03, NaN, 0.03], [0.02, 0.01, 0.02], [0.5, 0.5, 0.5]];
+  const out = buildSectorPaths({ returns, sectors: [0, 0, 0, 1], sectorNames: ["Banks", "Tiny"] }, 2);
+  assert.deepEqual(out.map(s => s.name), ["Banks"]);
+  assert.equal(out[0].path.length, 2);
+  assert.ok(Math.abs(out[0].path[0] - Math.exp(0.01)) < 1e-4);
+  assert.ok(Math.abs(out[0].path[1] - Math.exp(0.03)) < 1e-4);
+  assert.deepEqual(buildSectorPaths({ returns: [], sectors: [], sectorNames: ["Banks"] }), []);
+});
+
 test("lastIndexLevel ignores closes after the last price date", async () => {
   const { lastIndexLevel } = await import("../src/data/csv.js");
   const csv = "date,close\n2026-01-01,100\n2026-01-02,110\n2026-01-05,120";
@@ -602,6 +613,9 @@ test("buildStockPicks surfaces healthy Peer Catch-Up setups and rejects falling 
   assert.ok(!catchTickers.includes("FLAGGED"), "Red-flag stock must be excluded from peer catch-up");
   const catchEntry = picks.catchUp.find(p => p.ticker === "CATCH");
   assert.ok(catchEntry.why.includes("LEAD1"), `Expected peer ticker LEAD1 in plain-English thesis: ${catchEntry.why}`);
+  assert.match(catchEntry.short, /^LEAD1 and LEAD2 have moved first\. It trails similar stocks by \d+\.\d points\.$/);
+  assert.equal(picks.catalysts.find(p => p.ticker === "LEAD1").short, "Recent 15% bonus share.");
+  assert.ok([...picks.leaders, ...picks.cautions].every(p => p.short?.endsWith(".")), "Every pick needs a short reason");
   assert.ok(picks.catalysts.some(p => p.ticker === "LEAD1"), "Positive bonus share stock must appear in catalysts");
   assert.ok(picks.cautions.some(p => p.ticker === "FLAGGED"), "Red-flag stock must appear in cautions");
   assert.ok(picks.cautions.some(p => p.ticker === "KNIFE"), "Sharp high-vol drop must appear in cautions");
@@ -656,6 +670,7 @@ test("buildStockTearsheet and _computeRiskShares return valid ERC risk shares an
   assert.equal(ts.competitors.length, 1);
   assert.equal(ts.competitors[0].ticker, "BBB", "Competitors must only include same-sector peers excluding self");
   assert.equal(ts.priceHistory.length, nD);
+  assert.equal(ts.competitors[0].path.length, nD, "Peers carry a price shape for the chart");
   assert.equal(buildStockTearsheet("UNKNOWN", result), null);
 });
 
