@@ -45,6 +45,7 @@ python3 ../ml/generate_gold_sft.py --max-notices 200 --min-rows 10
 ```bash
 pip install -q -U "unsloth>=2026.12.16" "google-genai>=3.8.0" "trl>=0.15.0" "peft>=0.15.0" pypdf requests beautifulsoup4
 pip install -q --no-deps --upgrade "transformers>=5.24.0,<6.0.0"
+pip install -q --upgrade "huggingface-hub<3.0,>=2.4.0" "kernels<0.20,>=0.19.1"
 ```
 
 ### 3. Run 1-Step Full-Settings Dry Run FIRST (`--dry-run`)
