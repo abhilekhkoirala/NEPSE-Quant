@@ -6,6 +6,7 @@ import { PageHeader } from "./components/layout/PageHeader.jsx";
 import { Today } from "./features/today/Today.jsx";
 import { BacktestPage } from "./features/backtests/BacktestPage.jsx";
 import { shortDate } from "./lib/format.js";
+import { saveLastVisit } from "./lib/lastVisit.js";
 import { Signals } from "./features/signals/Signals.jsx";
 import { Regime } from "./features/regime/Regime.jsx";
 import { PortfolioPage } from "./features/portfolio/PortfolioPage.jsx";
@@ -86,7 +87,7 @@ async function fetchComposedResult() {
 }
 
 export default function App() {
-  const [status, setStatus] = useState({ phase: "Connecting to backend…", pct: 10 });
+  const [status, setStatus] = useState({ phase: "Connecting", pct: 10 });
   const [result, setResult] = useState(null);
   const [fatalError, setFatalError] = useState(null);
   const [tab, setTab] = useState("today")
@@ -105,6 +106,8 @@ export default function App() {
     return () => cancelAnimationFrame(id);
   }, [tab]);
 
+  useEffect(() => { if (result) saveLastVisit(result); }, [result]);
+
   const goTo = useCallback((id, sub = null) => {
     setPortfolioSub(sub);
     setTab(id);
@@ -114,7 +117,6 @@ export default function App() {
   const runPipeline = useCallback(async (p) => {
     setRunning(true);
     try {
-      setStatus({ phase: "Walk-forward OOS · Ensemble Signal…", pct: 60 });
       await backtestsApi.run(p);
       const composed = await fetchComposedResult();
       setResult(composed);
@@ -130,14 +132,14 @@ export default function App() {
   useEffect(() => {
     async function boot() {
       try {
-        setStatus({ phase: "Loading price data…", pct: 20 });
+        setStatus({ phase: "Loading prices", pct: 20 });
         let stocksOk = false;
         try {
           await stocksApi.getStocks();
           stocksOk = true;
         } catch (err) {
           if (err.code === "NO_DATA") {
-            setStatus({ phase: "No cached data — running scraper…", pct: 30 });
+            setStatus({ phase: "Downloading prices for the first time", pct: 30 });
             await stocksApi.refresh();
             await stocksApi.getStocks();
             stocksOk = true;
@@ -147,18 +149,19 @@ export default function App() {
         }
         if (!stocksOk) throw new Error("Could not load stock data.");
 
+        setStatus({ phase: "Reading the news", pct: 45 });
         const news = await newsApi.getNews().catch(() => ({ items: [] }));
         setNewsData(news.items || []);
 
         // Reuse the server's cached pipeline run if already computed so opening
         // or refreshing a tab doesn't recompute globally and thrash prevSignals.
-        setStatus({ phase: "Loading quant model state…", pct: 55 });
+        setStatus({ phase: "Ranking the stocks", pct: 70 });
         let composed;
         try {
           composed = await fetchComposedResult();
         } catch (err) {
           if (err.code === "NO_PIPELINE_RESULT") {
-            setStatus({ phase: "Rolling topological regime series…", pct: 65 });
+            setStatus({ phase: "Running the model, which can take a while", pct: 80 });
             await backtestsApi.run(DEFAULT_PARAMS);
             composed = await fetchComposedResult();
           } else {
@@ -201,7 +204,7 @@ export default function App() {
     </div>);
   }
 
-  if (!result) return <Loading phase={status.phase} pct={status.pct} />;
+  if (!result) return <Loading phase={status.phase} pct={status.pct} tabs={TABS} />;
 
   const last = result.regimeSeries[result.regimeSeries.length - 1] || {};
   const regimeName = (REGIME_LABELS[result.lastRegime] || "unclear").toLowerCase();
@@ -220,7 +223,7 @@ export default function App() {
       <nav className="topbar-nav" aria-label="Main">
         {TABS.map(t => <NavItem key={t.id} label={t.navLabel} active={t.id === tab} onClick={() => goTo(t.id)} />)}
       </nav>
-      {result.asOfDate && <span className="topbar-status">{shortDate(result.asOfDate)} close</span>}
+      {result.asOfDate && <span className="topbar-status">Prices from {shortDate(result.asOfDate)}</span>}
     </header>
 
     <main className="workspace">

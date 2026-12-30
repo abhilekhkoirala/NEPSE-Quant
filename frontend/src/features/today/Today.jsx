@@ -4,7 +4,8 @@ import { PageHeader } from "../../components/layout/PageHeader.jsx";
 import { SL } from "../../components/layout/Panel.jsx";
 import { IndexChart } from "../../components/charts/IndexChart.jsx";
 import { shortDate, safeUrl } from "../../lib/format.js";
-import { rankStocks, moveText } from "../../lib/ranking.js";
+import { rankStocks } from "../../lib/ranking.js";
+import { TopRanking } from "./TopRanking.jsx";
 import portfolioApi from "../../lib/api/portfolio.js";
 import filingsApi from "../../lib/api/filings.js";
 
@@ -104,7 +105,7 @@ function Today({ result, portfolioCount, refreshKey, goTo }) {
 
   const topN = result.params?.topN ?? 18;
   const ranked = useMemo(() => rankStocks(result), [result]);
-  const top = ranked.slice(0, 12);
+  const top = ranked.slice(0, 12).map(d => ({ ...d, price: result.lastPriceByTicker?.[d.ticker] }));
   const held = new Set((bridge || []).filter(b => b.inPortfolio).map(b => b.ticker));
   const changes = buildChanges({ result, ranked, topN, filings, held, goTo });
 
@@ -127,22 +128,7 @@ function Today({ result, portfolioCount, refreshKey, goTo }) {
     <hr className="divider" />
     <SL right={<button className="link" onClick={() => goTo("signals")}>All {ranked.length} stocks</button>}>Top of the ranking</SL>
     {top.length === 0 ? <p className="note">No stocks pass the current filters. Loosen them on the Backtest page.</p> : (
-      <div className="three-up rank-cols">
-        {[0, 4, 8].map(s => (
-          <div key={s}>
-            {top.slice(s, s + 4).map(d => {
-              const price = result.lastPriceByTicker?.[d.ticker];
-              return (
-                <div className="rank-row" key={d.ticker}>
-                  <span className="mono muted">{d.rank}</span>
-                  <span><strong>{d.ticker}</strong> <span className="secondary">{moveText(d, topN)}</span></span>
-                  <span className="mono right">{price ? price.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : "—"}</span>
-                </div>
-              );
-            })}
-          </div>
-        ))}
-      </div>
+      <TopRanking rows={top} topN={topN} />
     )}
 
     {changes.length > 0 && (<>
