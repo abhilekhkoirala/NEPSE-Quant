@@ -17,11 +17,19 @@ function GapChart({ rows }) {
       rows.reduce((sum, r, i) => sum + (r.gap / max) * Math.exp(-0.5 * (((k / STEPS) - x(i)) / spread) ** 2), 0)
     ));
     const path = scale => line.map((v, k) => `${k ? "L" : "M"}${((k / STEPS) * W).toFixed(1)} ${(mid - v * scale * REACH).toFixed(1)}`).join("");
-    const biggest = new Set([...rows].sort((a, b) => Math.abs(b.gap) - Math.abs(a.gap)).slice(0, 3).map(r => r.ticker));
+    // Name the biggest gaps first, and skip a name that would touch another.
+    // Phones have room for fewer names.
+    const named = room => {
+      const at = [];
+      rows.map((r, i) => ({ i, size: Math.abs(r.gap) })).filter(r => r.size >= 0.5).sort((a, b) => b.size - a.size)
+        .forEach(({ i }) => { if (at.every(j => Math.abs(x(i) - x(j)) >= room)) at.push(i); });
+      return new Set(at);
+    };
+    const wide = named(0.07), phone = named(0.2);
     return {
       height,
       paths: Array.from({ length: CONTOURS }, (_, k) => path((k + 1) / CONTOURS)),
-      labels: rows.map((r, i) => ({ ...r, left: x(i) * 100, top: mid - (r.gap / max) * REACH, big: biggest.has(r.ticker) })).filter(r => Math.abs(r.gap) >= 0.5),
+      labels: rows.map((r, i) => ({ ...r, left: x(i) * 100, top: mid - (r.gap / max) * REACH, big: phone.has(i), named: wide.has(i) || phone.has(i) })).filter(r => r.named),
     };
   }, [rows]);
 
