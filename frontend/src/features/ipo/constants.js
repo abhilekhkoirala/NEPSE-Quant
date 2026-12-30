@@ -2,8 +2,8 @@
 // imported from theme.js) since these are IPO-domain categorical
 // mappings, not the shared design-system palette — but chosen to sit
 // alongside it: open/upcoming/allotment/closed echo the app's
-// positive/accent/warning/muted semantics.
-const STATUS_COLORS = { open: "#3FB88A", upcoming: "#5B8DEF", approved: "#9089B0", allotment: "#D9A544", closed: "#6F7680", unknown: "#6F7680" };
+// accent/text/muted steps.
+const STATUS_COLORS = { open: "#6E9BF2", upcoming: "#F2F4F7", approved: "#F2F4F7", allotment: "#A9B0BA", closed: "#8D949F", unknown: "#8D949F" };
 const STATUS_LABELS = { open: "Open", upcoming: "Upcoming", approved: "Approved", allotment: "Allotment", closed: "Closed", unknown: "Unknown" };
 const TYPE_COLORS = { Ordinary: "#7BA7D9", FPO: "#9C8AA5", Rights: "#6FAE8C", Debenture: "#B08968", "Mutual Fund": "#A87C7C" };
 

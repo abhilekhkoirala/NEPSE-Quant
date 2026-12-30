@@ -516,3 +516,28 @@ test("shouldAcceptRemoteFilingFeatures protects live Inkling-2 features from det
   assert.equal(shouldAcceptRemoteFilingFeatures(llmOld, llmNew), true, "Must accept newer Inkling-2 snapshot");
   assert.equal(shouldAcceptRemoteFilingFeatures(llmOld, { bad: true }), false, "Must reject malformed payload without nrbMacro");
 });
+
+test("buildMarketHistory lines up dates, levels and the regime in force", async () => {
+  const { buildMarketHistory } = await import("../src/quant/marketHistory.js");
+  const dates = Array.from({ length: 101 }, (_, i) => `d${i}`);
+  const benchmarkSeries = new Array(100).fill(0.01);
+  const regimeSeries = [{ day: 40, regime: "calm" }, { day: 60, regime: "stress" }, { day: 80, regime: "calm" }];
+  const out = buildMarketHistory({ benchmarkSeries, dates, regimeSeries, lastLevel: 2500 }, 50);
+  assert.equal(out.points.length, 50);
+  const last = out.points[49];
+  assert.equal(last.date, "d100");
+  assert.equal(last.level, 2500);
+  assert.ok(Math.abs(out.points[48].level - 2500 * Math.exp(-0.01)) < 0.01);
+  assert.equal(out.points.find(p => p.date === "d70").regime, "stress");
+  assert.equal(out.currentRegimeSince, "d80");
+  assert.equal(out.rebased, false);
+  assert.equal(buildMarketHistory({ benchmarkSeries, dates, regimeSeries }, 50).rebased, true);
+  assert.equal(buildMarketHistory({ benchmarkSeries: [], dates, regimeSeries }), null);
+});
+
+test("lastIndexLevel ignores closes after the last price date", async () => {
+  const { lastIndexLevel } = await import("../src/data/csv.js");
+  const csv = "date,close\n2026-01-01,100\n2026-01-02,110\n2026-01-05,120";
+  assert.equal(lastIndexLevel(csv, ["2026-01-01", "2026-01-02"]), 110);
+  assert.equal(lastIndexLevel("", ["2026-01-01"]), null);
+});

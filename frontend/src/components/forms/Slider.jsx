@@ -11,10 +11,10 @@ function Slider({ label, min, max, step = 1, value, onChange, format = (v) => v,
   return (
     <div style={{ marginBottom: SP.lg }}>
       <div style={{ display: "flex", justifyContent: "space-between", marginBottom: SP.xs }}>
-        <span style={{ fontSize: 13, color: K.textSecondary, cursor: hint ? "help" : "default" }} title={hint || undefined}>{label}</span>
-        <span style={{ fontSize: 13, color: K.text, fontFamily: K.fontMono }}>{format(value)}</span>
+        <span style={{ fontSize: 14, color: K.textSecondary, cursor: hint ? "help" : "default" }} title={hint || undefined}>{label}</span>
+        <span style={{ fontSize: 14, color: K.text, fontFamily: K.fontMono }}>{format(value)}</span>
       </div>
-      <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(+e.target.value)} style={{ width: "100%", accentColor: color, cursor: "pointer" }} />
+      <input type="range" aria-label={label} aria-valuetext={String(format(value))} min={min} max={max} step={step} value={value} onChange={(e) => onChange(+e.target.value)} style={{ width: "100%", accentColor: color, cursor: "pointer" }} />
     </div>
   );
 }

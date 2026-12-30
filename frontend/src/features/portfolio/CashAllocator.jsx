@@ -52,7 +52,7 @@ function CashAllocator({ result }) {
       <SL>Deploy New Cash</SL>
       <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: SP.xl, marginBottom: SP.lg }}>
         <div>
-          <div style={{ fontSize: 12, color: K.textSecondary, marginBottom: SP.sm }}>Investment amount (Rs.)</div>
+          <div style={{ fontSize: 13, color: K.textSecondary, marginBottom: SP.sm }}>Investment amount (Rs.)</div>
           <input
             type="text"
             className="input"
@@ -67,7 +67,7 @@ function CashAllocator({ result }) {
           <Slider label="Max positions" min={3} max={Math.min(15, result.signalData.filter(d => d.weight > 0).length)} step={1} value={topN} onChange={setTopN} />
         </div>
         <div>
-          <div style={{ fontSize: 12, color: K.textSecondary, marginBottom: SP.sm }}>Risk profile</div>
+          <div style={{ fontSize: 13, color: K.textSecondary, marginBottom: SP.sm }}>Risk profile</div>
           <div style={{ display: "flex" }}>
             {["conservative", "balanced", "aggressive"].map((m, i) => (
               <button key={m} onClick={() => setRiskMode(m)} className={`btn-segment${riskMode === m ? " active" : ""}`} style={{ flex: 1, borderRadius: i === 0 ? "6px 0 0 6px" : i === 2 ? "0 6px 6px 0" : 0, marginLeft: i > 0 ? -1 : 0 }}>
@@ -75,13 +75,13 @@ function CashAllocator({ result }) {
               </button>
             ))}
           </div>
-          <div style={{ fontSize: 11.5, color: K.textMuted, marginTop: SP.sm, lineHeight: 1.5 }}>{modeHints[riskMode]}</div>
+          <div style={{ fontSize: 13, color: K.textMuted, marginTop: SP.sm, lineHeight: 1.5 }}>{modeHints[riskMode]}</div>
         </div>
       </div>
       <button onClick={buildAllocation} disabled={loading} className="btn btn-primary">
         {loading ? "Computing…" : "Compute Allocation"}
       </button>
-      {error && <div style={{ marginTop: SP.sm, fontSize: 13, color: K.negative }}>{error.message}</div>}
+      {error && <div style={{ marginTop: SP.sm, fontSize: 14, color: K.negative }}>{error.message}</div>}
 
       {allocated && (<>
         <hr className="divider" />
@@ -96,7 +96,7 @@ function CashAllocator({ result }) {
           <div style={{ minWidth: 0 }}>
             <SL right={<span>Regime <span style={{ color: regimeColor }}>{regimeLabel}</span></span>}>Optimal Deployment · {modeLabels[riskMode]}</SL>
             {allocated.rows.length === 0 ? (
-              <div style={{ padding: SP.xl, textAlign: "center", color: K.textSecondary, fontSize: 13 }}>No eligible positions found.</div>
+              <div style={{ padding: SP.xl, textAlign: "center", color: K.textSecondary, fontSize: 14 }}>No eligible positions found.</div>
             ) : (
               <>
                 <div className="data-table-scroll">
@@ -123,13 +123,13 @@ function CashAllocator({ result }) {
                             <td className="num" data-align="right" style={{ color: K.textMuted }}>{i + 1}</td>
                             <td>
                               <span style={{ color: K.text, fontFamily: K.fontMono, fontWeight: 600 }}>{h.ticker}</span>
-                              <span style={{ fontSize: 11, color: sColor, marginLeft: SP.xs + 2 }}>{h.sector}</span>
-                              {h.momentum > 0.05 && <span style={{ fontSize: 10, color: K.positive, marginLeft: SP.xs }}>↑ mom</span>}
+                              <span style={{ fontSize: 13, color: sColor, marginLeft: SP.xs + 2 }}>{h.sector}</span>
+                              {h.momentum > 0.05 && <span style={{ fontSize: 12, color: K.positive, marginLeft: SP.xs }}>↑ mom</span>}
                             </td>
                             <td data-align="right">
                               <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 4 }}>
                                 <div style={{ width: barW, height: 5, background: K.accent, borderRadius: 2 }} />
-                                <span className="num" style={{ color: K.accent, fontSize: 11.5 }}>{pct}%</span>
+                                <span className="num" style={{ color: K.accent, fontSize: 13 }}>{pct}%</span>
                               </div>
                             </td>
                             <td className="num" data-align="right" style={{ color: h.signal > 0 ? K.positive : K.negative }}>{h.signal.toFixed(4)}</td>
@@ -144,7 +144,7 @@ function CashAllocator({ result }) {
                     </tbody>
                     <tfoot>
                       <tr style={{ fontWeight: 600 }}>
-                        <td colSpan={2} style={{ color: K.textMuted, fontSize: 11, borderBottom: "none" }}>Total</td>
+                        <td colSpan={2} style={{ color: K.textMuted, fontSize: 13, borderBottom: "none" }}>Total</td>
                         <td className="num" data-align="right" style={{ color: K.accent, borderBottom: "none" }}>{(allocated.rows.reduce((s, r) => s + r.allocWeight, 0) * 100).toFixed(1)}%</td>
                         <td style={{ borderBottom: "none" }} />
                         <td className="num" data-align="right" style={{ color: K.positive, borderBottom: "none" }}>Rs. {Math.round(allocated.deployed).toLocaleString()}</td>
@@ -154,7 +154,7 @@ function CashAllocator({ result }) {
                   </table>
                 </div>
                 {allocated.leftover > 0 && (
-                  <div style={{ marginTop: SP.sm, padding: `${SP.sm}px ${SP.md}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 12.5, color: K.warning }}>
+                  <div style={{ marginTop: SP.sm, padding: `${SP.sm}px ${SP.md}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 13, color: K.warning }}>
                     Rs. {Math.round(allocated.leftover).toLocaleString()} undeployed — fractional units floored to whole shares. Hold as cash or increase positions.
                   </div>
                 )}
@@ -175,20 +175,20 @@ function CashAllocator({ result }) {
                 return (
                   <div key={sec} style={{ marginBottom: SP.md + 2 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                      <span style={{ fontSize: 12, color: sColor }}>{sec}</span>
-                      <span style={{ fontSize: 13, color: K.text, fontFamily: K.fontMono }}>{(w * 100).toFixed(1)}%</span>
+                      <span style={{ fontSize: 13, color: sColor }}>{sec}</span>
+                      <span style={{ fontSize: 14, color: K.text, fontFamily: K.fontMono }}>{(w * 100).toFixed(1)}%</span>
                     </div>
                     <div style={{ height: 5, background: K.surfaceElevated, borderRadius: 2, overflow: "hidden" }}>
                       <div style={{ height: "100%", width: `${(w / maxW) * 100}%`, background: sColor, borderRadius: 2, transition: "width 0.4s ease" }} />
                     </div>
-                    <div style={{ fontSize: 11, color: K.textMuted, marginTop: 3 }}>
+                    <div style={{ fontSize: 13, color: K.textMuted, marginTop: 3 }}>
                       Rs. {Math.round(w * allocated.cash).toLocaleString()}
                     </div>
                   </div>
                 );
               });
             })()}
-            <div style={{ marginTop: SP.lg, padding: `${SP.md}px ${SP.md + 2}px`, background: K.surfaceElevated, borderRadius: RADIUS.sm, border: `1px solid ${K.border}`, fontSize: 12, color: K.textMuted, lineHeight: 1.7 }}>
+            <div style={{ marginTop: SP.lg, padding: `${SP.md}px ${SP.md + 2}px`, background: K.surfaceElevated, borderRadius: RADIUS.sm, border: `1px solid ${K.border}`, fontSize: 13, color: K.textMuted, lineHeight: 1.7 }}>
               <div style={{ color: K.textSecondary, fontWeight: 600, marginBottom: SP.xs }}>Scoring method</div>
               Signal (topological + ensemble) with a 40% momentum blend, capped at {(RISK_CONCENTRATION[riskMode] * 100).toFixed(0)}% per stock ({modeLabels[riskMode]} mode). Units floored to whole shares. Verify live prices before executing.
             </div>
@@ -196,7 +196,7 @@ function CashAllocator({ result }) {
         </div>
 
         <hr className="divider" />
-        <div style={{ marginBottom: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 12.5, color: K.warning }}>
+        <div style={{ marginBottom: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 13, color: K.warning }}>
           Monte Carlo simulation based on historical statistics — not a financial forecast.
         </div>
         {allocated.projection && (

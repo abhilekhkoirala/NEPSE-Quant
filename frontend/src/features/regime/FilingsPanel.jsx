@@ -45,69 +45,69 @@ function FilingsPanel() {
   };
 
   const nrb = data?.nrbMacro;
-  const stanceCol = nrb?.stance === "accommodative" ? K.positive : nrb?.stance === "tightening" ? K.negative : K.warning;
+  const stanceCol = nrb?.stance === "accommodative" ? K.positive : nrb?.stance === "tightening" ? K.negative : K.text;
   const catalysts = (data?.recentCatalysts || []).slice(0, 8);
   const modeBadge = data?.extractor_mode?.startsWith("inkling-2")
-    ? `Inkling-2 (${data.inkling_model})`
-    : "Deterministic Offline Parser (Inkling-2 Ready)";
+    ? "Inkling-2"
+    : "Rule-based parser";
 
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: SP.md, flexWrap: "wrap", gap: SP.sm }}>
-        <SL style={{ marginBottom: 0 }}>NRB Macro &amp; NEPSE Filings Intelligence</SL>
+        <SL style={{ marginBottom: 0 }}>NRB policy and company filings</SL>
         <div style={{ display: "flex", alignItems: "center", gap: SP.md }}>
-          <span style={{ fontSize: 11, fontFamily: K.fontMono, color: K.textMuted }}>
-            Engine: <span style={{ color: K.textSecondary }}>{modeBadge}</span>
+          <span style={{ fontSize: 13, fontFamily: K.fontMono, color: K.textMuted }}>
+            Read by <span style={{ color: K.textSecondary }}>{modeBadge}</span>
           </span>
-          <button onClick={onRefresh} disabled={refreshing} className="btn btn-ghost" style={{ padding: "4px 10px", fontSize: 12 }}>
-            {refreshing ? "Extracting…" : "Refresh Filings"}
+          <button onClick={onRefresh} disabled={refreshing} className="btn btn-ghost" style={{ padding: "4px 10px", fontSize: 13 }}>
+            {refreshing ? "Extracting…" : "Refresh filings"}
           </button>
         </div>
       </div>
 
-      {err && <div style={{ fontSize: 12, color: K.negative, marginBottom: SP.sm }}>{err}</div>}
+      {err && <div style={{ fontSize: 13, color: K.negative, marginBottom: SP.sm }}>{err}</div>}
 
       <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "1fr 1.45fr", gap: SP.xl }}>
         {/* NRB Monetary Policy / Macro Card */}
-        <div style={{ padding: "12px 14px", border: `1px solid ${K.border}`, borderRadius: 6 }}>
-          <div style={{ fontSize: 11, color: K.textMuted, textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 6 }}>
-            Nepal Rastra Bank Monetary Policy
+        <div style={{ padding: "12px 0", borderTop: `1px solid ${K.border}` }}>
+          <div style={{ fontSize: 13, color: K.textMuted, marginBottom: 6 }}>
+            NRB policy
           </div>
           {nrb ? (
             <>
               <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginBottom: 6 }}>
-                <span style={{ fontSize: 18, fontWeight: 600, color: stanceCol, textTransform: "uppercase", fontFamily: K.fontMono }}>
+                <span style={{ fontSize: 18, fontWeight: 600, color: stanceCol, textTransform: "capitalize" }}>
                   {nrb.stance}
                 </span>
-                <span style={{ fontSize: 12, fontFamily: K.fontMono, color: K.textSecondary }}>
+                <span style={{ fontSize: 13, fontFamily: K.fontMono, color: K.textSecondary }}>
                   Scale {(nrb.macro_exposure_scale * 100).toFixed(0)}% · Margin: {nrb.margin_lending_stance}
                 </span>
               </div>
-              <div style={{ fontSize: 12, color: K.textSecondary, lineHeight: 1.5, marginBottom: SP.sm }}>
+              <div style={{ fontSize: 13, color: K.textSecondary, lineHeight: 1.5, marginBottom: SP.sm }}>
                 {nrb.summary}
               </div>
               {nrb.cited_signals?.length > 0 && (
-                <ul style={{ margin: "0 0 8px 16px", padding: 0, fontSize: 11, color: K.textMuted, lineHeight: 1.5 }}>
+                <ul style={{ margin: "0 0 8px 16px", padding: 0, fontSize: 13, color: K.textMuted, lineHeight: 1.5 }}>
                   {nrb.cited_signals.slice(0, 3).map((s, idx) => <li key={idx}>{s}</li>)}
                 </ul>
               )}
               {safeUrl(nrb.source_url) && (
-                <a href={safeUrl(nrb.source_url)} target="_blank" rel="noreferrer" style={{ fontSize: 11, color: K.textSecondary, textDecoration: "underline" }}>
+                <a href={safeUrl(nrb.source_url)} target="_blank" rel="noreferrer" style={{ fontSize: 13, color: K.textSecondary, textDecoration: "underline" }}>
                   Source PDF: {nrb.source_title || "NRB Official Document"} ({nrb.pages || "?"}p)
                 </a>
               )}
             </>
           ) : (
-            <div style={{ fontSize: 12, color: K.textMuted }}>
-              No NRB monetary policy PDFs parsed yet — click Refresh Filings to run Stage 1 extraction.
+            <div style={{ fontSize: 13, color: K.textMuted }}>
+              No NRB monetary policy PDFs parsed yet — click Refresh filings to run Stage 1 extraction.
             </div>
           )}
         </div>
 
         {/* Recent NEPSE Corporate Filings & Catalysts */}
         <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: 11, color: K.textMuted, textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 6 }}>
-            Live Corporate Catalysts ({data?.ticker_count || 0} tagged equities · Live-Only Overlay)
+          <div style={{ fontSize: 13, color: K.textMuted, marginBottom: 6 }}>
+            Latest filings, {data?.ticker_count || 0} stocks tagged
           </div>
           {catalysts.length > 0 ? (
             <div>
@@ -118,21 +118,21 @@ function FilingsPanel() {
                 return (
                   <div key={idx} style={{ ...ROW, padding: "7px 0", alignItems: "flex-start", gap: 10 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, minWidth: 130 }}>
-                      <span style={{ fontFamily: K.fontMono, fontWeight: 600, color: K.text, fontSize: 12 }}>
+                      <span style={{ fontFamily: K.fontMono, fontWeight: 600, color: K.text, fontSize: 13 }}>
                         {(c.tickers || []).join(",")}
                       </span>
-                      <span style={{ fontSize: 10, fontFamily: K.fontMono, color: badge.tone, border: `1px solid ${badge.tone}`, borderRadius: 4, padding: "1px 5px" }}>
+                      <span style={{ fontSize: 12, fontFamily: K.fontMono, color: badge.tone, border: `1px solid ${badge.tone}`, borderRadius: 4, padding: "1px 5px" }}>
                         {badge.text}
                       </span>
                     </div>
-                    <div style={{ fontSize: 12, color: K.textSecondary, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    <div style={{ fontSize: 13, color: K.textSecondary, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {url ? (
                         <a href={url} target="_blank" rel="noreferrer" style={{ color: K.textSecondary, textDecoration: "none" }} title={c.summary}>
                           {c.summary}
                         </a>
                       ) : c.summary}
                     </div>
-                    <span style={{ fontFamily: K.fontMono, fontSize: 11, flexShrink: 0, color: c.catalyst_score >= 0 ? K.positive : K.negative }}>
+                    <span style={{ fontFamily: K.fontMono, fontSize: 13, flexShrink: 0, color: c.catalyst_score >= 0 ? K.positive : K.negative }}>
                       {scoreStr}
                     </span>
                   </div>
@@ -140,7 +140,7 @@ function FilingsPanel() {
               })}
             </div>
           ) : (
-            <div style={{ fontSize: 12, color: K.textMuted }}>
+            <div style={{ fontSize: 13, color: K.textMuted }}>
               No ticker-tagged corporate notices loaded yet.
             </div>
           )}

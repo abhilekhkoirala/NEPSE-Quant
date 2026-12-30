@@ -23,8 +23,8 @@ function OptimalHoldings({ result, refreshKey }) {
     return () => { cancelled = true; };
   }, [result.id, refreshKey]);
 
-  if (error) return <div style={{ padding: SP.md, fontSize: 13, color: K.negative }}>{error.message}</div>;
-  if (!data) return <div style={{ padding: SP.md, fontSize: 13, color: K.textSecondary }}>Loading optimal holdings…</div>;
+  if (error) return <div style={{ padding: SP.md, fontSize: 14, color: K.negative }}>{error.message}</div>;
+  if (!data) return <div style={{ padding: SP.md, fontSize: 14, color: K.textSecondary }}>Loading optimal holdings…</div>;
 
   const { pricedValue, hasPriceData, optimalHoldings, closedStocks, totalWeight, totalValue, sectorData, projection } = data;
   const STALE_WINDOW = 30;
@@ -37,7 +37,7 @@ function OptimalHoldings({ result, refreshKey }) {
     <div>
       <MetricRow columns={4} items={[
         { label: "Portfolio Value", value: hasPriceData ? `Rs. ${Math.round(pricedValue).toLocaleString()}` : "—", tone: "accent", hint: !hasPriceData ? "Upload portfolio CSV above" : null },
-        { label: "Optimal Positions", value: optimalHoldings.length, tone: "positive" },
+        { label: "Optimal Positions", value: optimalHoldings.length, tone: "neutral" },
         { label: "Capital Deployed", value: `${(totalWeight * 100).toFixed(1)}%`, tone: "accent" },
         { label: "Regime", value: regimeLabel, color: regimeColor },
       ]} />
@@ -46,14 +46,14 @@ function OptimalHoldings({ result, refreshKey }) {
         <div style={{ minWidth: 0 }}>
           <SL right={`Target allocation from Rs.${hasPriceData ? Math.round(pricedValue).toLocaleString() : "—"}`}>Optimal Holdings</SL>
           {!hasPriceData && (
-            <div style={{ marginBottom: SP.md, padding: `${SP.sm + 2}px ${SP.md + 2}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 12.5, color: K.warning }}>
+            <div style={{ marginBottom: SP.md, padding: `${SP.sm + 2}px ${SP.md + 2}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 13, color: K.warning }}>
               No portfolio value detected — upload a portfolio CSV (columns: <span style={{ fontFamily: K.fontMono, color: K.text }}>Scrip</span>, <span style={{ fontFamily: K.fontMono, color: K.text }}>Current Balance</span>) to compute unit counts and target values.
             </div>
           )}
           {closedStocks.length > 0 && (
-            <div style={{ marginBottom: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.negative}14`, border: `1px solid ${K.negative}33`, borderRadius: RADIUS.sm, fontSize: 12.5, color: K.negative, display: "flex", justifyContent: "space-between", alignItems: "center", gap: SP.sm, flexWrap: "wrap" }}>
+            <div style={{ marginBottom: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.negative}14`, border: `1px solid ${K.negative}33`, borderRadius: RADIUS.sm, fontSize: 13, color: K.negative, display: "flex", justifyContent: "space-between", alignItems: "center", gap: SP.sm, flexWrap: "wrap" }}>
               <span><strong>{closedStocks.length} closed/halted stock{closedStocks.length > 1 ? "s" : ""} excluded</strong> — no price movement in the last {STALE_WINDOW} sessions</span>
-              <span style={{ color: K.textMuted, fontSize: 11.5 }}>{closedStocks.join(", ")}</span>
+              <span style={{ color: K.textMuted, fontSize: 13 }}>{closedStocks.join(", ")}</span>
             </div>
           )}
           <div className="data-table-scroll">
@@ -78,12 +78,12 @@ function OptimalHoldings({ result, refreshKey }) {
                       <td className="num" data-align="right" style={{ color: K.textMuted }}>{i + 1}</td>
                       <td>
                         <span style={{ color: K.text, fontFamily: K.fontMono, fontWeight: 600 }}>{h.ticker}</span>
-                        <span style={{ fontSize: 11, color: sColor, marginLeft: SP.xs + 2 }}>{h.sector}</span>
+                        <span style={{ fontSize: 13, color: sColor, marginLeft: SP.xs + 2 }}>{h.sector}</span>
                       </td>
                       <td data-align="right">
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 5 }}>
                           <div style={{ width: Math.max(2, (h.weight / (optimalHoldings[0]?.weight || 1)) * 46), height: 5, background: K.positive, borderRadius: 2 }} />
-                          <span className="num" style={{ color: K.positive, fontSize: 11.5 }}>{(h.weight * 100).toFixed(1)}%</span>
+                          <span className="num" style={{ color: K.positive, fontSize: 13 }}>{(h.weight * 100).toFixed(1)}%</span>
                         </div>
                       </td>
                       <td className="num" data-align="right" style={{ color: h.signal > 0 ? K.positive : K.negative }}>{h.signal.toFixed(4)}</td>
@@ -98,7 +98,7 @@ function OptimalHoldings({ result, refreshKey }) {
               </tbody>
               <tfoot>
                 <tr style={{ fontWeight: 600 }}>
-                  <td colSpan={2} style={{ color: K.textMuted, fontSize: 11, borderBottom: "none" }}>Total</td>
+                  <td colSpan={2} style={{ color: K.textMuted, fontSize: 13, borderBottom: "none" }}>Total</td>
                   <td className="num" data-align="right" style={{ color: K.positive, borderBottom: "none" }}>{(totalWeight * 100).toFixed(1)}%</td>
                   <td style={{ borderBottom: "none" }} />
                   <td className="num" data-align="right" style={{ color: K.text, borderBottom: "none" }}>{hasPriceData ? `Rs. ${Math.round(totalValue).toLocaleString()}` : "—"}</td>
@@ -108,7 +108,7 @@ function OptimalHoldings({ result, refreshKey }) {
             </table>
           </div>
           {optimalHoldings.some(h => h.units === 0 && hasPriceData) && (
-            <div style={{ marginTop: SP.sm, padding: `${SP.sm}px ${SP.md}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 12.5, color: K.warning }}>
+            <div style={{ marginTop: SP.sm, padding: `${SP.sm}px ${SP.md}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 13, color: K.warning }}>
               <strong>"&lt; 1 unit"</strong> means your portfolio value × this stock's weight is less than one share's price. You'd need a larger portfolio (or higher weight) to hold even a single share.
             </div>
           )}
@@ -122,14 +122,14 @@ function OptimalHoldings({ result, refreshKey }) {
             return (
               <div key={s.sector} style={{ marginBottom: SP.md + 2 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                  <span style={{ fontSize: 12, color: sColor }}>{s.sector}</span>
-                  <span style={{ fontSize: 13, color: K.text, fontFamily: K.fontMono }}>{s.weight.toFixed(1)}%</span>
+                  <span style={{ fontSize: 13, color: sColor }}>{s.sector}</span>
+                  <span style={{ fontSize: 14, color: K.text, fontFamily: K.fontMono }}>{s.weight.toFixed(1)}%</span>
                 </div>
                 <div style={{ height: 5, background: K.surfaceElevated, borderRadius: 2, overflow: "hidden" }}>
                   <div style={{ height: "100%", width: `${Math.min(100, (s.weight / (sectorData[0]?.weight || 1)) * 100)}%`, background: sColor, borderRadius: 2, transition: "width 0.4s ease" }} />
                 </div>
                 {hasPriceData && (
-                  <div style={{ fontSize: 11, color: K.textMuted, marginTop: 3 }}>
+                  <div style={{ fontSize: 13, color: K.textMuted, marginTop: 3 }}>
                     Rs. {Math.round(pricedValue * s.weight / 100).toLocaleString()}
                   </div>
                 )}
@@ -137,30 +137,30 @@ function OptimalHoldings({ result, refreshKey }) {
             );
           })}
           <div style={{ marginTop: SP.lg, padding: `${SP.md}px ${SP.md + 2}px`, background: K.surfaceElevated, borderRadius: RADIUS.sm, border: `1px solid ${K.border}` }}>
-            <div style={{ fontSize: 11, color: K.textMuted, marginBottom: SP.xs }}>Cash / Undeployed</div>
+            <div style={{ fontSize: 13, color: K.textMuted, marginBottom: SP.xs }}>Cash / Undeployed</div>
             <div style={{ fontSize: 18, color: K.warning, fontFamily: K.fontMono }}>
               {(Math.max(0, 1 - totalWeight) * 100).toFixed(1)}%
             </div>
             {hasPriceData && (
-              <div style={{ fontSize: 12, color: K.textMuted, marginTop: 4 }}>
+              <div style={{ fontSize: 13, color: K.textMuted, marginTop: 4 }}>
                 Rs. {Math.round(pricedValue * Math.max(0, 1 - totalWeight)).toLocaleString()}
               </div>
             )}
           </div>
-          <div style={{ marginTop: SP.md, fontSize: 11.5, color: K.textMuted, lineHeight: 1.7 }}>
+          <div style={{ marginTop: SP.md, fontSize: 13, color: K.textMuted, lineHeight: 1.7 }}>
             Weights are regime-adjusted ({regimeLabel} mode). Units are floored to whole shares. Always verify prices before trading.
           </div>
         </div>
       </div>
 
       <hr className="divider" />
-      <div style={{ marginBottom: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 12.5, color: K.warning }}>
+      <div style={{ marginBottom: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: `${K.warning}1A`, border: `1px solid ${K.warning}4D`, borderRadius: RADIUS.sm, fontSize: 13, color: K.warning }}>
         Monte Carlo simulation based on historical statistics — not a financial forecast.
       </div>
       {hasPriceData && projection ? (
         <ProjectionChart data={projection} color={K.positive} title={`5-Year Projection · Optimal Holdings · Base: Rs. ${Math.round(pricedValue).toLocaleString()}`} initialValue={pricedValue} />
       ) : (
-        <div style={{ padding: SP.xl, textAlign: "center", color: K.textSecondary, fontSize: 13 }}>
+        <div style={{ padding: SP.xl, textAlign: "center", color: K.textSecondary, fontSize: 14 }}>
           Upload a portfolio CSV with priced holdings to generate a 5-year projection.
         </div>
       )}

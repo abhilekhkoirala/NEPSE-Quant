@@ -10,6 +10,7 @@ const pct2 = (v) => `${(v * 100).toFixed(2)}%`;
 function Params({ params, setParams, onRun, running }) {
   const [local, setLocal] = useState({ ...params });
   const [preset, setPreset] = useState(null);
+  const [open, setOpen] = useState(false); // phones only; always open on wider screens
   useEffect(() => { setLocal({ ...params }); }, [params]);
   const up = (k, v) => { setLocal(p => ({ ...p, [k]: v })); setPreset(null); };
 
@@ -24,31 +25,27 @@ function Params({ params, setParams, onRun, running }) {
   };
 
   return (<div>
-    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: SP.lg, flexWrap: "wrap", gap: SP.sm }}>
-      <SL style={{ marginBottom: 0 }}>Strategy Parameters</SL>
-      <div style={{ display: "flex", alignItems: "center", gap: SP.md }}>
-        <div style={{ display: "flex" }}>
-          {[["preserve", "Preserve"], ["balanced", "Balanced"], ["growth", "Growth"]].map(([key, label], i) => (
-            <button
-              key={key}
-              onClick={() => applyPreset(key)}
-              className={`btn-segment${preset === key ? " active" : ""}`}
-              style={{ borderRadius: i === 0 ? "6px 0 0 6px" : i === 2 ? "0 6px 6px 0" : 0, marginLeft: i > 0 ? -1 : 0 }}
-            >{label}</button>
-          ))}
-        </div>
-        <button onClick={() => onRun({ ...local })} disabled={running} className={running ? "btn btn-ghost" : "btn btn-primary"}>{running ? "Running…" : "Run Backtest"}</button>
-      </div>
+    <SL>Settings</SL>
+    <div style={{ display: "flex", marginBottom: SP.md }}>
+      {[["preserve", "Preserve"], ["balanced", "Balanced"], ["growth", "Growth"]].map(([key, label], i) => (
+        <button key={key} onClick={() => applyPreset(key)} aria-pressed={preset === key}
+          className={`btn-segment${preset === key ? " active" : ""}`}
+          style={{ flex: 1, borderRadius: i === 0 ? "6px 0 0 6px" : i === 2 ? "0 6px 6px 0" : 0, marginLeft: i > 0 ? -1 : 0 }}
+        >{label}</button>
+      ))}
     </div>
+    <button onClick={() => onRun({ ...local })} disabled={running} className={`btn btn-lg ${running ? "btn-ghost" : "btn-primary"}`} style={{ width: "100%", justifyContent: "center", marginBottom: SP.lg }}>{running ? "Running…" : "Run backtest"}</button>
+    <button className="link phone-only" aria-expanded={open} onClick={() => setOpen(o => !o)}>{open ? "Hide the settings" : "Change the settings"}</button>
 
-    <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: `0 ${SP.xl}px` }}>
+    <div className={`param-sliders${open ? " open" : ""}`}>
+    <div>
       <Slider label="Top N holdings" hint="Concentrated global equity count (2× rank-buffer hysteresis)." min={8} max={40} step={1} value={local.topN ?? 18} onChange={v => up("topN", v)} format={(v) => `${v} stocks`} />
       <Slider label="Trend gate MA" hint="NEPSE Index SMA dual-momentum filter (0d = off)." min={0} max={200} step={10} value={local.trendMA ?? 100} onChange={v => up("trendMA", v)} format={(v) => v === 0 ? "Off" : `${v}d`} />
       <Slider label="Rebalance" hint="Trading days between scheduled rebalances (saves NEPSE fees)." min={20} max={80} step={5} value={local.emb ?? 40} onChange={v => up("emb", v)} format={(v) => `${v}d`} />
       <Slider label="Momentum tilt" hint="Weight on 52w-high & sector momentum vs low-vol & topology." min={0} max={0.60} step={0.05} value={local.momBlend ?? 0.55} onChange={v => up("momBlend", v)} format={pct0} />
     </div>
 
-    <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: `0 ${SP.xl}px` }}>
+    <div>
       <Slider label="Bear floor" hint="Minimum equity exposure when NEPSE is below its Trend Gate MA." min={0} max={0.50} step={0.05} value={local.bearFloor ?? 0} onChange={v => up("bearFloor", v)} format={pct0} />
       <Slider label="Cash yield" hint="Annualised FD/call yield earned on cash reserves (0% = conservative)." min={0} max={0.08} step={0.005} value={local.cashYield ?? 0} onChange={v => up("cashYield", v)} format={pct1} />
       <Slider label="Lookback" min={60} max={300} step={20} value={local.win} onChange={v => up("win", v)} format={(v) => `${v}d`} />
@@ -56,17 +53,18 @@ function Params({ params, setParams, onRun, running }) {
     </div>
 
     <div style={{ borderTop: `1px solid ${K.border}`, marginTop: SP.sm, paddingTop: SP.lg }}>
-      <div className="section-eyebrow" style={{ marginBottom: SP.md }}>Risk Controls</div>
-      <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: `0 ${SP.xl}px` }}>
+      <div style={{ fontSize: 14, fontWeight: 600, marginBottom: SP.md }}>Risk controls</div>
+      <div>
         <Slider label="Crisis exposure" hint="Exposure kept during crisis. Higher = more aggressive." min={0.10} max={1.0} step={0.05} value={local.crisisScale} onChange={v => up("crisisScale", v)} format={pct0} />
         <Slider label="Stress exposure" hint="Exposure kept during stress. 100% = no reduction." min={0.50} max={1.20} step={0.05} value={local.stressScale} onChange={v => up("stressScale", v)} format={pct0} />
         <Slider label="Max drawdown" hint="Drawdown before the risk shield triggers. Higher = more tolerant." min={0.05} max={0.40} step={0.01} value={local.ddFloor} onChange={v => up("ddFloor", v)} format={pct0} />
         <Slider label="Stop loss" hint="Per-stock loss before forced exit. Higher = more room to recover." min={0.03} max={0.30} step={0.01} value={local.stopLoss} onChange={v => up("stopLoss", v)} format={pct0} />
       </div>
-      <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: `0 ${SP.xl}px` }}>
+      <div>
         <Slider label="Max position" hint="Max weight per stock. Higher = more concentrated bets." min={0.08} max={0.35} step={0.01} value={local.maxPos} onChange={v => up("maxPos", v)} format={pct0} />
         <Slider label="Target volatility" hint="Downside volatility target for position sizing." min={0.10} max={0.35} step={0.01} value={local.targetVol} onChange={v => up("targetVol", v)} format={pct0} />
       </div>
+    </div>
     </div>
   </div>);
 }

@@ -7,6 +7,7 @@
 import { Router } from "express";
 import { sendError } from "./_utils.js";
 import { getCurrent } from "../services/pipelineService.js";
+import { buildMarketHistory } from "../quant/marketHistory.js";
 
 const router = Router();
 
@@ -34,7 +35,17 @@ router.get("/", (req, res) => {
 // data for the Regime tab's history view).
 router.get("/history", (req, res) => {
   const result = requireCurrent(res); if (!result) return;
-  res.json({ regimeSeries: result.regimeSeries });
+  // A reading at `day` uses returns before that index, so its last known
+  // close is dates[day].
+  const regimeSeries = result.regimeSeries.map(p => ({ ...p, date: result.dates?.[p.day] ?? null }));
+  res.json({
+    regimeSeries,
+    market: buildMarketHistory({
+      benchmarkSeries: result.benchmarkSeries, dates: result.dates, regimeSeries: result.regimeSeries,
+      lastLevel: result.benchmarkLastLevel, label: result.benchmarkLabel,
+    }),
+    asOfDate: result.dates?.[result.dates.length - 1] ?? null,
+  });
 });
 
 export default router;

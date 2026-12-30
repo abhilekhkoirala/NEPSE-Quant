@@ -10,7 +10,7 @@ function PortfolioSnapshot({ result }) {
   const shown = holdings.reduce((a, d) => a + d.weight, 0);
   const restCount = held.length - holdings.length;
   return (<>
-    <SL>Current Holdings</SL>
+    <SL>What the model holds</SL>
     <div style={{ marginBottom: SP.lg }}>
       {holdings.map(h => (
         <div key={h.ticker} style={ROW}>
@@ -18,10 +18,10 @@ function PortfolioSnapshot({ result }) {
           <span style={{ fontFamily: K.fontMono, color: K.textSecondary }}>{(h.weight * 100).toFixed(1)}%</span>
         </div>
       ))}
-      {holdings.length === 0 && <div style={{ fontSize: 13, color: K.textSecondary, padding: "8px 0" }}>No active positions</div>}
-      {restCount > 0 && <div style={{ fontSize: 12, color: K.textMuted, padding: "8px 0" }}>+ {restCount} more · {((1 - shown) * 100).toFixed(1)}% remaining</div>}
+      {holdings.length === 0 && <div style={{ fontSize: 14, color: K.textSecondary, padding: "8px 0" }}>Nothing right now. The model is in cash.</div>}
+      {restCount > 0 && <div style={{ fontSize: 13, color: K.textMuted, padding: "8px 0" }}>+ {restCount} more · {((1 - shown) * 100).toFixed(1)}% remaining</div>}
     </div>
-    <SL>Performance &amp; Risk</SL>
+    <SL>Model track record</SL>
     <div>
       <div style={ROW}><span style={{ color: K.textSecondary }}>Total Return</span><span style={{ fontFamily: K.fontMono, color: result.m.totRet > 0 ? K.positive : K.negative }}>{result.m.totRet}%</span></div>
       <div style={ROW}><span style={{ color: K.textSecondary }}>Sharpe</span><span style={{ fontFamily: K.fontMono, color: result.m.sharpe > 0.5 ? K.positive : K.text }}>{result.m.sharpe}</span></div>

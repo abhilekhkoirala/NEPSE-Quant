@@ -31,7 +31,7 @@ function Heatmap({ corr, n }) {
         } else {
           const v = corr[rowOff + j] || 0;
           const a = Math.min(0.85, Math.abs(v) * 0.85).toFixed(2);
-          ctx.fillStyle = v > 0 ? `rgba(91,141,239,${a})` : `rgba(229,72,77,${a})`;
+          ctx.fillStyle = v > 0 ? `rgba(110,155,242,${a})` : `rgba(240,104,108,${a})`;
         }
         ctx.fillRect(j * cell, y, drawSize, drawSize);
       }

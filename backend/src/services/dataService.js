@@ -20,7 +20,7 @@ import { spawn } from "child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { parseCSVData, parseSectorCSV, parseIndexCSV, parseTurnoverCSV } from "../data/csv.js";
+import { parseCSVData, parseSectorCSV, parseIndexCSV, lastIndexLevel, parseTurnoverCSV } from "../data/csv.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = join(__dirname, "..", "..", "data");
@@ -58,7 +58,9 @@ function loadRaw() {
   const raw = parseCSVData(readFileSync(CSV_OUT, "utf8"), secMeta);
   if (existsSync(INDEX_OUT)) {
     try {
-      raw.benchmarkReturns = parseIndexCSV(readFileSync(INDEX_OUT, "utf8"), raw.dates);
+      const indexText = readFileSync(INDEX_OUT, "utf8");
+      raw.benchmarkReturns = parseIndexCSV(indexText, raw.dates);
+      raw.benchmarkLastLevel = lastIndexLevel(indexText, raw.dates);
     } catch (e) {
       console.warn("[data] Failed to parse nepse_index.csv:", e.message);
     }
