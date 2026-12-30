@@ -42,6 +42,7 @@ Ideas for taking **NEPSE-Quant** ([n-quant.cloud.run](https://n-quant.cloud.run)
   - A stock in your portfolio hits its stop-loss or drops out of the rank buffer
   - Brain 2 detects a red flag, lock-in expiry warning, or major bonus/right-share announcement on a held or top-ranked ticker
 - **Scraper health & freshness monitoring**: Surface the last successful scrape timestamp, per-source status (Merolagani, NRB, ShareSansar, NepseAlpha), and automatic retry notifications if a source breaks its HTML/API schema.
+- **User login so a portfolio follows you across devices**: Uploaded holdings and custom backtest settings are currently tied to one browser (an anonymous cookie, kept in server memory for up to 12 hours and lost on every restart or deploy). Add sign-in and save them per account, so the same portfolio shows on phone and laptop. Include sign-out and a way to delete saved holdings.
 - **Optional persistence & multi-portfolio support**: If expanding beyond a single personal workspace, add Firebase Auth + Firestore (or Postgres) for saved watchlists, multiple strategies (`Preserve` / `Balanced` / `Growth`), and personal trade journals.
 
 ---
