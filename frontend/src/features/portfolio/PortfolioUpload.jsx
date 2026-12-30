@@ -37,14 +37,14 @@ function PortfolioUpload({ onUploaded }) {
         onDragLeave={() => setDragActive(false)}
         onDrop={(e) => { e.preventDefault(); setDragActive(false); const f = e.dataTransfer.files?.[0]; if (f) handleFile(f); }}
       >
-        <span style={{ fontSize: 13, color: K.textSecondary }}>
+        <span style={{ fontSize: 14, color: K.textSecondary }}>
           <span style={{ color: K.accent, fontWeight: 500 }}>Choose a file</span> or drag and drop portfolio.csv
         </span>
         <input type="file" accept=".csv" style={{ display: "none" }} onChange={e => e.target.files[0] && handleFile(e.target.files[0])} />
       </label>
-      {status === "loading" && <div style={{ fontSize: 12, color: K.textMuted, marginTop: SP.xs }}>Uploading…</div>}
-      {status === "ok" && <div style={{ fontSize: 12, color: K.positive, marginTop: SP.xs }}>{message}</div>}
-      {status === "error" && <div style={{ fontSize: 12, color: K.negative, marginTop: SP.xs }}>{message}</div>}
+      {status === "loading" && <div style={{ fontSize: 13, color: K.textMuted, marginTop: SP.xs }}>Uploading…</div>}
+      {status === "ok" && <div style={{ fontSize: 13, color: K.positive, marginTop: SP.xs }}>{message}</div>}
+      {status === "error" && <div style={{ fontSize: 13, color: K.negative, marginTop: SP.xs }}>{message}</div>}
     </div>
   );
 }

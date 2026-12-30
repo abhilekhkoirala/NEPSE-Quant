@@ -1,10 +1,7 @@
-// Top-bar nav item — plain text, underline active state (bottom border +
-// stronger weight), no icon. Icons were dropped from primary navigation
-// deliberately: at six items, text alone reads faster than icon+label
-// ever did, and it keeps the bar from looking like a mobile tab strip.
+// Plain text menu item. The current page is brighter and heavier, nothing else.
 function NavItem({ label, active, onClick }) {
   return (
-    <button onClick={onClick} className={`topbar-nav-item${active ? " active" : ""}`}>
+    <button onClick={onClick} aria-current={active ? "page" : undefined} className={`topbar-nav-item${active ? " active" : ""}`}>
       {label}
     </button>
   );

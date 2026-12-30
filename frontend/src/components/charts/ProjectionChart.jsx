@@ -8,7 +8,7 @@ import { SL } from "../layout/Panel.jsx";
 // component only ever receives the finished { label, p10..p90 }[] series
 // to plot, whatever it's for (Optimal Holdings, Cash Allocator, or the
 // Portfolio tab).
-function ProjectionChart({ data, color = K.positive, title, initialValue }) {
+function ProjectionChart({ data, color = K.text, title, initialValue }) {
   if (!data || data.length === 0) return null;
   const finalP50 = data[data.length - 1]?.p50 ?? initialValue;
   const gain = initialValue > 0 ? ((finalP50 / initialValue - 1) * 100).toFixed(1) : "\u2014";
@@ -18,7 +18,7 @@ function ProjectionChart({ data, color = K.positive, title, initialValue }) {
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: SP.sm }}>
         <SL style={{ marginBottom: 0 }}>{title}</SL>
-        <span style={{ fontSize: 12, color: gainColor, fontFamily: K.fontMono }}>
+        <span style={{ fontSize: 13, color: gainColor, fontFamily: K.fontMono }}>
           Median 5Y: {gain}% {"\u00b7"} Rs.{finalP50.toLocaleString()}
         </span>
       </div>
@@ -34,8 +34,8 @@ function ProjectionChart({ data, color = K.positive, title, initialValue }) {
               <stop offset="100%" stopColor={color} stopOpacity={0} />
             </linearGradient>
           </defs>
-          <XAxis dataKey="label" stroke={K.border} tick={{ fontSize: 11, fill: K.textMuted, fontFamily: K.fontUI }} interval={5} />
-          <YAxis stroke={K.border} tick={{ fontSize: 11, fill: K.textMuted, fontFamily: K.fontUI }} tickFormatter={(v) => `Rs.${(v / 1000).toFixed(0)}k`} domain={["auto", "auto"]} />
+          <XAxis dataKey="label" stroke={K.border} tick={{ fontSize: 13, fill: K.textMuted, fontFamily: K.fontUI }} interval={5} />
+          <YAxis stroke={K.border} tick={{ fontSize: 13, fill: K.textMuted, fontFamily: K.fontUI }} tickFormatter={(v) => `Rs.${(v / 1000).toFixed(0)}k`} domain={["auto", "auto"]} />
           <Tooltip {...TTP} formatter={(v) => [`Rs. ${Math.round(v).toLocaleString()}`, ""]} />
           <Area type="monotone" dataKey="p90" stroke="none" fill={`url(#pg90_${gid})`} name="90th pct" dot={false} />
           <Area type="monotone" dataKey="p75" stroke="none" fill={`url(#pg75_${gid})`} name="75th pct" dot={false} />
@@ -48,7 +48,7 @@ function ProjectionChart({ data, color = K.positive, title, initialValue }) {
           <ReferenceLine y={initialValue} stroke={K.border} strokeDasharray="4 3" />
         </AreaChart>
       </ResponsiveContainer>
-      <div style={{ display: "flex", gap: SP.md, marginTop: SP.xs, fontSize: 11, color: K.textMuted, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", gap: SP.md, marginTop: SP.xs, fontSize: 13, color: K.textMuted, flexWrap: "wrap" }}>
         <span style={{ color }}>{"\u2014"} Median (50th)</span>
         <span style={{ color, opacity: 0.7 }}>{"\u2014"} 25th/75th</span>
         <span style={{ color, opacity: 0.4 }}>- - 10th/90th</span>

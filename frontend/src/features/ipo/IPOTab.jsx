@@ -96,26 +96,26 @@ function IPOTab({ result }) {
     <div>
       <div className="filter-bar">
         <div className="filter-bar-group">
-          <span className="pill" style={{ color: dataSource === "live" ? K.positive : K.warning, borderColor: dataSource === "live" ? `${K.positive}4D` : `${K.warning}4D` }}>
-            {dataSource === "live" ? "Live data · scrape_ipo.py" : "Illustrative data · run scrape_ipo.py for a live feed"}
+          <span className="pill" style={{ color: dataSource === "live" ? K.textSecondary : K.warning }}>
+            {dataSource === "live" ? "Live data" : "Example data, run scrape_ipo.py for a live feed"}
           </span>
-          {scrapeTime && <span style={{ fontSize: 11.5, color: K.textMuted }}>Last scraped {new Date(scrapeTime).toLocaleString()}</span>}
-          <button onClick={handleRefresh} disabled={refreshing || loading} className="btn btn-ghost" style={{ padding: "4px 12px", fontSize: 12 }}>
+          {scrapeTime && <span style={{ fontSize: 13, color: K.textMuted }}>Last scraped {new Date(scrapeTime).toLocaleString()}</span>}
+          <button onClick={handleRefresh} disabled={refreshing || loading} className="btn btn-ghost" style={{ padding: "4px 12px", fontSize: 13 }}>
             {refreshing ? "Refreshing…" : "↻ Refresh"}
           </button>
         </div>
-        <div style={{ fontSize: 12.5, color: K.textSecondary }}>
-          Regime <span style={{ color: regimeGood ? K.positive : K.negative, fontWeight: 600 }}>{titleCase(regime)}</span>
+        <div style={{ fontSize: 13, color: K.textSecondary }}>
+          Regime <span style={{ color: K.text, fontWeight: 600 }}>{titleCase(regime)}</span>
           <span style={{ margin: "0 8px" }}>·</span>
-          Timing <span style={{ color: regimeGood ? K.positive : K.warning }}>{regimeGood ? "Favourable" : "Caution"}</span>
+          Timing <span style={{ color: K.text }}>{regimeGood ? "Favourable" : "Caution"}</span>
         </div>
       </div>
 
       <MetricRow columns={4} items={[
-        { label: "Open Now", value: openCount, color: STATUS_COLORS.open },
-        { label: "Upcoming", value: upcomingCount, color: STATUS_COLORS.upcoming },
-        { label: "Best Open Score", value: bestOpen ? bestOpen.score.total : "—", tone: "accent" },
-        { label: "Market Regime", value: titleCase(regime), color: regimeGood ? K.positive : K.negative },
+        { label: "Open now", value: openCount },
+        { label: "Upcoming", value: upcomingCount },
+        { label: "Best open score", value: bestOpen ? bestOpen.score.total : "—", tone: "accent" },
+        { label: "Market regime", value: titleCase(regime), color: K.text },
       ]} />
 
       <hr className="divider" />
@@ -123,8 +123,8 @@ function IPOTab({ result }) {
       <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: sel ? "1fr 340px" : "1fr", gap: SP.xl, alignItems: "start" }}>
         <div style={{ minWidth: 0 }}>
           <div style={{ display: "flex", gap: SP.sm, marginBottom: SP.md, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}>
-            <SL style={{ marginBottom: 0 }} right={`${filtered.length} issues`}>IPO Calendar</SL>
-            <div style={{ display: "flex" }}>
+            <SL style={{ marginBottom: 0 }} right={`${filtered.length} issue${filtered.length === 1 ? "" : "s"}`}>Calendar</SL>
+            <div className="segments">
               {["all", "open", "upcoming", "approved", "allotment", "closed"].map((f, i, arr) => (
                 <button key={f} onClick={() => setFilter(f)} className={`btn-segment${filter === f ? " active" : ""}`} style={{ borderRadius: i === 0 ? "6px 0 0 6px" : i === arr.length - 1 ? "0 6px 6px 0" : 0, marginLeft: i > 0 ? -1 : 0 }}>
                   {f === "all" ? "All" : STATUS_LABELS[f]}
@@ -134,9 +134,9 @@ function IPOTab({ result }) {
           </div>
 
           {loading ? (
-            <div style={{ padding: SP.xxl, textAlign: "center", color: K.textSecondary, fontSize: 13 }}>Loading IPO data…</div>
+            <div style={{ padding: SP.xxl, textAlign: "center", color: K.textSecondary, fontSize: 14 }}>Loading IPO data…</div>
           ) : filtered.length === 0 ? (
-            <div style={{ padding: SP.xxl, textAlign: "center", color: K.textSecondary, fontSize: 13 }}>No IPOs match this filter.</div>
+            <div style={{ padding: SP.xxl, textAlign: "center", color: K.textSecondary, fontSize: 14 }}>No IPOs match this filter.</div>
           ) : (
             <div className="data-table-scroll">
               <table className="data-table">
@@ -154,21 +154,21 @@ function IPOTab({ result }) {
                 <tbody>
                   {filtered.map(ipo => {
                     const sc = ipo.score;
-                    const scColor = sc.total >= 70 ? K.positive : sc.total >= 45 ? K.warning : K.negative;
+                    const scColor = sc.total >= 45 ? K.text : K.textSecondary;
                     const ipoKey = selKey(ipo);
                     const isSelected = selected === ipoKey;
                     return (
                       <tr key={ipoKey} className={`clickable${isSelected ? " selected" : ""}`} onClick={() => setSelected(isSelected ? null : ipoKey)}>
                         <td>
-                          <div style={{ color: K.text, fontFamily: K.fontMono, fontWeight: 600, fontSize: 13 }}>{ipo.symbol || ipo.company?.split(" ")[0] || "—"}</div>
-                          <div style={{ color: K.textMuted, fontSize: 11, marginTop: 2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: 220 }}>{ipo.company}</div>
+                          <div style={{ color: K.text, fontFamily: K.fontMono, fontWeight: 600, fontSize: 14 }}>{ipo.symbol || ipo.company?.split(" ")[0] || "—"}</div>
+                          <div style={{ color: K.textMuted, fontSize: 13, marginTop: 2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: 220 }}>{ipo.company}</div>
                         </td>
                         <td className="num" data-align="right" style={{ color: K.textSecondary }}>{parseUnits(ipo.units)?.toLocaleString() ?? (ipo.publicShares ? ipo.publicShares.toLocaleString() : "—")}</td>
-                        <td style={{ color: K.textSecondary, fontSize: 12.5 }}>{stripHtml(ipo.open_date || ipo.openDate) || "—"}</td>
-                        <td style={{ color: K.textSecondary, fontSize: 12.5 }}>{stripHtml(ipo.close_date || ipo.closeDate) || "—"}</td>
-                        <td style={{ color: K.text, fontSize: 12.5, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: 150 }}>{ipo.issue_manager || ipo.issueManager || "—"}</td>
+                        <td style={{ color: K.textSecondary, fontSize: 13 }}>{stripHtml(ipo.open_date || ipo.openDate) || "—"}</td>
+                        <td style={{ color: K.textSecondary, fontSize: 13 }}>{stripHtml(ipo.close_date || ipo.closeDate) || "—"}</td>
+                        <td style={{ color: K.text, fontSize: 13, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: 150 }}>{ipo.issue_manager || ipo.issueManager || "—"}</td>
                         <td>
-                          <span style={{ fontSize: 11, padding: "2px 8px", background: `${STATUS_COLORS[ipo.statusKey]}1A`, border: `1px solid ${STATUS_COLORS[ipo.statusKey]}4D`, color: STATUS_COLORS[ipo.statusKey], borderRadius: RADIUS.sm }}>
+                          <span style={{ fontSize: 13, padding: "2px 8px", background: `${STATUS_COLORS[ipo.statusKey]}1A`, border: `1px solid ${STATUS_COLORS[ipo.statusKey]}4D`, color: STATUS_COLORS[ipo.statusKey], borderRadius: RADIUS.sm }}>
                             {STATUS_LABELS[ipo.statusKey]}
                             {ipo.subscribed != null && ipo.statusKey !== "upcoming" ? <span style={{ marginLeft: 4 }}>{ipo.subscribed}×</span> : null}
                           </span>
@@ -188,10 +188,10 @@ function IPOTab({ result }) {
             <div>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: SP.md }}>
                 <div>
-                  <div style={{ fontSize: 15, color: K.text, fontFamily: K.fontMono, fontWeight: 600, lineHeight: 1.4 }}>{sel.symbol || sel.company}</div>
-                  {sel.symbol && <div style={{ fontSize: 12, color: K.textMuted, marginTop: 3 }}>{sel.company}</div>}
+                  <div style={{ fontSize: 16, color: K.text, fontFamily: K.fontMono, fontWeight: 600, lineHeight: 1.4 }}>{sel.symbol || sel.company}</div>
+                  {sel.symbol && <div style={{ fontSize: 13, color: K.textMuted, marginTop: 3 }}>{sel.company}</div>}
                 </div>
-                <button onClick={() => setSelected(null)} style={{ background: "none", border: "none", color: K.textMuted, cursor: "pointer", fontSize: 15 }}>✕</button>
+                <button onClick={() => setSelected(null)} style={{ background: "none", border: "none", color: K.textMuted, cursor: "pointer", fontSize: 16 }}>✕</button>
               </div>
               {[
                 { label: "Sector", value: sel.sector },
@@ -204,7 +204,7 @@ function IPOTab({ result }) {
                 { label: "Status", value: STATUS_LABELS[sel.statusKey] },
                 { label: "Subscribed", value: sel.subscribed != null ? `${sel.subscribed}×` : "—" },
               ].filter(r => r.value && r.value !== "—" || ["Status", "Units"].includes(r.label)).map(r => (
-                <div key={r.label} style={{ display: "flex", justifyContent: "space-between", fontSize: 13, padding: `${SP.xs + 1}px 0`, borderBottom: `1px solid ${K.border}` }}>
+                <div key={r.label} style={{ display: "flex", justifyContent: "space-between", fontSize: 14, padding: `${SP.xs + 1}px 0`, borderBottom: `1px solid ${K.border}` }}>
                   <span style={{ color: K.textSecondary }}>{r.label}</span>
                   <span style={{ color: K.text }}>{r.value}</span>
                 </div>
@@ -212,15 +212,15 @@ function IPOTab({ result }) {
             </div>
 
             <div>
-              <SL>Opportunity Score</SL>
+              <SL>Score</SL>
               {(() => {
                 const sc = sel.score;
-                const scColor = sc.total >= 70 ? K.positive : sc.total >= 45 ? K.warning : K.negative;
+                const scColor = sc.total >= 45 ? K.text : K.textSecondary;
                 return (
                   <>
                     <div style={{ marginBottom: SP.lg }}>
                       <span style={{ fontSize: 26, color: scColor, fontFamily: K.fontMono, fontWeight: 600 }}>{sc.total}</span>
-                      <span style={{ fontSize: 12, color: K.textMuted, marginLeft: 6 }}>/ 100</span>
+                      <span style={{ fontSize: 13, color: K.textMuted, marginLeft: 6 }}>/ 100</span>
                     </div>
                     {[
                       { label: "Sector Alignment", val: sc.sectorScore, max: 40, note: "Avg signal of listed peers" },
@@ -230,13 +230,13 @@ function IPOTab({ result }) {
                     ].map(s => (
                       <div key={s.label} style={{ marginBottom: SP.md }}>
                         <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                          <span style={{ fontSize: 12, color: K.textSecondary }}>{s.label}</span>
-                          <span style={{ fontSize: 12, color: scColor, fontFamily: K.fontMono }}>{s.val} / {s.max}</span>
+                          <span style={{ fontSize: 13, color: K.textSecondary }}>{s.label}</span>
+                          <span style={{ fontSize: 13, color: scColor, fontFamily: K.fontMono }}>{s.val} / {s.max}</span>
                         </div>
                         <div style={{ height: 4, background: K.surfaceElevated, borderRadius: 2, overflow: "hidden" }}>
-                          <div style={{ height: "100%", width: `${(s.val / s.max) * 100}%`, background: scColor, borderRadius: 2 }} />
+                          <div style={{ height: "100%", width: `${(s.val / s.max) * 100}%`, background: K.accent, borderRadius: 2 }} />
                         </div>
-                        <div style={{ fontSize: 11, color: K.textMuted, marginTop: 2 }}>{s.note}</div>
+                        <div style={{ fontSize: 13, color: K.textMuted, marginTop: 2 }}>{s.note}</div>
                       </div>
                     ))}
                     {result?.signalData && (() => {
@@ -246,7 +246,7 @@ function IPOTab({ result }) {
                         <div style={{ marginTop: SP.md, borderTop: `1px solid ${K.border}`, paddingTop: SP.md }}>
                           <SL style={{ marginBottom: SP.sm }}>Listed Peers · {sel.sector}</SL>
                           {peers.map(p => (
-                            <div key={p.ticker} style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, padding: "4px 0" }}>
+                            <div key={p.ticker} style={{ display: "flex", justifyContent: "space-between", fontSize: 13, padding: "4px 0" }}>
                               <span style={{ color: K.text, fontFamily: K.fontMono, fontWeight: 600 }}>{p.ticker}</span>
                               <span style={{ color: p.signal > 0 ? K.positive : K.negative, fontFamily: K.fontMono }}>{p.signal > 0 ? "+" : ""}{p.signal.toFixed(4)}</span>
                             </div>
@@ -259,8 +259,8 @@ function IPOTab({ result }) {
               })()}
             </div>
 
-            <div style={{ fontSize: 12, color: K.textSecondary, lineHeight: 1.7, padding: `${SP.md}px`, background: K.surfaceElevated, border: `1px solid ${K.border}`, borderRadius: RADIUS.sm }}>
-              <div style={{ color: K.warning, fontWeight: 600, marginBottom: SP.xs, fontSize: 12 }}>Disclaimer</div>
+            <div style={{ fontSize: 13, color: K.textSecondary, lineHeight: 1.7, padding: `${SP.md}px`, background: K.surfaceElevated, border: `1px solid ${K.border}`, borderRadius: RADIUS.sm }}>
+              <div style={{ color: K.warning, fontWeight: 600, marginBottom: SP.xs, fontSize: 13 }}>Disclaimer</div>
               Scores are derived from market regime, sector signal momentum of already-listed peers, and issue type — not the IPO company's fundamentals, financials, or promoter quality. Review the prospectus from SEBON before applying.
             </div>
           </div>
@@ -268,8 +268,8 @@ function IPOTab({ result }) {
       </div>
 
       {!sel && (
-        <div style={{ marginTop: SP.xl, fontSize: 12.5, color: K.textSecondary, lineHeight: 1.8 }}>
-          <SL>How Scores Work</SL>
+        <div style={{ marginTop: SP.xl, fontSize: 13, color: K.textSecondary, lineHeight: 1.8 }}>
+          <SL>How scores work</SL>
           Scores (0–100) combine four factors: <span style={{ color: K.text, fontWeight: 600 }}>Sector Alignment</span> (0–40, average ensemble signal of listed stocks in the same sector), <span style={{ color: K.text, fontWeight: 600 }}>Market Regime</span> (0–30, Calm=30, Fragmented=22, Stress=12, Crisis=4), <span style={{ color: K.text, fontWeight: 600 }}>Timing</span> (0–20, Open=20, Upcoming/Approved=14, Allotment=8), and <span style={{ color: K.text, fontWeight: 600 }}>Issue Type</span> (0–10, Ordinary=10, FPO=8, Debenture=6, Rights=5). Click any row for a full breakdown and listed peer signals.
         </div>
       )}

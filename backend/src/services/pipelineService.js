@@ -68,6 +68,13 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
 
   const rawBlended = lowVolFinal.map((lv, i) => lv * wLV + near52wFinal[i] * w52 + sectorMomFinal[i] * wSM + topoSig[i] * wTopo);
   const blendedFinal = zscore(rawBlended, liquidFinal);
+  // Per-stock contribution of each factor to the blend above, for display only.
+  const factorParts = rawBlended.map((_, i) => ({
+    near52w: +(near52wFinal[i] * w52).toFixed(3),
+    lowVol: +(lowVolFinal[i] * wLV).toFixed(3),
+    sectorMom: +(sectorMomFinal[i] * wSM).toFixed(3),
+    topo: +(topoSig[i] * wTopo).toFixed(3),
+  }));
 
   // Apply live news sentiment + live-only fundamentals + live-only Inkling-2 filing catalysts (zero historical lookahead)
   const rawOverlaid = applyNewsSentimentOverlay(blendedFinal, raw.tickers, newsItems);
@@ -153,6 +160,7 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
         weight: +weights[i].toFixed(4),
         sector: raw.sectorNames[raw.sectors[i]] ?? "Other",
         sparkline60: sparkline60ByTicker[t],
+        factors: factorParts[i],
         fundamentals: f ? {
           pe: Number.isFinite(f.pe) ? f.pe : null,
           roe: Number.isFinite(f.roe) ? f.roe : null,
@@ -206,6 +214,14 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
     m,
     factorWeights,
     combinedScale: +combinedScale.toFixed(4),
+    scaleParts: {
+      regime: +rscale.toFixed(4),
+      trend: +liveTrendGate.currentScale.toFixed(4),
+      news: +newsSentiment.scale.toFixed(4),
+      nrb: +nrbMacro.scale.toFixed(4),
+    },
+    benchmarkSeries: benchRetsFinal,
+    benchmarkLastLevel: raw.benchmarkReturns ? raw.benchmarkLastLevel ?? null : null,
     signalData,
     lastRegime,
     newsSentiment,

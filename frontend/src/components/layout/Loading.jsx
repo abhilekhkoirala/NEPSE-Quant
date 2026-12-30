@@ -111,12 +111,12 @@ function Loading({ phase, pct }) {
         </clipPath>
 
         <g clipPath="url(#reveal-clip)">
-          <path d={areaPath} fill={K.positive} fillOpacity="0.08" stroke="none" />
-          <polyline points={toPoints(pts)} fill="none" stroke={K.positive} strokeWidth="1.75" strokeLinejoin="round" strokeLinecap="round" />
+          <path d={areaPath} fill={K.text} fillOpacity="0.08" stroke="none" />
+          <polyline points={toPoints(pts)} fill="none" stroke={K.text} strokeWidth="1.75" strokeLinejoin="round" strokeLinecap="round" />
         </g>
 
-        <circle cx={revealX} cy={markerY} r="3" fill={K.positive} className="loading-marker-dot" />
-        <text x={Math.min(revealX + 8, W - 4)} y={Math.max(markerY - 8, 10)} textAnchor={revealX > W - 60 ? "end" : "start"} fontFamily={K.fontMono} fontSize="11" fill={K.positive}>
+        <circle cx={revealX} cy={markerY} r="3" fill={K.text} className="loading-marker-dot" />
+        <text x={Math.min(revealX + 8, W - 4)} y={Math.max(markerY - 8, 10)} textAnchor={revealX > W - 60 ? "end" : "start"} fontFamily={K.fontMono} fontSize="11" fill={K.text}>
           {runningGain >= 0 ? "+" : ""}{runningGain.toFixed(1)}%
         </text>
       </svg>

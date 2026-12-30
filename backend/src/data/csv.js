@@ -152,6 +152,19 @@ function parseCSVData(csvText, sectorMeta = null) {
   return { tickers, sectors, sectorNames, returns, nD, lastPrices, dates, corporateActionFlags };
 }
 
+// Latest index close on or before the last price date (display only).
+function lastIndexLevel(csvText, targetDates) {
+  const end = targetDates?.[targetDates.length - 1];
+  if (!csvText || !end) return null;
+  let bestDate = "", level = null;
+  for (const line of csvText.trim().split(/\r?\n/).slice(1)) {
+    const [d, raw] = line.split(",").map(c => c.trim().replace(/^"|"$/g, ""));
+    const v = parseFloat(raw);
+    if (d && d <= end && d > bestDate && Number.isFinite(v) && v > 0) { bestDate = d; level = v; }
+  }
+  return level;
+}
+
 function parseIndexCSV(csvText, targetDates) {
   if (!csvText || !targetDates || targetDates.length < 2) return null;
   const lines = csvText.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
@@ -230,4 +243,4 @@ function parseTurnoverCSV(csvText, tickers, targetDates) {
   return turnover;
 }
 
-export { generateData, parseSectorCSV, parseCSVData, parseIndexCSV, parseTurnoverCSV };
+export { generateData, parseSectorCSV, parseCSVData, parseIndexCSV, lastIndexLevel, parseTurnoverCSV };

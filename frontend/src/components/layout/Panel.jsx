@@ -15,9 +15,9 @@ function Panel({ children, style = {}, accent = null }) {
 // secondary metadata aligned to the far edge.
 function SL({ children, right = null, style = {} }) {
   return (
-    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: SP.md, gap: SP.sm, ...style }}>
-      <div style={{ fontSize: 14, fontWeight: 600, color: K.text }}>{children}</div>
-      {right && <div style={{ fontSize: 12, color: K.textMuted, whiteSpace: "nowrap" }}>{right}</div>}
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", marginBottom: SP.md, gap: `2px ${SP.lg}px`, ...style }}>
+      <h2 style={{ fontSize: 18, fontWeight: 600, color: K.text }}>{children}</h2>
+      {right && <div style={{ fontSize: 14, color: K.textMuted }}>{right}</div>}
     </div>
   );
 }

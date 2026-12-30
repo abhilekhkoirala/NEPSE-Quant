@@ -19,11 +19,11 @@ function Pipeline() {
       {nodes.flatMap((n, i) => {
         const items = [
           <div key={n.label} style={{ minWidth: 108, padding: `${SP.sm}px ${SP.md}px`, background: K.surfaceElevated, border: `1px solid ${K.border}`, borderTop: `2px solid ${n.c}`, borderRadius: RADIUS.sm, textAlign: "center", flexShrink: 0 }}>
-            <div style={{ fontSize: 11, fontWeight: 600, color: n.c, marginBottom: 3 }}>{n.label}</div>
-            <div style={{ fontSize: 10, color: K.textMuted }}>{n.sub}</div>
+            <div style={{ fontSize: 13, fontWeight: 600, color: n.c, marginBottom: 3 }}>{n.label}</div>
+            <div style={{ fontSize: 12, color: K.textMuted }}>{n.sub}</div>
           </div>,
         ];
-        if (i < nodes.length - 1) items.push(<div key={`a${i}`} style={{ color: K.textMuted, fontSize: 13, display: "flex", alignItems: "center", padding: "0 4px" }}>{"\u25B6"}</div>);
+        if (i < nodes.length - 1) items.push(<div key={`a${i}`} style={{ color: K.textMuted, fontSize: 14, display: "flex", alignItems: "center", padding: "0 4px" }}>{"\u25B6"}</div>);
         return items;
       })}
     </div>

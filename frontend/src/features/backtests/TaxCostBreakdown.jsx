@@ -11,15 +11,15 @@ function TaxCostBreakdown({ result }) {
   const totals = result.periodTotals;
   const cgtRate = result.cgtShortTermRate;
 
-  if (rows.length === 0) return (<div><SL>Tax &amp; Transaction Cost Breakdown</SL><div style={{ fontSize: 13, color: K.textSecondary }}>No rebalance periods recorded for this run.</div></div>);
+  if (rows.length === 0) return (<div><SL>Tax and trading costs</SL><div style={{ fontSize: 14, color: K.textSecondary }}>No rebalance periods recorded for this run.</div></div>);
 
   return (<div>
-    <SL right={`${rows.length} rebalance periods · CGT modeled at ${(cgtRate * 100).toFixed(1)}% short-term`}>Tax &amp; Transaction Cost Breakdown</SL>
+    <SL right={`${rows.length} rebalance periods · CGT modeled at ${(cgtRate * 100).toFixed(1)}% short-term`}>Tax and trading costs</SL>
     <MetricRow columns={4} items={[
-      { label: "Gross Return", value: `${totals.gross.toFixed(2)}%` },
-      { label: "Transaction Cost", value: `${totals.totalTxCost.toFixed(2)}%`, tone: "warning" },
-      { label: "Modeled CGT", value: `${totals.totalCGT.toFixed(2)}%`, tone: "warning" },
-      { label: "Net of Tax", value: `${totals.netOfTax.toFixed(2)}%`, tone: totals.netOfTax > 0 ? "positive" : "negative" },
+      { label: "Before costs", value: `${totals.gross.toFixed(2)}%` },
+      { label: "Trading costs", value: `${totals.totalTxCost.toFixed(2)}%` },
+      { label: "Capital gains tax", value: `${totals.totalCGT.toFixed(2)}%` },
+      { label: "After tax", value: `${totals.netOfTax.toFixed(2)}%`, tone: totals.netOfTax > 0 ? "positive" : "negative" },
     ]} />
     <div className="data-table-scroll" style={{ maxHeight: 300, overflowY: "auto", marginTop: SP.lg }}>
       <table className="data-table">
@@ -47,11 +47,11 @@ function TaxCostBreakdown({ result }) {
             return (
               <tr key={i}>
                 <td style={{ fontFamily: K.fontMono, color: K.text }}>{period}</td>
-                <td style={{ color: regimeColor, fontSize: 12 }}>{regimeLabel}</td>
+                <td style={{ color: regimeColor, fontSize: 13 }}>{regimeLabel}</td>
                 <td className="num" data-align="right" style={{ color: K.textSecondary }}>{r.grossRet.toFixed(2)}%</td>
-                <td className="num" data-align="right" style={{ color: K.warning }}>−{(r.txCostFrac * 100).toFixed(2)}%</td>
+                <td className="num" data-align="right" style={{ color: K.textSecondary }}>−{(r.txCostFrac * 100).toFixed(2)}%</td>
                 <td className="num" data-align="right" style={{ color: r.net >= 0 ? K.positive : K.negative }}>{r.net.toFixed(2)}%</td>
-                <td className="num" data-align="right" style={{ color: K.warning }}>{r.cgt > 0 ? `−${r.cgt.toFixed(2)}%` : "—"}</td>
+                <td className="num" data-align="right" style={{ color: K.textSecondary }}>{r.cgt > 0 ? `−${r.cgt.toFixed(2)}%` : "—"}</td>
                 <td className="num" data-align="right" style={{ color: r.netOfTax >= 0 ? K.positive : K.negative, fontWeight: 600 }}>{r.netOfTax.toFixed(2)}%</td>
               </tr>
             );
@@ -59,7 +59,7 @@ function TaxCostBreakdown({ result }) {
         </tbody>
       </table>
     </div>
-    <div style={{ marginTop: SP.md, fontSize: 12, color: K.textMuted, lineHeight: 1.6 }}>
+    <div style={{ marginTop: SP.md, fontSize: 13, color: K.textMuted, lineHeight: 1.6 }}>
       Both transaction costs and realized WACC-based sell CGT (dated Nepal resident schedule: 7.5%/5% prior to Jul 2026, 10%/7.5% Jul–Sep 2026, 5.0%/3.75% from 22 Sep 2026) are deducted directly from the walk-forward equity curve above.
     </div>
   </div>);
