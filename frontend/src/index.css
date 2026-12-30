@@ -362,11 +362,12 @@ button.calm-row, a.calm-row{ cursor: pointer; }
 button.calm-row:hover .calm-text, a.calm-row:hover .calm-text{ color: var(--text); }
 button.calm-row:hover .calm-name, button.calm-row:hover .calm-head, a.calm-row:hover .calm-head{ color: var(--accent); }
 .calm-reading{ grid-template-columns: 260px minmax(0, 1fr) auto; }
-.sector-grid{ display: grid; gap: 4px; }
-.sector-row{ display: grid; grid-template-columns: 180px repeat(var(--n), minmax(0, 1fr)); gap: 4px; align-items: center; font-size: 15px; }
-.sector-cell{ display: flex; align-items: center; justify-content: center; height: 44px; font-size: 14px; }
-.sector-foot{ align-items: start; padding-top: 6px; font-size: 13px; line-height: 1.3; text-align: center; color: var(--text-secondary); }
-.sector-foot > span{ overflow-wrap: anywhere; }
+.sector-dots{ --dot: 60px; margin: 0; padding: 0; list-style: none; }
+.sector-dots li{ display: flex; align-items: center; height: var(--dot); }
+.sector-dot{ flex: none; display: flex; align-items: center; justify-content: center; width: var(--dot); height: var(--dot); }
+.sector-dot > span{ aspect-ratio: 1; border-radius: 50%; background: var(--text); }
+.sector-dot:hover > span{ opacity: 1 !important; }
+.sector-name{ margin-left: 14px; font-size: 17px; font-weight: 300; white-space: nowrap; }
 .phone-only{ display: none; }
 .calm-foot{ display: flex; flex-wrap: wrap; gap: 32px; margin: 24px 0 0; }
 .calm-record{ display: block; margin-top: 24px; padding: 0; border: none; background: none; font: inherit; font-size: 16px; color: var(--text-secondary); text-align: left; cursor: pointer; }
@@ -399,6 +400,8 @@ button.calm-row:hover .calm-name, button.calm-row:hover .calm-head, a.calm-row:h
   .calm-change{ grid-template-columns: minmax(0, 1fr); }
   .calm-change .calm-text{ display: none; }
   .phone-only{ display: block; }
+  .sector-dots{ --dot: 30px; }
+  .sector-name{ margin-left: 6px; font-size: 13px; }
   .ridge-list svg{ left: 112px; width: calc(100% - 200px); }
 }
 

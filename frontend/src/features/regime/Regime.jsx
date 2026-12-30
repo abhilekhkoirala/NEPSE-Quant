@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { REGIME_LABELS } from "../../components/common/theme.js";
 import { SL } from "../../components/layout/Panel.jsx";
 import { RegimeMountains } from "../../components/charts/RegimeMountains.jsx";
-import { SectorGrid } from "../../components/charts/SectorGrid.jsx";
+import { SectorDots } from "../../components/charts/SectorDots.jsx";
 import { More } from "../../components/common/More.jsx";
 import { PageHeader } from "../../components/layout/PageHeader.jsx";
 import { FilingsPanel } from "./FilingsPanel.jsx";
@@ -79,8 +79,8 @@ function Regime({ result, onSelectTicker, onFilingsRefreshed }) {
 
     <div className="calm-section" />
     <More title="How alike the sectors are, and other readings">
-      <p className="calm-about"><span className="wide-only">Brighter squares are sectors that move more alike. The last square in each row compares a sector's own stocks.</span><span className="phone-only">How closely the stocks in each sector move together. At 1 they move as one.</span></p>
-      <SectorGrid rows={grid} />
+      <p className="calm-about">Bigger dots move more alike. Follow a name left for its row, and down for its column. The dot beside each name compares that sector's own stocks.</p>
+      <SectorDots rows={grid} />
       <div className="calm-list" style={{ marginTop: 56 }}>
         {readings.map(r => (
           <div key={r.name} className="calm-row calm-reading">

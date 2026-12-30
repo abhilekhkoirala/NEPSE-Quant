@@ -3,6 +3,12 @@ const PLURAL = {
   Hydropower: "Hydropower stocks", "Life Insurance": "Life insurers", "Non-Life Insurance": "Non-life insurers",
   Microfinance: "Microfinance stocks", "Hotels & Tourism": "Hotels", Investment: "Investment companies",
 };
+// Short enough to sit beside the dots on a phone.
+const SHORT = {
+  "Commercial Bank": "Banks", "Development Bank": "Dev. banks", Finance: "Finance", Hydropower: "Hydro",
+  "Life Insurance": "Life ins.", "Non-Life Insurance": "Non-life", Microfinance: "Microfin.",
+  Manufacturing: "Manuf.", "Hotels & Tourism": "Hotels", Investment: "Invest.",
+};
 const MIN_STOCKS = 5;
 
 // Which sector's stocks move together most, and which sector moves least like
@@ -42,7 +48,7 @@ function sectorGrid({ tickers, corr, signalData }) {
     return count ? sum / count : 0;
   };
   const left = Object.entries(groups).filter(([, m]) => m.length >= MIN_STOCKS)
-    .map(([sector, members]) => ({ name: PLURAL[sector] || `${sector} stocks`, members, inside: average(members, members) }))
+    .map(([sector, members]) => ({ name: PLURAL[sector] || `${sector} stocks`, short: SHORT[sector] || sector, members, inside: average(members, members) }))
     .sort((a, b) => b.inside - a.inside);
   const order = left.splice(0, 1);
   while (left.length) {
@@ -51,7 +57,7 @@ function sectorGrid({ tickers, corr, signalData }) {
     order.push(left.shift());
   }
   return order.map((a, i) => ({
-    name: a.name, inside: a.inside,
+    name: a.name, short: a.short,
     cells: order.slice(0, i + 1).map(b => ({ name: b.name, value: average(a.members, b.members) })),
   }));
 }
