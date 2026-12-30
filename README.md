@@ -9,18 +9,19 @@ A full-stack quantitative research & hybrid AI platform for the Nepal Stock Exch
 NEPSE-Quant runs all quantitative modeling, scraping, and AI orchestration server-side (Node.js/Express + Python) with a React/Vite dashboard.
 
 - **Brain 1 — Quantitative Engine**:
-  - Multi-factor NEPSE alpha model combining **Near-52-Week-High**, **Low-Volatility**, **Sector Momentum**, and **Topological Graph-Laplacian Diffusion**
-  - Topological market regime detection (persistent homology $\beta_1$, graph connectivity $\varepsilon$, EWMA pairwise correlation, and downside volatility)
+  - Multi-factor NEPSE alpha model combining **Near-52-Week-High**, **Low-Volatility**, **Sector Momentum**, and **Topological Graph-Laplacian Diffusion** with causal **Spearman Rank IC** adaptive weighting
+  - **Ledoit-Wolf shrinkage covariance + Equal Risk Contribution (ERC)** portfolio weighting over the EWMA correlation matrix (enforcing `15%` max single-stock and `35%` sector caps)
+  - Topological market regime detection (persistent homology $\beta_1$, graph connectivity $\varepsilon$, EWMA pairwise correlation, and downside volatility) + live 10-day downside-volatility crash-switch parity
   - Walk-forward backtesting with subperiod stability breakdown, block-bootstrap confidence bands, trend gate, drawdown shield, per-stock stop-loss, and NEPSE-accurate fees + dated Nepal Capital Gains Tax (CGT)
   - Portfolio optimization, cash allocation, and bridge-trade rebalancing (with optional WACC & holding-days CSV upload for exact sell CGT)
   - IPO scoring against live sector signals and market regime
 - **Brain 2 — Document & Catalyst Intelligence (`backend/ml/`)**:
-  - Scrapes official NRB Monetary Policy / Review PDFs and Merolagani corporate announcements with point-in-time archiving
+  - Scrapes official NRB Monetary Policy / Review PDFs (auto-skipping legacy non-Unicode Preeti PDFs and selecting the newest policy review first) and paginated Merolagani corporate announcements (`--backfill` mode) with point-in-time archiving
   - Extracts structured NRB macro rates (`policy_rate_pct`, `interbank_rate_pct`, `bank_rate_pct`, stance, margin-lending stance) and per-ticker corporate catalysts (bonus share, cash dividend, right-share dilution, lock-in expiry, red flags) via **Inkling-2-Mini** (Unsloth QLoRA on Google Colab) or deterministic offline Nepali/English parsing (`PARSER_VERSION = 5`)
   - Applies filings, fundamentals, and news overlays **strictly to the live portfolio** (never injected into historical walk-forward backtests to prevent lookahead bias)
 - **AI Analyst & Scheduler**:
   - Gemini-powered AI analyst with full backend quant/regime/news context
-  - Automated daily scraping at 4:00 PM NPT
+  - Automated daily scraping at 4:00 PM NPT (automatically disabled on Cloud Run via `K_SERVICE`)
 
 ---
 
@@ -28,7 +29,7 @@ NEPSE-Quant runs all quantitative modeling, scraping, and AI orchestration serve
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
-│ Frontend (React / Vite)                                              │
+│ Frontend (React / Vite — served by Express in single-service prod)   │
 │  Dashboard · Signals · Regime · Backtests · Portfolio · News · IPOs  │
 └──────────────────────────────────┬───────────────────────────────────┘
                                    │ HTTP / JSON
@@ -38,8 +39,8 @@ NEPSE-Quant runs all quantitative modeling, scraping, and AI orchestration serve
 │                  /news /ipos /filings /ai                            │
 │  Services Layer: pipeline · data · portfolio · news · ipo · gemini   │
 │  Quant Engine:   correlation · signals · regime · backtest           │
-│                  portfolioWeights · costs · projections · ipoScoring │
-│                  newsSentiment · filingsOverlay                      │
+│                  portfolioWeights (ERC) · costs · projections        │
+│                  ipoScoring · newsSentiment · filingsOverlay         │
 ├──────────────────────────────────────────────────────────────────────┤
 │ Python Scrapers & Brain 2 ML Pipeline (backend/scrapers, backend/ml) │
 │  Scrapers: scrape_nepse · scrape_news · scrape_ipo                   │
@@ -61,7 +62,7 @@ The quant engine builds cross-sectional z-scores across the active, liquid NEPSE
 3. **Sector Momentum** (`~12%` base weight): 60-day relative sector strength
 4. **Topological Diffusion** (`~8%` base weight): Multi-window (10d / 30d / 90d) graph-Laplacian diffusion over date-aware EWMA correlation matrices
 
-Live signals additionally incorporate **turnover liquidity masking**, **quality filtering**, and **live-only overlays** (news sentiment, Merolagani fundamentals, and Inkling-2 filing catalysts/NRB macro scale).
+Adaptive factor weights update causally via **Spearman Rank IC**, and top-N holdings are sized via **Ledoit-Wolf shrinkage covariance + Equal Risk Contribution (ERC)** to prevent correlated clusters from dominating portfolio risk. Live signals additionally incorporate **turnover liquidity masking**, **quality filtering**, and **live-only overlays** (news sentiment, Merolagani fundamentals, and Inkling-2 filing catalysts/NRB macro scale).
 
 ### Market Regime Detection
 Combines 4 rolling features over EWMA correlation graphs — connectivity $\varepsilon$, first-cycle birth $\beta_1$, mean pairwise correlation, and 20-day realised/downside volatility — into `calm`, `stress`, `crisis`, and `fragmented` regimes.
@@ -75,12 +76,12 @@ Evaluates walk-forward **subperiod stability** (explicitly disclosing survivorsh
   - Before `2026-07-17`: `7.5%` short-term ($\le 365$ days) / `5.0%` long-term ($> 365$ days)
   - `2026-07-17` to `2026-09-21`: `10.0%` short-term / `7.5%` long-term
   - From `2026-09-22` onward: `5.0%` short-term / `3.75%` long-term
-- **Risk Controls**: Regime-gated exposure scaling, market trend gate, progressive drawdown shield, vol-spike scaling, per-stock stop-loss, proportional no-trade deadband, and block-bootstrap confidence bands
+- **Risk Controls**: Regime-gated exposure scaling, market trend gate, progressive drawdown shield, 10-day downside-vol crash switch, per-stock stop-loss, proportional no-trade deadband, and block-bootstrap confidence bands
 
 ### Portfolio Tools
 | Tool | Description |
 |------|-------------|
-| **Optimal Holdings** | Target whole-share allocation from live signal weights |
+| **Optimal Holdings** | Target whole-share allocation from live ERC signal weights |
 | **Cash Allocator** | Deploys fresh cash across top-N signals respecting concentration & sector caps |
 | **Bridge Trades** | Rebalancing diff between uploaded holdings and model targets with NEPSE fees and CGT (supports optional `WACC` and `Holding Days` CSV columns, including comma-formatted values like `"1,200.50"`; explicitly flags `"CGT not included"` when cost basis is omitted) |
 
@@ -97,7 +98,7 @@ See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`back
 | `scrape_news.py` | Google RSS, Merolagani, ShareSansar, NRB | `nepse_news.json` |
 | `scrape_ipo.py` | Merolagani, NepseAlpha, SEBON | `ipo_data.json` |
 | `scrape_fundamentals.py` | Merolagani company pages | `nepse_fundamentals.json` |
-| `scrape_filings.py` | Merolagani announcements & NRB macro PDFs | `nepse_filings_raw.json`, `filings_history/`, `filings_pdfs/` |
+| `scrape_filings.py` | Merolagani JSON API announcements & NRB macro PDFs (`--backfill` supported) | `nepse_filings_raw.json`, `filings_history/`, `filings_pdfs/` |
 
 ---
 
@@ -127,34 +128,35 @@ See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`back
 
 ---
 
-## Setup & Verification
+## Setup, Deployment & Verification
 
 ### Prerequisites
-- Node.js 20.6+
+- Node.js 22+
 - Python 3.11+ (`requests`, `pandas`, `beautifulsoup4`, `pypdf`, `pdfplumber`, `playwright`)
 
-### Installation
+### Installation & Local Run
 ```bash
 git clone https://github.com/abhilekhkoirala/NEPSE-Quant.git
 cd NEPSE-Quant
 
-# Backend
-cd backend && npm install
+npm --prefix backend install
+npm --prefix frontend install
 
-# Frontend
-cd ../frontend && npm install
+# Local dev (two terminals):
+npm --prefix backend start
+npm --prefix frontend run dev
 
-# Python scrapers (optional, for local data collection)
-cd ../backend/scrapers
-pip install -r requirements.txt
+# Single-service production run (builds frontend/dist and serves both UI & API via Express):
+npm run build && npm start
 ```
+The root `.gcloudignore` and `package.json` (`npm start`) also support single-service **Google Cloud Run** (`--no-build --base-image=nodejs22`) deployments directly from the repository root.
 
 ### Running Tests & Checks
 ```bash
-# Node quant & API regression tests (22 tests)
+# Node quant & API regression tests (23 tests)
 npm --prefix backend test
 
-# Python ML parser, verifier & scraper regression tests (16 tests)
+# Python ML parser, verifier & scraper regression tests (18 tests)
 python3 -m unittest backend/tests/test_ml_and_scrapers.py -v
 
 # SFT/GRPO pipeline self-test & syntax check

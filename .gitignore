@@ -5,10 +5,11 @@ node_modules/
 dist/
 build/
 
-# Environment variables (never commit real secrets)
+# Environment variables & local cloud bindings (never commit real secrets or project IDs)
 .env
 .env.local
 !.env.example
+.firebaserc
 
 # Scraped/generated data — working data, not source code
 backend/data/*
