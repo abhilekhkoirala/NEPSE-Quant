@@ -50,15 +50,6 @@ const RADIUS = { sm: 4, md: 6, lg: 6 };
 // losses, buys and sells; the index chart shades stress and crisis in grey.
 const REGIME_COLORS = { calm: K.text, stress: K.textSecondary, crisis: K.textSecondary, fragmented: K.textSecondary };
 const REGIME_LABELS = { calm: "Calm", stress: "Stress", crisis: "Crisis", fragmented: "Fragmented" };
-// One-line, data-driven description for the Regime page's primary status
-// block — a template filled with the run's own avgCorr/realisedVol, not
-// canned copy independent of the numbers it sits above.
-function regimeDescriptor(regime, avgCorr, realisedVol) {
-  const corrTxt = avgCorr == null ? "correlation unavailable" : avgCorr > 0.6 ? `elevated correlation (${avgCorr.toFixed(2)})` : avgCorr > 0.35 ? `normal correlation (${avgCorr.toFixed(2)})` : `low correlation (${avgCorr.toFixed(2)})`;
-  const volTxt = realisedVol == null ? "volatility unavailable" : `${realisedVol > 0.30 ? "elevated" : realisedVol > 0.18 ? "moderate" : "controlled"} volatility (${(realisedVol * 100).toFixed(0)}%)`;
-  return `${corrTxt[0].toUpperCase()}${corrTxt.slice(1)} · ${volTxt}`;
-}
-
 // Categorical palette for sectors — deliberately kept out of the
 // green/red/amber/blue semantic range so a sector tag is never
 // mistaken for a gain/loss/warning/selection signal.
@@ -72,14 +63,7 @@ function buildSecColors(secNames) {
   return secNames.map((_, i) => SEC_COLOR_PALETTE[i % SEC_COLOR_PALETTE.length]);
 }
 
-// Recharts tooltip chrome — shared across every chart in the app.
-const TTP = {
-  contentStyle: { background: K.surfaceElevated, border: `1px solid ${K.border}`, fontSize: 12, fontFamily: K.fontUI, borderRadius: RADIUS.sm, padding: "8px 10px" },
-  labelStyle: { color: K.textSecondary, marginBottom: 4 },
-  itemStyle: { color: K.text, fontFamily: K.fontMono, fontSize: 12 },
-};
-
 // Shared row style for label/value list rows (stat lists, snapshots).
 const ROW = { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: `1px solid ${K.border}`, fontSize: 14 };
 
-export { K, SP, RADIUS, FALLBACK_SEC_NAMES, SEC_COLOR_PALETTE, buildSecColors, TTP, REGIME_COLORS, REGIME_LABELS, regimeDescriptor, ROW };
+export { K, SP, RADIUS, FALLBACK_SEC_NAMES, SEC_COLOR_PALETTE, buildSecColors, REGIME_COLORS, REGIME_LABELS, ROW };
