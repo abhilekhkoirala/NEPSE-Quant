@@ -5,6 +5,7 @@
 .github/
 .gitignore
 README.md
+TODO.md
 .env
 .env.*
 .firebaserc
