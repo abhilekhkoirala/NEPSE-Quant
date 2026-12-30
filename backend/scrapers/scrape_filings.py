@@ -19,6 +19,7 @@ Safety guarantees:
     exits non-zero when all sources fail.
 """
 
+import argparse
 import csv
 import hashlib
 import io
@@ -50,11 +51,13 @@ HEADERS = {
 
 NPT_TZ = timezone(timedelta(hours=5, minutes=45))
 NRB_HOME_URL = "https://www.nrb.org.np/"
+NRB_MONETARY_ARCHIVE_URL = "https://www.nrb.org.np/category/monetary-policy/"
 MEROLAGANI_ANNOUNCEMENTS_URL = "https://merolagani.com/AnnouncementList.aspx"
+MEROLAGANI_ANNOUNCEMENTS_API = "https://merolagani.com/handlers/webrequesthandler.ashx"
 RAW_OUT = "nepse_filings_raw.json"
 HISTORY_DIR = "filings_history"
 PDF_CACHE_DIR = "filings_pdfs"
-MAX_NRB_PDFS = 3
+MAX_NRB_PDFS = 4
 MAX_PDF_PAGES = 12
 
 
@@ -162,13 +165,97 @@ def _extract_iso_date(text: str, max_date: "str | None" = None) -> "str | None":
     return None
 
 
-def scrape_merolagani_announcements(symbols: set, aliases: dict, max_items: int = 50) -> "tuple[list, bool]":
-    """Fetch recent corporate announcements from Merolagani AnnouncementList.aspx."""
+def scrape_merolagani_announcements(
+    symbols: set,
+    aliases: dict,
+    max_items: int = 100,
+    pages: int = 2,
+    page_size: int = 50,
+) -> "tuple[list, bool]":
+    """Fetch recent/historical corporate announcements from Merolagani.
+
+    Uses Merolagani's paginated JSON API (`type=get_announcements`) which provides
+    exact AD publication dates (`announcementDateAD`) and supports multi-page
+    backfills (`--backfill`), falling back to `AnnouncementList.aspx` HTML if needed.
+    """
     items = []
     seen_urls = set()
     now_dt = datetime.now(NPT_TZ)
     now_npt = now_dt.isoformat()
     today_npt = now_dt.strftime("%Y-%m-%d")
+
+    api_headers = {
+        **HEADERS,
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Referer": MEROLAGANI_ANNOUNCEMENTS_URL,
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    api_ok = False
+    for page_num in range(1, max(1, pages) + 1):
+        try:
+            resp = requests.get(
+                MEROLAGANI_ANNOUNCEMENTS_API,
+                params={
+                    "type": "get_announcements",
+                    "symbol": "",
+                    "sectorID": 0,
+                    "fiscalYear": "",
+                    "pageNumber": page_num,
+                    "pageSize": page_size,
+                },
+                headers=api_headers,
+                timeout=20,
+            )
+            resp.raise_for_status()
+            rows = resp.json()
+            if not isinstance(rows, list) or len(rows) == 0:
+                if page_num == 1:
+                    break
+                api_ok = True
+                break
+            api_ok = True
+            for row in rows:
+                title = " ".join(str(row.get("announcementDetail") or "").split())
+                if not title or len(title) < 15:
+                    continue
+                ann_id = row.get("announcementID")
+                href = (
+                    f"https://merolagani.com/AnnouncementDetail.aspx?id={ann_id}"
+                    if ann_id is not None
+                    else MEROLAGANI_ANNOUNCEMENTS_URL
+                )
+                if href in seen_urls and href != MEROLAGANI_ANNOUNCEMENTS_URL:
+                    continue
+                seen_urls.add(href)
+
+                raw_date = str(row.get("announcementDateAD") or "")
+                published_at = _extract_iso_date(raw_date, max_date=today_npt) or _extract_iso_date(
+                    title, max_date=today_npt
+                )
+                tickers = tag_tickers(title, symbols, aliases)
+                doc_id = hashlib.sha1(f"{href}|{title[:120]}".encode("utf-8")).hexdigest()[:16]
+                items.append({
+                    "id": doc_id,
+                    "source": "Merolagani",
+                    "doc_type": "corporate_announcement",
+                    "title": title[:300],
+                    "text": title,
+                    "url": href,
+                    "published_at": published_at,
+                    "first_seen_at": now_npt,
+                    "date": published_at,
+                    "tickers": tickers,
+                })
+                if len(items) >= max_items:
+                    return items, True
+        except Exception as e:
+            print(f"  Warning: Merolagani JSON API page {page_num} failed: {e}")
+            break
+
+    if api_ok and items:
+        return items, True
+
+    # Fallback: scrape page-1 HTML directly from AnnouncementList.aspx
     try:
         resp = requests.get(MEROLAGANI_ANNOUNCEMENTS_URL, headers=HEADERS, timeout=20)
         resp.raise_for_status()
@@ -233,96 +320,129 @@ def _extract_pdf_text(pdf_bytes: bytes, max_pages: int = MAX_PDF_PAGES) -> tuple
         return "", 0
 
 
-def scrape_nrb_macro_documents() -> "tuple[list, bool]":
-    """Discover and parse recent NRB Monetary Policy & Macroeconomic PDFs."""
+def scrape_nrb_macro_documents(max_pdfs: int = MAX_NRB_PDFS) -> "tuple[list, bool]":
+    """Discover and parse recent NRB Monetary Policy & Macroeconomic PDFs from
+    both the NRB homepage and the Monetary Policy archive (including English PDFs
+    served via /ofg/ and /red/ redirect endpoints)."""
     docs = []
     os.makedirs(PDF_CACHE_DIR, exist_ok=True)
     now_dt = datetime.now(NPT_TZ)
     now_npt = now_dt.isoformat()
     today_npt = now_dt.strftime("%Y-%m-%d")
-    try:
-        resp = requests.get(NRB_HOME_URL, headers=HEADERS, timeout=20)
-        resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
 
-        candidates = []
-        seen_urls = set()
-        for a in soup.find_all("a", href=True):
-            href = urljoin(NRB_HOME_URL, a["href"].strip())
-            title = " ".join(a.get_text(" ", strip=True).split())
-            if not title or href in seen_urls:
-                continue
-            low_h = href.lower()
-            low_t = title.lower()
-            is_policy_pdf = low_h.endswith(".pdf") and any(
-                k in low_h or k in low_t or k in title
-                for k in ["monetary", "macro", "मौद्रिक", "directive", "circular", "economic"]
-            )
-            if is_policy_pdf:
-                seen_urls.add(href)
-                priority = 3 if ("review" in low_h or "review" in low_t) else (2 if ("monetary" in low_h or "मौद्रिक" in title) else 1)
-                candidates.append((priority, title, href))
-
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        for _, title, href in candidates[:MAX_NRB_PDFS]:
-            fname = os.path.basename(href.split("?")[0]) or f"nrb_{hashlib.md5(href.encode()).hexdigest()[:10]}.pdf"
-            cache_path = os.path.join(PDF_CACHE_DIR, fname)
-            pdf_bytes = None
-            from_cache = False
-
-            if os.path.exists(cache_path):
-                with open(cache_path, "rb") as f:
-                    cached = f.read()
-                if _is_valid_pdf_bytes(cached):
-                    pdf_bytes = cached
-                    from_cache = True
-                else:
-                    print(f"  Warning: Removing invalid cached non-PDF file {cache_path}")
-                    os.remove(cache_path)
-
-            if pdf_bytes is None:
-                try:
-                    pr = requests.get(href, headers=HEADERS, timeout=30)
-                    pr.raise_for_status()
-                    candidate_bytes = pr.content
-                    if not _is_valid_pdf_bytes(candidate_bytes):
-                        print(f"  Warning: Skipping non-PDF response for {href} (missing %PDF signature)")
-                        continue
-                    pdf_bytes = candidate_bytes
-                except Exception as e:
-                    print(f"  Warning: Could not download NRB PDF {href}: {e}")
+    candidates = []
+    seen_urls = set()
+    any_page_ok = False
+    for page_url in (NRB_HOME_URL, NRB_MONETARY_ARCHIVE_URL):
+        try:
+            resp = requests.get(page_url, headers=HEADERS, timeout=20)
+            resp.raise_for_status()
+            any_page_ok = True
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for a in soup.find_all("a", href=True):
+                href = urljoin(page_url, a["href"].strip())
+                title = " ".join(a.get_text(" ", strip=True).split())
+                if not title or len(title) < 8 or href in seen_urls:
                     continue
+                low_h = href.lower()
+                low_t = title.lower()
+                is_direct_pdf = low_h.endswith(".pdf")
+                is_nrb_doc_redirect = ("/ofg/" in low_h or "/red/" in low_h) and "/departments/" not in low_h
+                matches_topic = any(
+                    k in low_h or k in low_t or k in title
+                    for k in ["monetary", "macro", "मौद्रिक", "economic"]
+                )
+                if (is_direct_pdf or is_nrb_doc_redirect) and matches_topic:
+                    seen_urls.add(href)
+                    is_eng = "english" in low_h or "english" in low_t or "macroeconomic report" in low_t
+                    is_rev = "review" in low_h or "review" in low_t
+                    is_recent = any(y in low_h or y in low_t for y in ("2083", "2082", "2026", "2025"))
+                    priority = (
+                        (5 if is_recent else 0)
+                        + (4 if is_eng else 0)
+                        + (3 if is_rev else (2 if ("monetary" in low_h or "मौद्रिक" in title) else 1))
+                    )
+                    candidates.append((priority, title, href))
+        except Exception as e:
+            print(f"  Warning: NRB discovery page failed ({page_url}): {e}")
 
-            text, n_pages = _extract_pdf_text(pdf_bytes)
-            if not text.strip():
-                print(f"  Warning: Skipping unparseable/empty NRB PDF {href} (not caching)")
+    if not any_page_ok:
+        return docs, False
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    seen_final_urls = set()
+    for _, title, href in candidates:
+        if len(docs) >= max_pdfs:
+            break
+        raw_base = os.path.basename(href.rstrip("/").split("?")[0])
+        url_hash = hashlib.md5(href.encode()).hexdigest()[:10]
+        fname = raw_base if raw_base.lower().endswith(".pdf") else f"nrb_{url_hash}.pdf"
+        cache_path = os.path.join(PDF_CACHE_DIR, fname)
+        pdf_bytes = None
+        from_cache = False
+        final_url = href
+
+        if os.path.exists(cache_path):
+            with open(cache_path, "rb") as f:
+                cached = f.read()
+            if _is_valid_pdf_bytes(cached):
+                pdf_bytes = cached
+                from_cache = True
+            else:
+                print(f"  Warning: Removing invalid cached non-PDF file {cache_path}")
+                os.remove(cache_path)
+
+        if pdf_bytes is None:
+            try:
+                pr = requests.get(href, headers=HEADERS, timeout=30, allow_redirects=True)
+                pr.raise_for_status()
+                final_url = pr.url or href
+                if final_url in seen_final_urls:
+                    continue
+                candidate_bytes = pr.content
+                if not _is_valid_pdf_bytes(candidate_bytes):
+                    continue
+                pdf_bytes = candidate_bytes
+                # Prefer real PDF basename after redirect if available
+                redir_base = os.path.basename(final_url.rstrip("/").split("?")[0])
+                if redir_base.lower().endswith(".pdf"):
+                    fname = redir_base
+                    cache_path = os.path.join(PDF_CACHE_DIR, fname)
+            except Exception as e:
+                print(f"  Warning: Could not download NRB PDF {href}: {e}")
                 continue
 
-            # M12: Cache to disk ONLY after %PDF signature and successful text extraction
-            if not from_cache:
-                with open(cache_path, "wb") as f:
-                    f.write(pdf_bytes)
+        if final_url in seen_final_urls:
+            continue
+        seen_final_urls.add(final_url)
 
-            published_at = _extract_iso_date(title, max_date=today_npt) or _extract_iso_date(href, max_date=today_npt)
-            doc_id = hashlib.sha1(href.encode("utf-8")).hexdigest()[:16]
-            docs.append({
-                "id": doc_id,
-                "source": "NRB",
-                "doc_type": "nrb_monetary_policy",
-                "title": title[:240],
-                "url": href,
-                "pdf_path": cache_path,
-                "pages": n_pages,
-                "published_at": published_at,
-                "first_seen_at": now_npt,
-                "date": published_at,
-                "text": text[:28000],
-            })
-            print(f"  Parsed NRB PDF: {fname} ({n_pages} pages, {len(text)} chars)")
-        return docs, True
-    except Exception as e:
-        print(f"  Warning: NRB macro discovery failed: {e}")
-        return docs, False
+        text, n_pages = _extract_pdf_text(pdf_bytes)
+        if not text.strip():
+            print(f"  Warning: Skipping unparseable/empty NRB PDF {final_url} (not caching)")
+            continue
+
+        # M12: Cache to disk ONLY after %PDF signature and successful text extraction
+        if not from_cache:
+            with open(cache_path, "wb") as f:
+                f.write(pdf_bytes)
+
+        published_at = _extract_iso_date(title, max_date=today_npt) or _extract_iso_date(final_url, max_date=today_npt)
+        doc_id = hashlib.sha1(final_url.encode("utf-8")).hexdigest()[:16]
+        docs.append({
+            "id": doc_id,
+            "source": "NRB",
+            "doc_type": "nrb_monetary_policy",
+            "title": title[:240],
+            "url": final_url,
+            "pdf_path": cache_path,
+            "pages": n_pages,
+            "published_at": published_at,
+            "first_seen_at": now_npt,
+            "date": published_at,
+            "text": text[:28000],
+        })
+        print(f"  Parsed NRB PDF: {fname} ({n_pages} pages, {len(text)} chars)")
+    return docs, True
 
 
 def preserve_first_seen_timestamps(items: list, prev_items: "list | None") -> list:
@@ -373,10 +493,22 @@ def merge_with_previous_on_partial_outage(
 
 
 def main():
+    parser = argparse.ArgumentParser(description="NEPSE Filings & NRB Macro PDF Scraper")
+    parser.add_argument("--backfill", action="store_true", help="Paginate Merolagani (12 pages = 600 notices) & fetch up to 10 NRB PDFs")
+    parser.add_argument("--pages", type=int, default=2, help="Number of Merolagani announcement pages to fetch")
+    parser.add_argument("--page-size", type=int, default=50, help="Announcements per page")
+    parser.add_argument("--max-nrb", type=int, default=MAX_NRB_PDFS, help="Max NRB PDFs to download/parse")
+    args = parser.parse_args()
+
+    pages = 12 if args.backfill else max(1, args.pages)
+    page_size = 50 if args.backfill else max(10, args.page_size)
+    max_items = pages * page_size
+    max_nrb = 10 if args.backfill else max(1, args.max_nrb)
+
     now_npt = datetime.now(NPT_TZ)
     print("=" * 60)
     print("  NEPSE Filings & NRB Macro PDF Scraper")
-    print(f"  Started (NPT): {now_npt.strftime('%Y-%m-%d %H:%M:%S %Z')}  |  pypdf={'yes' if HAS_PYPDF else 'no'}")
+    print(f"  Started (NPT): {now_npt.strftime('%Y-%m-%d %H:%M:%S %Z')}  |  pypdf={'yes' if HAS_PYPDF else 'no'}  |  pages={pages}x{page_size}, max_nrb={max_nrb}")
     print("=" * 60)
 
     symbols, aliases = load_ticker_aliases()
@@ -394,11 +526,13 @@ def main():
         except Exception:
             prev_raw = None
 
-    announcements, ann_ok = scrape_merolagani_announcements(symbols, aliases, max_items=50)
+    announcements, ann_ok = scrape_merolagani_announcements(
+        symbols, aliases, max_items=max_items, pages=pages, page_size=page_size
+    )
     tagged_cnt = sum(1 for a in announcements if a["tickers"])
     print(f"  Merolagani announcements: {len(announcements)} scraped ({tagged_cnt} ticker-tagged)")
 
-    nrb_docs, nrb_ok = scrape_nrb_macro_documents()
+    nrb_docs, nrb_ok = scrape_nrb_macro_documents(max_pdfs=max_nrb)
     print(f"  NRB macro/policy PDFs:    {len(nrb_docs)} parsed")
 
     # M11: Never overwrite last good file with an empty payload; exit non-zero on complete failure
