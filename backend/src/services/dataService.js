@@ -17,7 +17,7 @@
 // data. If the news pass fails for any reason, the refresh still succeeds
 // — price/sector data is the critical path, news is best-effort on top.
 import { spawn } from "child_process";
-import { existsSync, mkdirSync, readFileSync, statSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { parseCSVData, parseSectorCSV, parseIndexCSV, parseTurnoverCSV } from "../data/csv.js";
@@ -243,9 +243,198 @@ function _spawnPythonStep(scriptPath, label, acceptedCodes = [0]) {
   });
 }
 
+const DEFAULT_REMOTE_DATA_BASE = "https://raw.githubusercontent.com/abhilekhkoirala/NEPSE-Quant/data-snapshot/data";
+const IPO_OUT = join(DATA_DIR, "ipo_data.json");
+
+function isRemoteSyncMode() {
+  if (process.env.REMOTE_DATA_SYNC === "false") return false;
+  return Boolean(process.env.K_SERVICE || process.env.REMOTE_DATA_BASE_URL || process.env.BRAIN2_FEATURES_URL);
+}
+
+function getRemoteDataBaseUrl() {
+  const configured = (process.env.REMOTE_DATA_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (configured) return configured;
+  return process.env.K_SERVICE ? DEFAULT_REMOTE_DATA_BASE : "";
+}
+
+function _isInklingFeatures(feat) {
+  if (!feat || typeof feat !== "object") return false;
+  const mode = String(feat.extractor_mode || "").toLowerCase();
+  const count = Number(feat.extractor_counts?.inkling_2 || 0);
+  return mode.startsWith("inkling-2") || count > 0;
+}
+
+// Guard against downgrading live Colab Inkling-2 extractions to deterministic fallback
+// or overwriting a newer extraction timestamp with an older cached snapshot.
+function shouldAcceptRemoteFilingFeatures(localFeat, remoteFeat, { force = false } = {}) {
+  if (!remoteFeat || typeof remoteFeat !== "object" || !remoteFeat.nrbMacro) return false;
+  if (force || !localFeat || typeof localFeat !== "object") return true;
+
+  const localIsLLM = _isInklingFeatures(localFeat);
+  const remoteIsLLM = _isInklingFeatures(remoteFeat);
+  if (localIsLLM && !remoteIsLLM) return false;
+
+  const localTs = Date.parse(localFeat.extracted_at || localFeat.date || "");
+  const remoteTs = Date.parse(remoteFeat.extracted_at || remoteFeat.date || "");
+  if (Number.isFinite(localTs) && Number.isFinite(remoteTs)) {
+    if (remoteIsLLM && !localIsLLM) return true;
+    return remoteTs >= localTs;
+  }
+  return true;
+}
+
+let _remoteSyncRunning = false;
+let _lastRemoteSync = null;
+
+function getRemoteSyncStatus() {
+  return {
+    enabled: isRemoteSyncMode(),
+    running: _remoteSyncRunning,
+    baseUrl: getRemoteDataBaseUrl() || null,
+    brain2Override: Boolean((process.env.BRAIN2_FEATURES_URL || "").trim()),
+    lastSync: _lastRemoteSync,
+  };
+}
+
+function _writeAtomic(destPath, content) {
+  ensureDataDir();
+  const tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}`;
+  writeFileSync(tmpPath, content, "utf8");
+  renameSync(tmpPath, destPath);
+}
+
+async function _fetchText(url, timeoutMs = 15_000, fetchImpl = fetch) {
+  const res = await fetchImpl(url, {
+    headers: { "User-Agent": "NEPSE-Quant-Sync/1.0", "Cache-Control": "no-cache" },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    const err = new Error(`HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.text();
+}
+
+function _validateRemoteFile(filename, text, localFilingFeatures, force) {
+  const trimmed = (text || "").trim();
+  if (!trimmed) return { ok: false, reason: "empty" };
+
+  if (filename.endsWith(".csv")) {
+    const lines = trimmed.split(/\r?\n/);
+    const minLines = filename === "nepse_sectors.csv" ? 10 : 50;
+    if (lines.length < minLines || !lines[0].includes(",")) {
+      return { ok: false, reason: `too_short (${lines.length} lines)` };
+    }
+    return { ok: true };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (e) {
+    return { ok: false, reason: `invalid_json (${e.message})` };
+  }
+
+  if (filename === "nepse_filing_features.json") {
+    if (!shouldAcceptRemoteFilingFeatures(localFilingFeatures, parsed, { force })) {
+      return { ok: false, reason: "kept_newer_or_llm_local" };
+    }
+  } else if (filename === "nepse_news.json") {
+    if (!parsed || !Array.isArray(parsed.items)) return { ok: false, reason: "missing_items_array" };
+  } else if (!parsed || typeof parsed !== "object") {
+    return { ok: false, reason: "not_object" };
+  }
+  return { ok: true };
+}
+
+async function syncRemoteData({
+  baseUrl = getRemoteDataBaseUrl(),
+  brain2Url = (process.env.BRAIN2_FEATURES_URL || "").trim(),
+  onlyFiles = null,
+  force = false,
+  fetchImpl = fetch,
+} = {}) {
+  if (_remoteSyncRunning) {
+    return { ok: true, status: "already_running", updatedFiles: [], skippedFiles: [], errors: [] };
+  }
+  if (!baseUrl && !brain2Url) {
+    return { ok: false, status: "not_configured", updatedFiles: [], skippedFiles: [], errors: [] };
+  }
+
+  _remoteSyncRunning = true;
+  const updatedFiles = [];
+  const skippedFiles = [];
+  const errors = [];
+  const targets = [
+    { name: "nepse_prices.csv", path: CSV_OUT, url: baseUrl ? `${baseUrl}/nepse_prices.csv` : "" },
+    { name: "nepse_sectors.csv", path: SECTORS_OUT, url: baseUrl ? `${baseUrl}/nepse_sectors.csv` : "" },
+    { name: "nepse_index.csv", path: INDEX_OUT, url: baseUrl ? `${baseUrl}/nepse_index.csv` : "" },
+    { name: "nepse_turnover.csv", path: TURNOVER_OUT, url: baseUrl ? `${baseUrl}/nepse_turnover.csv` : "" },
+    { name: "nepse_fundamentals.json", path: FUNDAMENTALS_OUT, url: baseUrl ? `${baseUrl}/nepse_fundamentals.json` : "" },
+    { name: "nepse_news.json", path: NEWS_OUT, url: baseUrl ? `${baseUrl}/nepse_news.json` : "" },
+    { name: "ipo_data.json", path: IPO_OUT, url: baseUrl ? `${baseUrl}/ipo_data.json` : "" },
+    {
+      name: "nepse_filing_features.json",
+      path: FILINGS_FEATURES_OUT,
+      url: brain2Url || (baseUrl ? `${baseUrl}/nepse_filing_features.json` : ""),
+    },
+  ].filter(t => t.url && (!onlyFiles || onlyFiles.includes(t.name)));
+
+  const localFilingFeatures = loadFilingFeatures();
+
+  try {
+    await Promise.all(targets.map(async t => {
+      try {
+        const text = await _fetchText(t.url, 15_000, fetchImpl);
+        const check = _validateRemoteFile(t.name, text, localFilingFeatures, force);
+        if (!check.ok) {
+          skippedFiles.push({ file: t.name, reason: check.reason });
+          return;
+        }
+        // Skip redundant disk write when file content is byte-identical
+        if (existsSync(t.path)) {
+          try {
+            if (readFileSync(t.path, "utf8") === text) {
+              skippedFiles.push({ file: t.name, reason: "unchanged" });
+              return;
+            }
+          } catch { /* fall through to write */ }
+        }
+        _writeAtomic(t.path, text);
+        updatedFiles.push(t.name);
+      } catch (err) {
+        errors.push({ file: t.name, error: err.message });
+      }
+    }));
+
+    if (updatedFiles.length > 0) {
+      invalidateRaw();
+      console.log(`[sync] Updated ${updatedFiles.length} live data file(s): ${updatedFiles.join(", ")}`);
+    }
+
+    const summary = {
+      ok: updatedFiles.length > 0 || errors.length < targets.length,
+      status: updatedFiles.length > 0 ? "updated" : "up_to_date",
+      at: new Date().toISOString(),
+      updatedFiles,
+      skippedFiles,
+      errors,
+    };
+    _lastRemoteSync = summary;
+    return summary;
+  } finally {
+    _remoteSyncRunning = false;
+  }
+}
+
 let filingsRunning = false;
 
 async function runFilingsRefresh() {
+  if (isRemoteSyncMode()) {
+    const res = await syncRemoteData({ onlyFiles: ["nepse_filing_features.json"] });
+    return res.ok ? "ok" : "error";
+  }
   if (filingsRunning) {
     console.log("[filings] Filings refresh already running, skipping.");
     return "already_running";
@@ -265,9 +454,16 @@ async function runFilingsRefresh() {
   }
 }
 
-function isFilingsScraperRunning() { return filingsRunning; }
+function isFilingsScraperRunning() { return filingsRunning || _remoteSyncRunning; }
 
 function runScraper() {
+  if (isRemoteSyncMode()) {
+    return syncRemoteData().then(res => {
+      if (res.status === "already_running") return "already_running";
+      if (!res.ok) throw new Error(`Remote data sync failed: ${res.errors.map(e => `${e.file}: ${e.error}`).join("; ")}`);
+      return "ok";
+    });
+  }
   if (scraperRunning) {
     console.log("[scheduler] Scraper already running, skipping.");
     return Promise.resolve("already_running");
@@ -285,12 +481,15 @@ function runScraper() {
     .finally(() => { scraperRunning = false; });
 }
 
-function isScraperRunning() { return scraperRunning; }
+function isScraperRunning() { return scraperRunning || _remoteSyncRunning; }
 
 // ─── News-only refresh (POST /api/news/refresh) ───────────────────────────
 let newsScraperRunning = false;
 
 function runNewsOnlyRefresh() {
+  if (isRemoteSyncMode()) {
+    return syncRemoteData({ onlyFiles: ["nepse_news.json"] }).then(() => undefined);
+  }
   if (newsScraperRunning) {
     console.log("[scraper] News-only refresh already running, skipping.");
     return Promise.resolve("already_running");
@@ -300,11 +499,13 @@ function runNewsOnlyRefresh() {
   return runNewsScraper().finally(() => { newsScraperRunning = false; });
 }
 
-function isNewsScraperRunning() { return newsScraperRunning; }
+function isNewsScraperRunning() { return newsScraperRunning || _remoteSyncRunning; }
 
 export {
-  DATA_DIR, CSV_OUT, SECTORS_OUT, INDEX_OUT, TURNOVER_OUT, FUNDAMENTALS_OUT, FILINGS_FEATURES_OUT, NEWS_OUT, PORTFOLIO_FILE,
+  DATA_DIR, CSV_OUT, SECTORS_OUT, INDEX_OUT, TURNOVER_OUT, FUNDAMENTALS_OUT, FILINGS_FEATURES_OUT, NEWS_OUT, IPO_OUT, PORTFOLIO_FILE,
+  DEFAULT_REMOTE_DATA_BASE,
   loadRaw, loadFundamentals, loadFilingFeatures, invalidateRaw, loadDefaultPortfolio, parsePortfolioCSV,
+  isRemoteSyncMode, syncRemoteData, getRemoteSyncStatus, shouldAcceptRemoteFilingFeatures,
   runScraper, isScraperRunning,
   runFundamentalsScraper, shouldRefreshFundamentals,
   runFilingsRefresh, isFilingsScraperRunning,

@@ -4,9 +4,11 @@
 // CSVs itself, so these are shaped as ticker/price data instead.
 import { Router } from "express";
 import { asyncRoute, sendError } from "./_utils.js";
-import { loadRaw, runScraper, isScraperRunning } from "../services/dataService.js";
+import { loadRaw, runScraper, isScraperRunning, getRemoteSyncStatus } from "../services/dataService.js";
 import { getLastScheduledScrape } from "../workers/scheduler.js";
-import { getCurrent } from "../services/pipelineService.js";
+import { getCurrent, runPipeline } from "../services/pipelineService.js";
+import { loadNews } from "../services/newsService.js";
+import { refreshCache as refreshIpoCache } from "../services/ipoService.js";
 import { fetchMerolaganiProfileCachedWithReason } from "../data/externalFetch.js";
 
 const router = Router();
@@ -40,7 +42,7 @@ router.get("/", (req, res) => {
 // never runs. (Same class of bug as ipos.js — caught by the end-to-end
 // HTTP test, not by any syntax-level check.)
 
-// POST /api/stocks/refresh — manual scrape trigger.
+// POST /api/stocks/refresh — manual scrape (local) or remote snapshot sync (Cloud Run).
 // Supports { background: true } (returns 202 Accepted immediately and lets
 // clients poll GET /api/stocks/refresh-status) so 15-minute full-universe
 // scrapes do not hit reverse-proxy or browser HTTP timeouts.
@@ -57,7 +59,14 @@ router.post("/refresh", asyncRoute(async (req, res) => {
   if (status === "already_running") {
     return sendError(res, 409, "ALREADY_RUNNING", "Scraper is already running, please wait.");
   }
-  res.json({ ok: true });
+  refreshIpoCache();
+  const cur = getCurrent();
+  const raw = loadRaw();
+  if (cur && raw) {
+    const news = loadNews();
+    await runPipeline(raw, cur.params, news.items || []);
+  }
+  res.json({ ok: true, remoteSync: getRemoteSyncStatus() });
 }));
 
 // GET /api/stocks/refresh-status — was GET /api/scrape-status.
@@ -66,6 +75,7 @@ router.get("/refresh-status", (req, res) => {
   res.json({
     running: isScraperRunning(),
     lastScheduledScrape: getLastScheduledScrape(),
+    remoteSync: getRemoteSyncStatus(),
     serverTime: new Date(nepalMs).toISOString().replace("T", " ").slice(0, 16) + " NPT",
   });
 });

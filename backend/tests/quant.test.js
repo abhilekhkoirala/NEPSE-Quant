@@ -17,6 +17,7 @@ import { setPortfolioFromCSV, getCurrentPortfolio } from "../src/services/portfo
 import { buildSystemContext } from "../src/services/geminiService.js";
 import { shouldScrapeNow } from "../src/workers/scheduler.js";
 import { filingCatalystOverlay, computeNrbMacroScale } from "../src/quant/filingsOverlay.js";
+import { shouldAcceptRemoteFilingFeatures } from "../src/services/dataService.js";
 
 test("Normalized Laplacian diffusion stays bounded at N=300 stocks", () => {
   for (const n of [15, 150, 300]) {
@@ -457,4 +458,61 @@ test("computeERCWeights downweights highly correlated cluster relative to uncorr
     w[2] > w[0] + 0.05 && w[2] > w[1] + 0.05,
     `Uncorrelated asset 2 (${w[2].toFixed(3)}) must get higher ERC weight than correlated pair (${w[0].toFixed(3)}, ${w[1].toFixed(3)})`
   );
+});
+
+test("M3 next-session stop-loss fills and NEPSE lower-circuit exit lock trap sellers until an unlocked session", async () => {
+  const nD = 90;
+  // Stock 0 hits -10% lower circuit on days 60, 61, 62 (pre-2026-04-20 limit = -10%), then unlocks on day 63.
+  // Stop-loss (12%) triggers at day 61 close; with M3 enabled, day 62 is lower-circuit locked (-10%) so exit cannot fill until day 63!
+  const rets = Array.from({ length: 4 }, (_, i) =>
+    Array.from({ length: nD }, (_, d) => {
+      if (i === 0 && (d === 60 || d === 61 || d === 62)) return Math.log(0.90);
+      return 0.0005;
+    })
+  );
+  const sectors = [0, 0, 1, 1];
+  const regimeMap = new Array(nD).fill("calm");
+  const dates = Array.from({ length: nD + 1 }, (_, i) => new Date(Date.UTC(2025, 0, 1) + i * 86400000).toISOString().slice(0, 10));
+
+  const m3 = await walkForward(rets, sectors, 2, regimeMap, 40, 45, 10, 0.15, 4, 0.0045, 0.3, 0.3, 0.9, 0.25, 0.12, 0.35, 0.25, {
+    dates, topN: 4, trendMA: 0, bearFloor: 0.0, cashYield: 0.0,
+    nextSessionStopFills: true, lowerCircuitExitLock: true,
+  });
+  const ideal = await walkForward(rets, sectors, 2, regimeMap, 40, 45, 10, 0.15, 4, 0.0045, 0.3, 0.3, 0.9, 0.25, 0.12, 0.35, 0.25, {
+    dates, topN: 4, trendMA: 0, bearFloor: 0.0, cashYield: 0.0,
+    nextSessionStopFills: false, lowerCircuitExitLock: false,
+  });
+
+  assert.ok(m3.executionModel.nextSessionStopExits >= 1, `Expected >=1 next-session stop exit, got ${m3.executionModel.nextSessionStopExits}`);
+  assert.ok(m3.executionModel.circuitLockDelays >= 1, `Expected >=1 lower-circuit delay on day 62, got ${m3.executionModel.circuitLockDelays}`);
+  const d62m3 = m3.curve.find(c => c.day === 62);
+  const d62ideal = ideal.curve.find(c => c.day === 62);
+  assert.ok(
+    d62m3.equity < d62ideal.equity,
+    `M3 trapped equity on locked day 62 (${d62m3.equity}) must be lower than instant same-day exit (${d62ideal.equity})`
+  );
+
+  // M4 invariant: period table txCost must still match headline txDrag under M3
+  const periodTxSum = m3.periods.reduce((a, p) => a + p.txCostFrac * 100, 0);
+  assert.ok(Math.abs(periodTxSum - m3.m.txDrag) <= 0.02, `M4 mismatch under M3: ${periodTxSum} vs ${m3.m.txDrag}`);
+
+  // Date-aware post-2026-04-20 ±15% circuit: a -10% drop on 2026-05-01 is NOT lower-circuit locked!
+  const postDates = Array.from({ length: nD + 1 }, (_, i) => new Date(Date.UTC(2026, 3, 25) + i * 86400000).toISOString().slice(0, 10));
+  const m3Post = await walkForward(rets, sectors, 2, regimeMap, 40, 45, 10, 0.15, 4, 0.0045, 0.3, 0.3, 0.9, 0.25, 0.12, 0.35, 0.25, {
+    dates: postDates, topN: 4, trendMA: 0, bearFloor: 0.0, cashYield: 0.0,
+    nextSessionStopFills: true, lowerCircuitExitLock: true,
+  });
+  assert.equal(m3Post.executionModel.circuitLockDelays, 0, "Post-2026-04-20 -10% day is above -14.25% lock threshold");
+});
+
+test("shouldAcceptRemoteFilingFeatures protects live Inkling-2 features from deterministic or older overwrites", () => {
+  const llmOld = { extractor_mode: "inkling-2 (sft)", extractor_counts: { inkling_2: 39 }, extracted_at: "2026-12-30T06:57:00Z", nrbMacro: { stance: "neutral" } };
+  const llmNew = { extractor_mode: "inkling-2 (sft)", extractor_counts: { inkling_2: 40 }, extracted_at: "2026-12-31T06:57:00Z", nrbMacro: { stance: "accommodative" } };
+  const detNew = { extractor_mode: "deterministic", extractor_counts: { inkling_2: 0 }, extracted_at: "2026-12-31T10:25:00Z", nrbMacro: { stance: "neutral" } };
+
+  assert.equal(shouldAcceptRemoteFilingFeatures(llmOld, detNew), false, "Must never downgrade live Inkling-2 features to deterministic");
+  assert.equal(shouldAcceptRemoteFilingFeatures(detNew, llmOld), true, "Must upgrade deterministic features to Inkling-2");
+  assert.equal(shouldAcceptRemoteFilingFeatures(llmNew, llmOld), false, "Must reject older Inkling-2 snapshot");
+  assert.equal(shouldAcceptRemoteFilingFeatures(llmOld, llmNew), true, "Must accept newer Inkling-2 snapshot");
+  assert.equal(shouldAcceptRemoteFilingFeatures(llmOld, { bad: true }), false, "Must reject malformed payload without nrbMacro");
 });

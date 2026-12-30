@@ -13,7 +13,7 @@ import { corrMatEWMA } from "./correlation.js";
 import { regimeScale, computeTrendGate } from "./regime.js";
 import { buildTopNWeights } from "./portfolioWeights.js";
 import { mkRng } from "./random.js";
-import { EWMA_LAMBDA, getCgtRates, RISK_FREE_RATE } from "../config/constants.js";
+import { EWMA_LAMBDA, NEPSE_15PCT_LIMIT_DATE, getCgtRates, RISK_FREE_RATE } from "../config/constants.js";
 
 // Same rationale as regime.js: periodic yield inside the long walk-forward
 // loop, harmless (and mildly useful) on the backend event loop.
@@ -189,6 +189,17 @@ function _realizeSellCgt(soldW, cumP, waccP, entryDay, sellDay, dates) {
   return gainFrac * rate;
 }
 
+// M3: Date-aware NEPSE seller-only lower-circuit queue check.
+// Pre-2026-04-20 daily circuit is -10% (locked at <= -9.5%);
+// Post-2026-04-20 daily circuit is -15% (locked at <= -14.25%).
+function _isLowerCircuitLocked(logRet, dayIdx, dates) {
+  if (!Number.isFinite(logRet)) return false;
+  const simpleRet = Math.exp(logRet) - 1;
+  const dStr = dates?.[dayIdx + 1] || dates?.[dayIdx] || null;
+  const limit = (dStr && dStr >= NEPSE_15PCT_LIMIT_DATE) ? 0.15 : 0.10;
+  return simpleRet <= -(limit * 0.95);
+}
+
 async function walkForward(
   rets, sectors, nSectors, regimeMap,
   win = 180, step = 60, emb = 60, dA = 0.15, dS = 8, txCost = 0.0045,
@@ -204,6 +215,8 @@ async function walkForward(
     trendMA = 50,
     bearFloor = 0.0,
     cashYield = 0.0,
+    nextSessionStopFills = true,
+    lowerCircuitExitLock = true,
   } = extraOpts || {};
 
   const nS = rets.length;
@@ -251,6 +264,8 @@ async function walkForward(
   const eqHistory = [1];
   let totalTxCostSum = 0;
   let totalCgtSum = 0;
+  let nextSessionStopExits = 0;
+  let circuitLockDelays = 0;
 
   let t = Math.max(20, win);
   while (t < nD - 2) {
@@ -304,43 +319,69 @@ async function walkForward(
 
     const endD = Math.min(t + effectiveStep, nD);
     if (scale < 0.001) {
-      let exitTurnover = 0;
-      let exitCgt = 0;
-      for (let i = 0; i < nS; i++) {
-        if (prevW[i] > 1e-9) {
-          exitTurnover += prevW[i];
-          exitCgt += _realizeSellCgt(prevW[i], cumPrice[i], waccPrice[i], entryDay[i], t, dates);
-          waccPrice[i] = 0;
-        }
-      }
-      const exitTc = exitTurnover * txCost;
-      totalTxCostSum += exitTc;
-      totalCgtSum += exitCgt;
-      prevW.fill(0);
+      // M3: Queue bear-gate cash liquidation to execute on session d >= t + 1.
+      // Any holding that hits a NEPSE lower circuit on d stays trapped in seller queue until unlocked.
+      const lockedW = [...prevW];
       prevRegime = regime;
       prevScale = scale;
 
-      let charged = false;
+      let periodTurnover = 0;
+      let periodTc = 0;
+      let periodCgt = 0;
       let brokeEarly = false;
       const periodStart = t;
       let periodGrossMult = 1;
       let lastD = t;
 
       for (let d = t + 1; d < endD; d++) {
-        // Keep cumPrice synced for all stocks while in cash
+        let gross = 0;
+        let investedW = 0;
+        const postRetW = new Array(nS).fill(0);
+
         for (let i = 0; i < nS; i++) {
-          if (Number.isFinite(rets[i][d])) cumPrice[i] *= Math.exp(rets[i][d]);
+          const sRet = Number.isFinite(rets[i][d]) ? Math.exp(rets[i][d]) - 1 : 0;
+          cumPrice[i] *= (1 + sRet);
+          const wi = lockedW[i];
+          if (wi <= 1e-9) continue;
+          investedW += wi;
+          gross += wi * sRet;
+          postRetW[i] = wi * (1 + sRet);
         }
-        const tc = charged ? 0 : exitTc;
-        const cgtDay = charged ? 0 : exitCgt;
-        charged = true;
-        const netDay = dailyCashRate - tc - cgtDay;
+
+        const cashFrac = Math.max(0, 1 - investedW);
+        const cashIncome = cashFrac * dailyCashRate;
+        const denom = Math.max(1e-9, 1 + gross + cashIncome);
+
+        let dayExitTurnover = 0;
+        let dayExitCgt = 0;
+        for (let i = 0; i < nS; i++) {
+          if (lockedW[i] <= 1e-9) continue;
+          const drifted = postRetW[i] / denom;
+          if (lowerCircuitExitLock && _isLowerCircuitLocked(rets[i][d], d, dates)) {
+            lockedW[i] = drifted;
+            circuitLockDelays++;
+          } else {
+            dayExitTurnover += Math.abs(drifted);
+            dayExitCgt += _realizeSellCgt(drifted, cumPrice[i], waccPrice[i], entryDay[i], d, dates);
+            waccPrice[i] = 0;
+            lockedW[i] = 0;
+          }
+        }
+
+        const dayTc = dayExitTurnover * txCost;
+        periodTurnover += dayExitTurnover;
+        periodTc += dayTc;
+        periodCgt += dayExitCgt;
+        totalTxCostSum += dayTc;
+        totalCgtSum += dayExitCgt;
+
+        const netDay = gross + cashIncome - dayTc - dayExitCgt;
         eq *= (1 + netDay);
         if (eq < 1e-6) eq = 1e-6;
         peak = Math.max(peak, eq);
         eqHistory.push(eq);
         benEq *= Math.exp(benchRets[d] || 0);
-        periodGrossMult *= (1 + dailyCashRate);
+        periodGrossMult *= (1 + gross + cashIncome);
         lastD = d;
         curve.push({ day: d, equity: +eq.toFixed(4), dd: +(-(peak - eq) / peak * 100).toFixed(3), benchmark: +benEq.toFixed(4) });
         daily.push(netDay);
@@ -351,6 +392,8 @@ async function walkForward(
           break;
         }
       }
+
+      prevW = [...lockedW];
       // M4: Record bear-exit periods so period table txCost & CGT match headline totals exactly
       if (lastD > periodStart) {
         periods.push({
@@ -359,9 +402,9 @@ async function walkForward(
           regime,
           trendState: periodTrendState,
           grossRet: +((periodGrossMult - 1) * 100).toFixed(3),
-          turnoverFrac: +exitTurnover.toFixed(4),
-          txCostFrac: +exitTc.toFixed(6),
-          cgtFrac: +exitCgt.toFixed(6),
+          turnoverFrac: +periodTurnover.toFixed(4),
+          txCostFrac: +periodTc.toFixed(6),
+          cgtFrac: +periodCgt.toFixed(6),
         });
       }
       if (!brokeEarly) {
@@ -428,21 +471,55 @@ async function walkForward(
         for (let i = 0; i < nS; i++) w[i] *= s;
       }
 
+      // M3: If a rebalance wants to sell/trim stock i on execution session t + 1,
+      // but stock i is lower-circuit locked on t + 1, hold prevW[i] and retry on t + 2+.
+      const execW = [...w];
+      const pendingTrimTarget = new Float64Array(nS).fill(-1);
+      if (lowerCircuitExitLock && t + 1 < endD) {
+        let lockedExtra = 0;
+        for (let i = 0; i < nS; i++) {
+          if (execW[i] < prevW[i] - 1e-9 && _isLowerCircuitLocked(rets[i][t + 1], t + 1, dates)) {
+            pendingTrimTarget[i] = execW[i];
+            lockedExtra += prevW[i] - execW[i];
+            execW[i] = prevW[i];
+            circuitLockDelays++;
+          }
+        }
+        // Keep long-only cash constraint (gross <= 1.0) by scaling back new buys if needed
+        if (lockedExtra > 0) {
+          const grossExec = execW.reduce((a, b) => a + b, 0);
+          if (grossExec > 1.0 + 1e-9) {
+            let buySum = 0;
+            for (let i = 0; i < nS; i++) {
+              if (execW[i] > prevW[i] + 1e-9) buySum += execW[i] - prevW[i];
+            }
+            if (buySum > 1e-9) {
+              const cutFrac = Math.min(1.0, (grossExec - 1.0) / buySum);
+              for (let i = 0; i < nS; i++) {
+                if (execW[i] > prevW[i] + 1e-9) {
+                  execW[i] -= (execW[i] - prevW[i]) * cutFrac;
+                }
+              }
+            }
+          }
+        }
+      }
+
       // Compute one-way rebalance turnover AND WACC-based sell CGT (C9)
       let rebalanceTurnover = 0;
       let rebalanceCgt = 0;
       for (let i = 0; i < nS; i++) {
-        const dw = w[i] - prevW[i];
+        const dw = execW[i] - prevW[i];
         rebalanceTurnover += Math.abs(dw);
         if (dw < -1e-9) {
           rebalanceCgt += _realizeSellCgt(-dw, cumPrice[i], waccPrice[i], entryDay[i], t, dates);
-          if (w[i] <= 1e-9) waccPrice[i] = 0;
+          if (execW[i] <= 1e-9) waccPrice[i] = 0;
         } else if (dw > 1e-9) {
           if (prevW[i] <= 1e-9 || waccPrice[i] <= 0) {
             waccPrice[i] = cumPrice[i];
             entryDay[i] = t;
           } else {
-            waccPrice[i] = (prevW[i] * waccPrice[i] + dw * cumPrice[i]) / w[i];
+            waccPrice[i] = (prevW[i] * waccPrice[i] + dw * cumPrice[i]) / execW[i];
           }
         }
       }
@@ -450,8 +527,9 @@ async function walkForward(
       prevRegime = regime;
       prevScale = scale;
 
-      const activeW = [...w];
+      const activeW = [...execW];
       const cumAssetMult = new Array(nS).fill(1);
+      const pendingStopExit = new Uint8Array(nS);
       let totalPeriodTc = 0;
       let totalPeriodCgt = 0;
       let totalPeriodTurnover = 0;
@@ -488,13 +566,59 @@ async function walkForward(
         for (let i = 0; i < nS; i++) {
           if (activeW[i] === 0) continue;
           const drifted = postRetW[i] / denom;
-          if ((cumAssetMult[i] - 1) < -stopLoss) {
-            stopExitTurnover += Math.abs(drifted);
-            stopExitCgt += _realizeSellCgt(drifted, cumPrice[i], waccPrice[i], entryDay[i], d, dates);
-            waccPrice[i] = 0;
-            activeW[i] = 0;
+          const lockedToday = lowerCircuitExitLock && _isLowerCircuitLocked(rets[i][d], d, dates);
+
+          // 1. Fill any previously queued stop-loss exit on this next session (M3)
+          if (pendingStopExit[i]) {
+            if (lockedToday) {
+              activeW[i] = drifted;
+              circuitLockDelays++;
+            } else {
+              stopExitTurnover += Math.abs(drifted);
+              stopExitCgt += _realizeSellCgt(drifted, cumPrice[i], waccPrice[i], entryDay[i], d, dates);
+              waccPrice[i] = 0;
+              activeW[i] = 0;
+              pendingStopExit[i] = 0;
+              pendingTrimTarget[i] = -1;
+              nextSessionStopExits++;
+            }
+            continue;
+          }
+
+          // 2. Retry any rebalance trim that was lower-circuit locked on day t + 1 (M3)
+          if (pendingTrimTarget[i] >= 0 && d > t + 1) {
+            if (lockedToday) {
+              activeW[i] = drifted;
+              circuitLockDelays++;
+              continue;
+            }
+            const target = Math.min(drifted, pendingTrimTarget[i]);
+            const sellAmt = Math.max(0, drifted - target);
+            if (sellAmt > 1e-9) {
+              stopExitTurnover += sellAmt;
+              stopExitCgt += _realizeSellCgt(sellAmt, cumPrice[i], waccPrice[i], entryDay[i], d, dates);
+              if (target <= 1e-9) waccPrice[i] = 0;
+            }
+            activeW[i] = target;
+            pendingTrimTarget[i] = -1;
+            if (activeW[i] <= 1e-9) continue;
           } else {
             activeW[i] = drifted;
+          }
+
+          // 3. Evaluate end-of-day stop-loss trigger (M3: queues for next session d + 1)
+          if ((cumAssetMult[i] - 1) < -stopLoss) {
+            if (nextSessionStopFills) {
+              pendingStopExit[i] = 1;
+            } else if (!lockedToday) {
+              stopExitTurnover += Math.abs(activeW[i]);
+              stopExitCgt += _realizeSellCgt(activeW[i], cumPrice[i], waccPrice[i], entryDay[i], d, dates);
+              waccPrice[i] = 0;
+              activeW[i] = 0;
+            } else {
+              pendingStopExit[i] = 1;
+              circuitLockDelays++;
+            }
           }
         }
 
@@ -588,6 +712,12 @@ async function walkForward(
     survivorshipBiasWarning:
       "Scraped stock universe reflects currently listed NEPSE equities (omitting historical delistings/mergers). " +
       "Treat backtest returns as survivorship-biased and subperiod splits as stability diagnostics, not pure OOS proof.",
+    executionModel: {
+      nextSessionStopFills,
+      lowerCircuitExitLock,
+      nextSessionStopExits,
+      circuitLockDelays,
+    },
     trendGate: {
       currentState: trendGate.currentState,
       currentScale: trendGate.currentScale,
@@ -617,6 +747,8 @@ async function walkForward(
       cvar5: cvar,
       txDrag: +(totalTxCostSum * 100).toFixed(2),
       cgtDrag: +(totalCgtSum * 100).toFixed(2),
+      circuitLockDelays,
+      nextSessionStopExits,
     },
   };
 }
