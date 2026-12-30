@@ -4,7 +4,7 @@
 // into a JS Error with a `.code` so callers can branch on it (e.g. the
 // NO_PIPELINE_RESULT case, which the UI treats as "click Run first"
 // rather than a generic failure).
-const API_BASE = import.meta.env.VITE_API_BASE || "http://localhost:3001";
+const API_BASE = import.meta.env.VITE_API_BASE ?? (import.meta.env.DEV ? "http://localhost:3001" : "");
 
 class ApiError extends Error {
   constructor(code, message, status) {

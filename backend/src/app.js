@@ -3,6 +3,9 @@
 // serverless entry point) can import the app without also starting the
 // scheduler / listening on a port.
 import express from "express";
+import { existsSync } from "fs";
+import { dirname, join } from "path";
+import { fileURLToPath } from "url";
 import stocksRouter from "./api/stocks.js";
 import signalsRouter from "./api/signals.js";
 import regimeRouter from "./api/regime.js";
@@ -13,6 +16,9 @@ import iposRouter from "./api/ipos.js";
 import aiRouter from "./api/ai.js";
 import filingsRouter from "./api/filings.js";
 import { errorMiddleware } from "./api/_utils.js";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const FRONTEND_DIST_DIR = join(__dirname, "..", "..", "frontend", "dist");
 
 function createApp() {
   const app = express();
@@ -44,6 +50,13 @@ function createApp() {
   app.use("/api/ipos", iposRouter);
   app.use("/api/ai", aiRouter);
   app.use("/api/filings", filingsRouter);
+
+  // Serve built Vite SPA when present (enables single-service Cloud Run deploys)
+  const indexHtml = join(FRONTEND_DIST_DIR, "index.html");
+  if (existsSync(indexHtml)) {
+    app.use(express.static(FRONTEND_DIST_DIR));
+    app.get(/^(?!\/api(?:\/|$)).*/, (req, res) => res.sendFile(indexHtml));
+  }
 
   app.use(errorMiddleware);
   return app;

@@ -89,7 +89,7 @@ function BacktestResults({ result, sidePanel = null }) {
             <span>·</span>
             <span>
               Trend Gate (SMA{tg.maLen}):{" "}
-              <span style={{ color: tg.currentState === "bull" ? K.positive : K.negative, fontFamily: K.fontMono, fontWeight: 600 }}>
+              <span style={{ color: tg.currentState === "bull" ? K.positive : tg.currentState === "caution" ? (K.warning || "#f59e0b") : K.negative, fontFamily: K.fontMono, fontWeight: 600 }}>
                 {tg.currentState.toUpperCase()} ({tg.pctVsMA >= 0 ? "+" : ""}{tg.pctVsMA}%)
               </span>
             </span>
@@ -143,10 +143,10 @@ function BacktestResults({ result, sidePanel = null }) {
 
       {fw && fw.lowVol != null && (
         <div style={{ marginTop: SP.md, fontSize: 12, color: K.textMuted, display: "flex", flexWrap: "wrap", gap: "6px 14px" }}>
-          <span style={{ color: K.textSecondary, fontWeight: 500 }}>Adaptive Factor Weights (OOS IC):</span>
+          <span style={{ color: K.textSecondary, fontWeight: 500 }}>Adaptive Factor Weights (Spearman OOS IC):</span>
           <span style={{ fontFamily: K.fontMono }}>Low-Vol {(fw.lowVol * 100).toFixed(0)}%</span>
-          <span style={{ fontFamily: K.fontMono }}>Near-52w-High {(fw.near52w * 100).toFixed(0)}%</span>
-          <span style={{ fontFamily: K.fontMono }}>Sector Mom {(fw.sectorMom * 100).toFixed(0)}%</span>
+          <span style={{ fontFamily: K.fontMono }}>Near-52w-High {((fw.near52w ?? 0) * 100).toFixed(0)}%</span>
+          <span style={{ fontFamily: K.fontMono }}>Sector Mom {((fw.sectorMom ?? 0) * 100).toFixed(0)}%</span>
           <span style={{ fontFamily: K.fontMono }}>Topology {(fw.topo * 100).toFixed(0)}%</span>
         </div>
       )}

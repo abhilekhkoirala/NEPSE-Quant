@@ -9,17 +9,34 @@ import {
   ensembleSignal, lowVolSignal, near52wHighSignal, sectorMomentumSignal,
   qualityFilter, turnoverLiquidityMask, stockVols, estimateBetas,
 } from "./signals.js";
+import { corrMatEWMA } from "./correlation.js";
 import { regimeScale, computeTrendGate } from "./regime.js";
 import { buildTopNWeights } from "./portfolioWeights.js";
 import { mkRng } from "./random.js";
-import { getCgtRates, RISK_FREE_RATE } from "../config/constants.js";
+import { EWMA_LAMBDA, getCgtRates, RISK_FREE_RATE } from "../config/constants.js";
 
 // Same rationale as regime.js: periodic yield inside the long walk-forward
 // loop, harmless (and mildly useful) on the backend event loop.
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// Cross-sectional Pearson correlation (Information Coefficient) between a
-// past factor vector and subsequent realized stock returns over [startD, endD].
+function _averageRanks(arr) {
+  const n = arr.length;
+  const order = arr.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v);
+  const ranks = new Float64Array(n);
+  let k = 0;
+  while (k < n) {
+    let j = k;
+    while (j + 1 < n && order[j + 1].v === order[k].v) j++;
+    const avg = (k + j) / 2;
+    for (let m = k; m <= j; m++) ranks[order[m].i] = avg;
+    k = j + 1;
+  }
+  return ranks;
+}
+
+// Cross-sectional Spearman Rank Information Coefficient between a past factor
+// vector and subsequent realized stock returns over [startD, endD].
+// Rank correlation prevents single NEPSE microcap spikes from hijacking IC weights.
 function crossSectionalIC(factor, rets, startD, endD, activeMask) {
   const xs = [], ys = [];
   for (let i = 0; i < factor.length; i++) {
@@ -33,12 +50,14 @@ function crossSectionalIC(factor, rets, startD, endD, activeMask) {
     xs.push(factor[i]);
     ys.push(Math.exp(cumLog) - 1);
   }
-  if (xs.length < 5) return 0;
-  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
-  const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+  const n = xs.length;
+  if (n < 5) return 0;
+  const rx = _averageRanks(xs);
+  const ry = _averageRanks(ys);
+  const mx = (n - 1) / 2;
   let cov = 0, vx = 0, vy = 0;
-  for (let k = 0; k < xs.length; k++) {
-    const dx = xs[k] - mx, dy = ys[k] - my;
+  for (let k = 0; k < n; k++) {
+    const dx = rx[k] - mx, dy = ry[k] - mx;
     cov += dx * dy;
     vx += dx * dx;
     vy += dy * dy;
@@ -47,12 +66,12 @@ function crossSectionalIC(factor, rets, startD, endD, activeMask) {
   return denom > 1e-12 ? Math.max(-1, Math.min(1, cov / denom)) : 0;
 }
 
-// Convert base prior weights + trailing EWMA factor ICs into bounded adaptive
-// factor weights. Strictly causal (only uses past realized periods) and
-// shrunk toward the prior so noisy periods cannot whipsaw factor weights.
+// Convert base prior weights + trailing EWMA Spearman Rank ICs into bounded
+// strictly causal adaptive factor weights (shrunk toward prior for stability).
 function adaptFactorWeights(baseWeights, emaIC) {
   const tilted = baseWeights.map((bw, k) => {
-    const tilt = Math.exp(Math.max(-0.55, Math.min(0.55, emaIC[k] * 2.5)));
+    const ic = Number.isFinite(emaIC[k]) ? emaIC[k] : 0;
+    const tilt = Math.exp(Math.max(-0.55, Math.min(0.55, ic * 2.5)));
     return Math.max(0.05, bw * tilt);
   });
   const sum = tilted.reduce((a, b) => a + b, 0) || 1;
@@ -368,6 +387,8 @@ async function walkForward(
 
       const vols = stockVols(rets, Math.max(0, te - 60), te);
       const betas = estimateBetas(rets, benchRets, ts, te);
+      const corr90Key = `${Math.max(0, te - 90)}:${te}`;
+      const corrFlat = corrCache[corr90Key] || corrMatEWMA(rets, Math.max(0, te - 90), te, EWMA_LAMBDA, dates);
       const sectorCap = 0.35;
       const rawW = buildTopNWeights(filtered, sectors, vols, nSectors, {
         topN,
@@ -378,6 +399,7 @@ async function walkForward(
         betas,
         regime,
         activeMask: liquidMask,
+        corrFlat,
       });
       const targetW = rawW.map(x => x * scale);
 

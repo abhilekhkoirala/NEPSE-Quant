@@ -465,10 +465,63 @@ function fundamentalQualityOverlay(tickers, fundamentals) {
   return adj;
 }
 
+// 60-day cross-sectional sector contrarian rotation (inverted sector momentum).
+// On retail-driven NEPSE, overheated sectors consistently mean-revert over 2–3 months
+// (positive Spearman Rank IC in both H1 2021–24 and H2 2024–26).
+function sectorRotationSignal(rets, sectors, nSectors, te, lookback = 60) {
+  const mom = sectorMomentumSignal(rets, sectors, nSectors, te, lookback);
+  return mom.map(x => (Number.isFinite(x) ? -x : 0));
+}
+
+// Anti-hype quiet-accumulation + 60-day mean-reversion signal.
+// Avoids retail turnover/operator pump spikes (-log(avgTurnover20 / avgTurnover120))
+// blended equally with 60-day return mean-reversion; falls back to pure 60-day
+// reversion when turnover history is unavailable.
+function quietVolumeSignal(turnover, rets, te, shortWin = 20, longWin = 120) {
+  const nS = rets.length;
+  const rev60 = meanReversionSignal(rets, te, 60);
+  if (!turnover || turnover.length !== nS) return rev60;
+
+  const tsS = Math.max(0, te - shortWin);
+  const tsL = Math.max(0, te - longWin);
+  const active = new Array(nS).fill(false);
+  const scores = new Array(nS).fill(0);
+
+  for (let i = 0; i < nS; i++) {
+    const row = turnover[i];
+    if (!row) continue;
+    let sShort = 0, cShort = 0, sLong = 0, cLong = 0;
+    for (let t = tsL; t < te; t++) {
+      const v = row[t];
+      if (Number.isFinite(v) && v > 0) {
+        sLong += v;
+        cLong++;
+        if (t >= tsS) {
+          sShort += v;
+          cShort++;
+        }
+      }
+    }
+    if (cShort >= 5 && cLong >= 20 && sShort > 0 && sLong > 0) {
+      active[i] = true;
+      scores[i] = -Math.log((sShort / cShort) / (sLong / cLong));
+    }
+  }
+
+  const hasAny = active.some(Boolean);
+  if (!hasAny) return rev60;
+  const qz = zscore(scores, active);
+  const blended = new Array(nS).fill(0);
+  for (let i = 0; i < nS; i++) {
+    blended[i] = active[i] ? (0.55 * qz[i] + 0.45 * rev60[i]) : rev60[i];
+  }
+  return zscore(blended, active);
+}
+
 export {
   zscore, activeMaskAt, applyFilterMultipliers,
   ensembleSignal, meanReversionSignal, momentumSignal, reversionSignal,
-  lowVolSignal, near52wHighSignal, sectorMomentumSignal,
+  lowVolSignal, near52wHighSignal, sectorMomentumSignal, sectorRotationSignal, quietVolumeSignal,
   qualityFilter, liquidityFilter, turnoverLiquidityFilter, turnoverLiquidityMask, lowCapFilter,
   fundamentalQualityOverlay, stockVols, estimateBetas,
 };

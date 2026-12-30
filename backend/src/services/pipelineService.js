@@ -102,11 +102,19 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
     betas: finalBetas,
     regime: lastRegime,
     activeMask: liquidFinal,
+    corrFlat: Cfinal,
   });
 
   const last60 = benchRetsFinal.slice(-60);
   const downsideVolFinal = Math.sqrt(last60.reduce((a, x) => a + (x < 0 ? x * x : 0), 0) / (last60.length || 1)) * Math.sqrt(504);
-  const rscale = regimeScale(lastRegime, downsideVolFinal, p.targetVol, p.crisisScale, p.stressScale);
+  let rscale = regimeScale(lastRegime, downsideVolFinal, p.targetVol, p.crisisScale, p.stressScale);
+
+  // M6 parity: apply the same 10-day downside-vol crash switch used in walkForward()
+  const recent10 = last60.slice(-10);
+  const recentDownVol = Math.sqrt(recent10.reduce((a, x) => a + (x < 0 ? x * x : 0), 0) / (recent10.length || 1)) * Math.sqrt(504);
+  if (downsideVolFinal > 1e-6 && recent10.reduce((a, b) => a + b, 0) < -0.02 && recentDownVol > downsideVolFinal * 2.0) {
+    rscale *= 0.50;
+  }
 
   const liveTrendGate = trendGate || computeTrendGate(benchRetsFinal, {
     maLen: p.trendMA,

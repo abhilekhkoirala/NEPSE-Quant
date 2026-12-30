@@ -45,7 +45,7 @@ function Params({ params, setParams, onRun, running }) {
       <Slider label="Top N holdings" hint="Concentrated global equity count (2× rank-buffer hysteresis)." min={8} max={40} step={1} value={local.topN ?? 18} onChange={v => up("topN", v)} format={(v) => `${v} stocks`} />
       <Slider label="Trend gate MA" hint="NEPSE Index SMA dual-momentum filter (0d = off)." min={0} max={200} step={10} value={local.trendMA ?? 100} onChange={v => up("trendMA", v)} format={(v) => v === 0 ? "Off" : `${v}d`} />
       <Slider label="Rebalance" hint="Trading days between scheduled rebalances (saves NEPSE fees)." min={20} max={80} step={5} value={local.emb ?? 40} onChange={v => up("emb", v)} format={(v) => `${v}d`} />
-      <Slider label="Momentum tilt" hint="Weight on 52w-high & sector momentum vs low-vol & topology." min={0} max={0.60} step={0.05} value={local.momBlend ?? 0.30} onChange={v => up("momBlend", v)} format={pct0} />
+      <Slider label="Momentum tilt" hint="Weight on 52w-high & sector momentum vs low-vol & topology." min={0} max={0.60} step={0.05} value={local.momBlend ?? 0.55} onChange={v => up("momBlend", v)} format={pct0} />
     </div>
 
     <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: `0 ${SP.xl}px` }}>

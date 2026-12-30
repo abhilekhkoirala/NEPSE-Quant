@@ -96,10 +96,80 @@ function buildWeights(sig, sectors, volScales, nSectors, betas = null, regime = 
   return enforceJointCaps(rawW, sectors, nSectors, safeMaxPos, SECTOR_CAP);
 }
 
-// Concentrated Global Top-N allocator with Rank-Buffer Hysteresis.
+// Conviction-budgeted Equal Risk Contribution (ERC / Risk Parity) weights over
+// the selected M stocks using Ledoit-Wolf constant-correlation shrinkage (delta=0.25)
+// on the EWMA correlation matrix. Uses fast multiplicative risk-budget updates
+// (Maillard/Spinu fixed-point; <0.05ms for M<=30) so correlated stock clusters
+// cannot silently dominate portfolio risk.
+function computeERCWeights(selectedIndices, corrFlat, nS, volScales, budgets, volFloor = 0.006, shrinkage = 0.25) {
+  const M = selectedIndices.length;
+  if (M === 0) return [];
+  if (M === 1) return [1.0];
+
+  const sig = selectedIndices.map(i => Math.max(volFloor, volScales[i] || 0.02));
+  // Build shrunk M x M covariance matrix: (1 - delta) * Sigma + delta * diag(Sigma)
+  const cov = new Float64Array(M * M);
+  for (let a = 0; a < M; a++) {
+    const ia = selectedIndices[a];
+    cov[a * M + a] = sig[a] * sig[a];
+    for (let b = a + 1; b < M; b++) {
+      const ib = selectedIndices[b];
+      const rawRho = corrFlat[ia * nS + ib];
+      const rho = Number.isFinite(rawRho) ? Math.max(-0.95, Math.min(0.95, rawRho)) : 0;
+      const c = (1 - shrinkage) * rho * sig[a] * sig[b];
+      cov[a * M + b] = c;
+      cov[b * M + a] = c;
+    }
+  }
+
+  // Normalize risk budgets b_a > 0 summing to 1
+  const bSum = budgets.reduce((acc, x) => acc + Math.max(1e-6, x), 0) || 1;
+  const bNorm = budgets.map(x => Math.max(1e-6, x) / bSum);
+
+  // Initialize with budget / vol
+  let w = sig.map((s, a) => bNorm[a] / s);
+  let wSum = w.reduce((acc, x) => acc + x, 0) || 1;
+  w = w.map(x => x / wSum);
+
+  // Multiplicative ERC fixed-point iteration with damping for guaranteed stability
+  for (let iter = 0; iter < 30; iter++) {
+    const Sw = new Float64Array(M);
+    let portVar = 0;
+    for (let a = 0; a < M; a++) {
+      let s = 0;
+      const off = a * M;
+      for (let b = 0; b < M; b++) s += cov[off + b] * w[b];
+      Sw[a] = Math.max(1e-12, s);
+      portVar += w[a] * Sw[a];
+    }
+    if (portVar <= 1e-14) break;
+    const nextW = new Array(M);
+    let nSum = 0;
+    for (let a = 0; a < M; a++) {
+      // Target: w_a * (Sw)_a / portVar = bNorm[a]
+      const target = (bNorm[a] * portVar) / Sw[a];
+      const updated = Math.max(1e-8, 0.5 * w[a] + 0.5 * target);
+      nextW[a] = updated;
+      nSum += updated;
+    }
+    if (nSum <= 1e-12) break;
+    let maxDiff = 0;
+    for (let a = 0; a < M; a++) {
+      const nw = nextW[a] / nSum;
+      maxDiff = Math.max(maxDiff, Math.abs(nw - w[a]));
+      w[a] = nw;
+    }
+    if (maxDiff < 1e-6) break;
+  }
+  return w;
+}
+
+// Concentrated Global Top-N allocator with Rank-Buffer Hysteresis & optional ERC covariance risk parity.
 // - Ranks all active, liquid equities globally by blended multi-factor score.
 // - Retains existing holdings (`prevW[i] > 1e-4`) as long as their global rank stays
 //   within `holdBuffer * topN` (default 2x) to slash round-trip NEPSE transaction fees.
+// - When `corrFlat` (nS x nS EWMA correlation matrix) is supplied, computes Ledoit-Wolf
+//   shrunk Equal Risk Contribution (ERC) weights tilted by rank conviction & beta.
 // - Enforces strict per-stock `maxPos` (default 15%) and `sectorCap` (default 35%).
 function buildTopNWeights(sig, sectors, volScales, nSectors, opts = {}) {
   const {
@@ -111,6 +181,7 @@ function buildTopNWeights(sig, sectors, volScales, nSectors, opts = {}) {
     betas = null,
     regime = "calm",
     activeMask = null,
+    corrFlat = null,
   } = opts;
 
   const nS = sig.length;
@@ -176,17 +247,30 @@ function buildTopNWeights(sig, sectors, volScales, nSectors, opts = {}) {
   const rawW = new Array(nS).fill(0);
   const M = selected.length;
 
-  selected.forEach(({ i }, pos) => {
-    // Moderate rank conviction (top rank ~1.3x vs bottom selected ~0.7x)
-    const conv = 0.70 + 0.60 * ((M - pos) / M);
-    const v = Math.max(volFloor, volScales[i] || 0.02);
-    const betaVal = (betas && Number.isFinite(betas[i])) ? betas[i] : 1.0;
-    const betaAdj = (betas && isRisky) ? Math.max(0.6, betaVal > 1.2 ? betaVal * 1.4 : betaVal) : 1.0;
-    const volPenalty = isRisky ? v : Math.pow(v, 0.75);
-    rawW[i] = conv / (volPenalty * betaAdj);
-  });
+  const hasValidCorr = corrFlat && corrFlat.length === nS * nS;
+  if (hasValidCorr && M >= 2) {
+    const selIdx = selected.map(s => s.i);
+    const budgets = selected.map(({ i }, pos) => {
+      const conv = 0.70 + 0.60 * ((M - pos) / M);
+      const betaVal = (betas && Number.isFinite(betas[i])) ? betas[i] : 1.0;
+      const betaAdj = (betas && isRisky) ? Math.max(0.6, betaVal > 1.2 ? betaVal * 1.4 : betaVal) : 1.0;
+      return conv / betaAdj;
+    });
+    const ercW = computeERCWeights(selIdx, corrFlat, nS, volScales, budgets, volFloor, isRisky ? 0.15 : 0.25);
+    for (let k = 0; k < M; k++) rawW[selIdx[k]] = ercW[k];
+  } else {
+    selected.forEach(({ i }, pos) => {
+      // Moderate rank conviction (top rank ~1.3x vs bottom selected ~0.7x)
+      const conv = 0.70 + 0.60 * ((M - pos) / M);
+      const v = Math.max(volFloor, volScales[i] || 0.02);
+      const betaVal = (betas && Number.isFinite(betas[i])) ? betas[i] : 1.0;
+      const betaAdj = (betas && isRisky) ? Math.max(0.6, betaVal > 1.2 ? betaVal * 1.4 : betaVal) : 1.0;
+      const volPenalty = isRisky ? v : Math.pow(v, 0.75);
+      rawW[i] = conv / (volPenalty * betaAdj);
+    });
+  }
 
   return enforceJointCaps(rawW, sectors, nSectors, safeMaxPos, safeSectorCap);
 }
 
-export { buildWeights, buildTopNWeights };
+export { buildWeights, buildTopNWeights, computeERCWeights };

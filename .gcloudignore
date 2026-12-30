@@ -1,0 +1,41 @@
+# Cloud Run --no-build deployment ignore rules
+# Keeps backend/node_modules/, frontend/dist/, and live backend/data/*.csv|*.json (<15 MiB total)
+
+.git/
+.gitignore
+.env
+.env.*
+.firebaserc
+.venv/
+venv/
+__pycache__/
+*.pyc
+.next/cache/
+.cache/
+.turbo/
+coverage/
+*.map
+*.d.ts
+*.tsbuildinfo
+
+# Exclude root & frontend node_modules and frontend source (keep built frontend/dist/ and backend/node_modules/)
+/node_modules/
+/frontend/node_modules/
+/frontend/src/
+/frontend/public/
+/backend/node_modules/.cache/
+!backend/node_modules/
+!frontend/dist/
+
+# Exclude heavy ML/scraper archives, raw PDFs, tests, and local Dockerfiles (Starter Tier uses --no-build)
+/backend/Dockerfile
+/backend/.dockerignore
+/backend/ml/
+/backend/scrapers/
+/backend/tests/
+/backend/data/filings_pdfs/
+/backend/data/filings_history/
+/backend/data/filing_features_history/
+/backend/data/fundamentals_history/
+/backend/data/ml_datasets/
+/backend/data/nepse_filings_raw.json

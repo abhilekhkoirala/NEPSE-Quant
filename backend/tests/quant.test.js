@@ -5,7 +5,7 @@ import { buildL, diffuse, corrMatEWMA } from "../src/quant/correlation.js";
 import { applyFilterMultipliers, fundamentalQualityOverlay, ensembleSignal } from "../src/quant/signals.js";
 import { applyNewsSentimentOverlay } from "../src/quant/newsSentiment.js";
 import { rollingRegime, buildRegimeMap, regimeScale, computeTrendGate } from "../src/quant/regime.js";
-import { buildWeights, buildTopNWeights } from "../src/quant/portfolioWeights.js";
+import { buildWeights, buildTopNWeights, computeERCWeights } from "../src/quant/portfolioWeights.js";
 import { walkForward } from "../src/quant/backtest.js";
 import { calcNEPSECost } from "../src/quant/costs.js";
 import { build5YearProjection, buildEqualWeightProjection } from "../src/quant/projections.js";
@@ -438,5 +438,23 @@ test("M2 corrMatEWMA, ensembleSignal, and rollingRegime propagate dates for post
   assert.ok(
     lastPost.avgCorr > lastPre.avgCorr + 0.05,
     `M2: rollingRegime must propagate dates (pre avgCorr=${lastPre.avgCorr.toFixed(4)}, post=${lastPost.avgCorr.toFixed(4)})`
+  );
+});
+
+test("computeERCWeights downweights highly correlated cluster relative to uncorrelated asset of equal vol", () => {
+  // 3 equal-volatility assets: assets 0 & 1 are 0.90 correlated; asset 2 is uncorrelated (0.0)
+  const corrFlat = new Float64Array([
+    1.0, 0.9, 0.0,
+    0.9, 1.0, 0.0,
+    0.0, 0.0, 1.0,
+  ]);
+  const vols = [0.02, 0.02, 0.02];
+  const budgets = [1, 1, 1];
+  const w = computeERCWeights([0, 1, 2], corrFlat, 3, vols, budgets, 0.006, 0.25);
+  const sum = w.reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(sum - 1) < 1e-6, `ERC weights must sum to 1 (got ${sum})`);
+  assert.ok(
+    w[2] > w[0] + 0.05 && w[2] > w[1] + 0.05,
+    `Uncorrelated asset 2 (${w[2].toFixed(3)}) must get higher ERC weight than correlated pair (${w[0].toFixed(3)}, ${w[1].toFixed(3)})`
   );
 });
