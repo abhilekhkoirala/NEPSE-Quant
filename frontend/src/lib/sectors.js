@@ -3,6 +3,12 @@ const PLURAL = {
   Hydropower: "Hydropower stocks", "Life Insurance": "Life insurers", "Non-Life Insurance": "Non-life insurers",
   Microfinance: "Microfinance stocks", "Hotels & Tourism": "Hotels", Investment: "Investment companies",
 };
+// Short enough to sit beside the dots on a phone.
+const SHORT = {
+  "Commercial Bank": "Banks", "Development Bank": "Dev. banks", Finance: "Finance", Hydropower: "Hydro",
+  "Life Insurance": "Life ins.", "Non-Life Insurance": "Non-life", Microfinance: "Microfin.",
+  Manufacturing: "Manuf.", "Hotels & Tourism": "Hotels", Investment: "Invest.",
+};
 const MIN_STOCKS = 5;
 
 // Which sector's stocks move together most, and which sector moves least like
@@ -28,4 +34,32 @@ function sectorCorrelation({ tickers, corr, signalData }) {
   };
 }
 
-export { sectorCorrelation };
+// Average correlation between every pair of sectors, and inside each sector.
+// Starts with the sector whose stocks move together most, then keeps the next
+// most similar one, so alike sectors sit side by side.
+function sectorGrid({ tickers, corr, signalData }) {
+  const n = tickers.length;
+  const sectorOf = Object.fromEntries(signalData.map(d => [d.ticker, d.sector]));
+  const groups = {};
+  tickers.forEach((t, i) => { if (sectorOf[t]) (groups[sectorOf[t]] ||= []).push(i); });
+  const average = (a, b) => {
+    let sum = 0, count = 0;
+    for (const i of a) for (const j of b) if (i !== j) { sum += corr[i * n + j]; count++; }
+    return count ? sum / count : 0;
+  };
+  const left = Object.entries(groups).filter(([, m]) => m.length >= MIN_STOCKS)
+    .map(([sector, members]) => ({ name: PLURAL[sector] || `${sector} stocks`, short: SHORT[sector] || sector, members, inside: average(members, members) }))
+    .sort((a, b) => b.inside - a.inside);
+  const order = left.splice(0, 1);
+  while (left.length) {
+    const near = s => order.reduce((sum, o) => sum + average(o.members, s.members), 0);
+    left.sort((a, b) => near(b) - near(a));
+    order.push(left.shift());
+  }
+  return order.map((a, i) => ({
+    name: a.name, short: a.short,
+    cells: order.slice(0, i + 1).map(b => ({ name: b.name, value: average(a.members, b.members) })),
+  }));
+}
+
+export { sectorCorrelation, sectorGrid };

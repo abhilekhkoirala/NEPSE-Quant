@@ -277,7 +277,7 @@ export default function App() {
             {tab === "today" && <Today result={result} portfolioCount={portfolioCount} refreshKey={portfolioVersion} goTo={goTo} onSelectTicker={openStock} />}
             {tab === "backtest" && <BacktestPage result={result} params={params} setParams={setParams} onRun={runPipeline} running={running} lastRun={formatComputedAt(result.computedAt)} />}
             {tab === "signals" && <Signals result={result} newsData={newsData} onSelectTicker={openStock} />}
-            {tab === "regime" && <Regime result={result} newsData={newsData} onSelectTicker={openStock} onFilingsRefreshed={handleFilingsRefreshed} />}
+            {tab === "regime" && <Regime result={result} onSelectTicker={openStock} onFilingsRefreshed={handleFilingsRefreshed} />}
             {tab === "portfolio" && <PortfolioPage initialSub={portfolioSub} result={result} userPortfolioCount={portfolioCount} refreshKey={portfolioVersion} onUploaded={handlePortfolioUploaded} />}
             {tab === "ipo" && <IPOTab result={result} />}
             {tab === "analyst" && <AIAnalysis result={result} newsData={newsData} />}
