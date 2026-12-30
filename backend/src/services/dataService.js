@@ -38,6 +38,7 @@ const INDEX_OUT = join(DATA_DIR, "nepse_index.csv");
 const TURNOVER_OUT = join(DATA_DIR, "nepse_turnover.csv");
 const FUNDAMENTALS_OUT = join(DATA_DIR, "nepse_fundamentals.json");
 const FILINGS_FEATURES_OUT = join(DATA_DIR, "nepse_filing_features.json");
+const PAPER_LEDGER_OUT = join(DATA_DIR, "paper_ledger.json");
 const NEWS_OUT = join(DATA_DIR, "nepse_news.json");
 const PORTFOLIO_FILE = join(DATA_DIR, "portfolio.csv");
 const PRICE_SCRAPER = join(SCRAPERS_DIR, "scrape_nepse.py");
@@ -50,6 +51,7 @@ const FEATURES_EXTRACTOR = join(__dirname, "..", "..", "ml", "extract_features.p
 let _raw = null;
 let _fundamentals = null;
 let _filingFeatures = null;
+let _paperLedger = null;
 
 function loadRaw() {
   if (_raw) return _raw;
@@ -102,10 +104,24 @@ function loadFilingFeatures() {
   }
 }
 
+function loadPaperLedger() {
+  if (_paperLedger) return _paperLedger;
+  if (!existsSync(PAPER_LEDGER_OUT)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(PAPER_LEDGER_OUT, "utf8"));
+    _paperLedger = parsed;
+    return _paperLedger;
+  } catch (e) {
+    console.warn("[data] Failed to parse paper_ledger.json:", e.message);
+    return null;
+  }
+}
+
 function invalidateRaw() {
   _raw = null;
   _fundamentals = null;
   _filingFeatures = null;
+  _paperLedger = null;
 }
 
 // ─── Default portfolio.csv ────────────────────────────────────────────────
@@ -318,7 +334,19 @@ async function _fetchText(url, timeoutMs = 15_000, fetchImpl = fetch) {
   return res.text();
 }
 
-function _validateRemoteFile(filename, text, localFilingFeatures, force) {
+function shouldAcceptRemotePaperLedger(localLedger, remoteLedger, { force = false } = {}) {
+  if (!remoteLedger || typeof remoteLedger !== "object" || !Array.isArray(remoteLedger.entries) || !remoteLedger.lastDate) {
+    return false;
+  }
+  if (force || !localLedger || typeof localLedger !== "object" || !localLedger.lastDate) return true;
+  if (String(remoteLedger.lastDate) < String(localLedger.lastDate)) return false;
+  if (String(remoteLedger.lastDate) === String(localLedger.lastDate) && (remoteLedger.sessions || 0) < (localLedger.sessions || 0)) {
+    return false;
+  }
+  return true;
+}
+
+function _validateRemoteFile(filename, text, localFilingFeatures, localPaperLedger, force) {
   const trimmed = (text || "").trim();
   if (!trimmed) return { ok: false, reason: "empty" };
 
@@ -341,6 +369,10 @@ function _validateRemoteFile(filename, text, localFilingFeatures, force) {
   if (filename === "nepse_filing_features.json") {
     if (!shouldAcceptRemoteFilingFeatures(localFilingFeatures, parsed, { force })) {
       return { ok: false, reason: "kept_newer_or_llm_local" };
+    }
+  } else if (filename === "paper_ledger.json") {
+    if (!shouldAcceptRemotePaperLedger(localPaperLedger, parsed, { force })) {
+      return { ok: false, reason: "kept_newer_ledger" };
     }
   } else if (filename === "nepse_news.json") {
     if (!parsed || !Array.isArray(parsed.items)) return { ok: false, reason: "missing_items_array" };
@@ -376,6 +408,7 @@ async function syncRemoteData({
     { name: "nepse_fundamentals.json", path: FUNDAMENTALS_OUT, url: baseUrl ? `${baseUrl}/nepse_fundamentals.json` : "" },
     { name: "nepse_news.json", path: NEWS_OUT, url: baseUrl ? `${baseUrl}/nepse_news.json` : "" },
     { name: "ipo_data.json", path: IPO_OUT, url: baseUrl ? `${baseUrl}/ipo_data.json` : "" },
+    { name: "paper_ledger.json", path: PAPER_LEDGER_OUT, url: baseUrl ? `${baseUrl}/paper_ledger.json` : "" },
     {
       name: "nepse_filing_features.json",
       path: FILINGS_FEATURES_OUT,
@@ -384,12 +417,13 @@ async function syncRemoteData({
   ].filter(t => t.url && (!onlyFiles || onlyFiles.includes(t.name)));
 
   const localFilingFeatures = loadFilingFeatures();
+  const localPaperLedger = loadPaperLedger();
 
   try {
     await Promise.all(targets.map(async t => {
       try {
         const text = await _fetchText(t.url, 15_000, fetchImpl);
-        const check = _validateRemoteFile(t.name, text, localFilingFeatures, force);
+        const check = _validateRemoteFile(t.name, text, localFilingFeatures, localPaperLedger, force);
         if (!check.ok) {
           skippedFiles.push({ file: t.name, reason: check.reason });
           return;
@@ -504,10 +538,10 @@ function runNewsOnlyRefresh() {
 function isNewsScraperRunning() { return newsScraperRunning || _remoteSyncRunning; }
 
 export {
-  DATA_DIR, CSV_OUT, SECTORS_OUT, INDEX_OUT, TURNOVER_OUT, FUNDAMENTALS_OUT, FILINGS_FEATURES_OUT, NEWS_OUT, IPO_OUT, PORTFOLIO_FILE,
+  DATA_DIR, CSV_OUT, SECTORS_OUT, INDEX_OUT, TURNOVER_OUT, FUNDAMENTALS_OUT, FILINGS_FEATURES_OUT, PAPER_LEDGER_OUT, NEWS_OUT, IPO_OUT, PORTFOLIO_FILE,
   DEFAULT_REMOTE_DATA_BASE,
-  loadRaw, loadFundamentals, loadFilingFeatures, invalidateRaw, loadDefaultPortfolio, parsePortfolioCSV,
-  isRemoteSyncMode, syncRemoteData, getRemoteSyncStatus, shouldAcceptRemoteFilingFeatures,
+  loadRaw, loadFundamentals, loadFilingFeatures, loadPaperLedger, invalidateRaw, loadDefaultPortfolio, parsePortfolioCSV,
+  isRemoteSyncMode, syncRemoteData, getRemoteSyncStatus, shouldAcceptRemoteFilingFeatures, shouldAcceptRemotePaperLedger,
   runScraper, isScraperRunning,
   runFundamentalsScraper, shouldRefreshFundamentals,
   runFilingsRefresh, isFilingsScraperRunning,

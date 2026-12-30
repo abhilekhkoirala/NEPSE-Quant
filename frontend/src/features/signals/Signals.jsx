@@ -46,7 +46,7 @@ function FactorBars({ factors }) {
 // Reads only from the composed result/newsData props, no calculation of
 // its own beyond trivial client-side scans (news-sentiment tally,
 // signal-delta) that were already here before the redesign.
-function Signals({ result, newsData = [] }) {
+function Signals({ result, newsData = [], onSelectTicker }) {
   const [search, setSearch] = useState("");
   const [sector, setSector] = useState("all");
   const [selectedTicker, setSelectedTicker] = useState(null);
@@ -150,7 +150,17 @@ function Signals({ result, newsData = [] }) {
                 {isSelected && (
                   <tr>
                     <td colSpan={COLUMNS.length} style={{ padding: 0, borderBottom: `1px solid ${K.border}` }}>
-                      <div className="signal-detail"><FactorBars factors={d.factors} /><FundamentalsPanel ticker={d.ticker} price={lastPrice} /></div>
+                      <div className="signal-detail">
+                        <div>
+                          <FactorBars factors={d.factors} />
+                          {onSelectTicker && (
+                            <button type="button" className="link" style={{ marginTop: SP.md, fontSize: 13 }} onClick={() => onSelectTicker(d.ticker)}>
+                              Open full tearsheet →
+                            </button>
+                          )}
+                        </div>
+                        <FundamentalsPanel ticker={d.ticker} price={lastPrice} />
+                      </div>
                     </td>
                   </tr>
                 )}

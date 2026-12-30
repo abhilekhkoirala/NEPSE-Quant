@@ -25,13 +25,24 @@ router.get("/", (req, res) => {
       nrbMacro: null,
       ticker_count: 0,
       recentCatalysts: [],
+      allCatalysts: [],
       bySymbol: {},
     });
   }
+  const typeFilter = String(req.query.type || "").trim().toLowerCase();
+  const tagged = (features.announcementsExtracted || [])
+    .filter(a => Array.isArray(a.tickers) && a.tickers.length > 0)
+    .reverse();
+  const allCatalysts = (typeFilter
+    ? tagged.filter(a => String(a.catalyst_type || "").toLowerCase() === typeFilter)
+    : tagged
+  ).slice(0, 60);
+
   res.json({
     loaded: true,
     running: isFilingsScraperRunning(),
     ...features,
+    allCatalysts,
   });
 });
 

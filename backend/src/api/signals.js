@@ -4,6 +4,10 @@
 import { Router } from "express";
 import { sendError } from "./_utils.js";
 import { getCurrent } from "../services/pipelineService.js";
+import { loadFilingFeatures } from "../services/dataService.js";
+import { loadNews } from "../services/newsService.js";
+import { buildStockPicks } from "../quant/stockPicker.js";
+import { buildStockTearsheet } from "../quant/tearsheet.js";
 
 const router = Router();
 
@@ -18,6 +22,33 @@ function requireCurrent(res) {
 router.get("/", (req, res) => {
   const result = requireCurrent(res); if (!result) return;
   res.json({ asOf: result.computedAt, signalData: result.signalData, prevSignals: result.prevSignals });
+});
+
+// Fixed path /picks MUST precede /:ticker so Express does not match "picks" as a ticker.
+// GET /api/signals/picks — Plain-English Stock Picker (Top Leaders, Peer Catch-Up, Catalysts, Cautions)
+router.get("/picks", (req, res) => {
+  const result = requireCurrent(res); if (!result) return;
+  const picks = buildStockPicks(result);
+  res.json({
+    asOfDate: picks.asOfDate,
+    bench20: picks.bench20,
+    marketGate: picks.marketGate,
+    sectorRankings: picks.sectorRankings,
+    leaders: picks.leaders,
+    catchUp: picks.catchUp,
+    catalysts: picks.catalysts,
+    cautions: picks.cautions,
+  });
+});
+
+// GET /api/signals/:ticker/tearsheet — full quantitative dossier for one stock
+router.get("/:ticker/tearsheet", (req, res) => {
+  const result = requireCurrent(res); if (!result) return;
+  const filingFeatures = loadFilingFeatures();
+  const news = loadNews();
+  const sheet = buildStockTearsheet(req.params.ticker, result, filingFeatures, news?.items || []);
+  if (!sheet) return sendError(res, 404, "NOT_FOUND", `No signal for ${req.params.ticker.toUpperCase()}`);
+  res.json(sheet);
 });
 
 // GET /api/signals/:ticker

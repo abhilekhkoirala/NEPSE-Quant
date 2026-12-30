@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
-import { REGIME_LABELS } from "../../components/common/theme.js";
+import { K, REGIME_LABELS } from "../../components/common/theme.js";
 import { PageHeader } from "../../components/layout/PageHeader.jsx";
 import { SL } from "../../components/layout/Panel.jsx";
 import { IndexChart } from "../../components/charts/IndexChart.jsx";
 import { shortDate, safeUrl } from "../../lib/format.js";
 import { rankStocks } from "../../lib/ranking.js";
 import { TopRanking } from "./TopRanking.jsx";
+import { StockPickerPanel } from "./StockPickerPanel.jsx";
 import portfolioApi from "../../lib/api/portfolio.js";
 import filingsApi from "../../lib/api/filings.js";
+import signalsApi from "../../lib/api/signals.js";
+import paperLedgerApi from "../../lib/api/paperLedger.js";
 
 const CATALYST_HEADLINES = {
   dividend: "announced a dividend.",
@@ -21,6 +24,7 @@ const CATALYST_HEADLINES = {
 };
 
 const list = xs => xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`;
+const fmtPct2 = v => (Number.isFinite(v) ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}%` : "—");
 
 // Why the model holds what it holds, in one line. Only states what the
 // pipeline reported: the trend gate, the regime limit and the date it began.
@@ -87,13 +91,17 @@ function buildChanges({ result, ranked, topN, filings, held, goTo }) {
   return items.slice(0, 3);
 }
 
-function Today({ result, portfolioCount, refreshKey, goTo }) {
+function Today({ result, portfolioCount, refreshKey, goTo, onSelectTicker }) {
   const [bridge, setBridge] = useState(null);
   const [filings, setFilings] = useState(null);
+  const [picks, setPicks] = useState(null);
+  const [ledger, setLedger] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
     filingsApi.getFilings().then(d => { if (!cancelled) setFilings(d); }).catch(() => {});
+    signalsApi.getPicks().then(d => { if (!cancelled) setPicks(d); }).catch(() => {});
+    paperLedgerApi.getLedger().then(d => { if (!cancelled) setLedger(d); }).catch(() => {});
     return () => { cancelled = true; };
   }, [result.id]);
   useEffect(() => {
@@ -126,9 +134,27 @@ function Today({ result, portfolioCount, refreshKey, goTo }) {
     <IndexChart market={result.market} />
 
     <hr className="divider" />
-    <SL right={<button className="link" onClick={() => goTo("signals")}>All {ranked.length} stocks</button>}>Top of the ranking</SL>
-    {top.length === 0 ? <p className="note">No stocks pass the current filters. Loosen them on the Backtest page.</p> : (
-      <TopRanking rows={top} topN={topN} />
+    <SL right={<button className="link" onClick={() => goTo("signals")}>All {ranked.length} stocks</button>}>Stock picker</SL>
+    {picks ? (
+      <StockPickerPanel picks={picks} onSelectTicker={onSelectTicker} />
+    ) : top.length === 0 ? (
+      <p className="note">No stocks pass the current filters. Loosen them on the Backtest page.</p>
+    ) : (
+      <TopRanking rows={top} topN={topN} onSelectTicker={onSelectTicker} />
+    )}
+
+    {ledger?.loaded && (
+      <div className="ledger-strip">
+        <span className="secondary">
+          Live paper ledger ({ledger.sessions === 0 ? `Day 0 locked ${shortDate(ledger.inceptionDate)}` : `${ledger.sessions} session${ledger.sessions === 1 ? "" : "s"}`}):{" "}
+          <span className="mono" style={{ color: K.text }}>Leaders {fmtPct2(ledger.summary?.topLeaders?.retPct)}</span>
+          {" · "}
+          <span className="mono" style={{ color: K.text }}>Catch-Up {fmtPct2(ledger.summary?.peerCatchUp?.retPct)}</span>
+          {" · "}
+          <span className="mono muted">NEPSE {fmtPct2(ledger.summary?.benchmark?.retPct)}</span>
+        </span>
+        <button type="button" className="link" onClick={() => goTo("backtest")}>See track record</button>
+      </div>
     )}
 
     {changes.length > 0 && (<>

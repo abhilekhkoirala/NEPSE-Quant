@@ -58,11 +58,50 @@ test("HTTP API health, validation, and error contracts", async () => {
     });
     assert.equal(badUpload.status, 422);
 
-    // Filings endpoint always returns structured JSON
-    const filingsResp = await fetch(`${base}/api/filings`);
+    // Filings endpoint always returns structured JSON including allCatalysts
+    const filingsResp = await fetch(`${base}/api/filings?type=dividend`);
     assert.equal(filingsResp.status, 200);
     const filingsJson = await filingsResp.json();
     assert.equal(typeof filingsJson.loaded, "boolean");
     assert.ok(Array.isArray(filingsJson.recentCatalysts));
+    assert.ok(Array.isArray(filingsJson.allCatalysts));
+
+    // Live paper-trading ledger endpoint always returns structured JSON
+    const ledgerResp = await fetch(`${base}/api/paper-ledger`);
+    assert.equal(ledgerResp.status, 200);
+    const ledgerJson = await ledgerResp.json();
+    assert.equal(typeof ledgerJson.loaded, "boolean");
+    assert.ok(Array.isArray(ledgerJson.entries));
+
+    // Run pipeline once on local NEPSE dataset (if present) and verify picks + tearsheet endpoints
+    const runResp = await fetch(`${base}/api/backtests/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (runResp.status === 200) {
+      const picksResp = await fetch(`${base}/api/signals/picks`);
+      assert.equal(picksResp.status, 200);
+      const picksJson = await picksResp.json();
+      assert.ok(Array.isArray(picksJson.leaders));
+      assert.ok(Array.isArray(picksJson.catchUp));
+      assert.ok(Array.isArray(picksJson.catalysts));
+      assert.ok(Array.isArray(picksJson.cautions));
+      assert.ok(picksJson.marketGate && typeof picksJson.marketGate.inCashMode === "boolean");
+
+      if (picksJson.leaders.length > 0) {
+        const t = picksJson.leaders[0].ticker;
+        const tsResp = await fetch(`${base}/api/signals/${encodeURIComponent(t)}/tearsheet`);
+        assert.equal(tsResp.status, 200);
+        const tsJson = await tsResp.json();
+        assert.equal(tsJson.ticker, t);
+        assert.ok(Array.isArray(tsJson.priceHistory));
+        assert.ok(Array.isArray(tsJson.competitors));
+      }
+
+      const missingTs = await fetch(`${base}/api/signals/NOT_A_REAL_TICKER/tearsheet`);
+      assert.equal(missingTs.status, 404);
+    }
   });
 });
+

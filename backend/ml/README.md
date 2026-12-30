@@ -78,4 +78,14 @@ python3 backend/ml/colab_run_daily_inference.py \
 ```
 Pass `--no-cache` to force a full re-extraction or `--max-announcements N` to cap the newest N ticker-tagged notices sent to Inkling-2.
 
+### 6. Hands-Free Automated Daily Brain 2 (Modal Serverless L4 — Option B)
+To run your exact trained `sft-adapter/final` automatically every **Sun–Thu at 4:05 PM NPT** (5 minutes before the GitHub Actions price & paper-ledger workflow) and push `nepse_filing_features.json` straight to `origin/data-snapshot` (~2–3 min/day with incremental caching ≈ **\$0.90/month** out of Modal's \$30/month free credits):
+```bash
+pip install modal && modal setup
+modal secret create nepse-quant-github GITHUB_TOKEN=<your_fine_grained_repo_token>
+modal volume put nepse-inkling2-vol /path/to/sft-adapter/final /sft-adapter/final
+modal deploy backend/ml/modal_daily_brain2.py
+```
+Run `modal run backend/ml/modal_daily_brain2.py` anytime to trigger an immediate extraction on demand.
+
 > **Note on GRPO (`train_grpo_colab.py`)**: Experimental and disabled by default in the notebook. Skip GRPO until SFT extraction is verified on held-out NEPSE filings, since deterministic Python already computes exact bonus/right-share math.

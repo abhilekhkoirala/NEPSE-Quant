@@ -16,7 +16,7 @@ import { RegimeAlerts } from "./RegimeAlerts.jsx";
 // current state → what it's built on (correlation structure) → how it
 // got here (history) → the numbers behind it → the news filter that can
 // override it → the full transition log for anyone who wants the detail.
-function Regime({ result, newsData = [] }) {
+function Regime({ result, newsData = [], onSelectTicker }) {
   const rs = result.regimeSeries;
   const counts = rs.reduce((g, p) => ({ ...g, [p.regime]: (g[p.regime] || 0) + 1 }), {});
   const last = rs[rs.length - 1] || {};
@@ -175,7 +175,7 @@ function Regime({ result, newsData = [] }) {
     </div>)}
 
     <hr className="divider" />
-    <FilingsPanel />
+    <FilingsPanel onSelectTicker={onSelectTicker} />
 
     <hr className="divider" />
     <RegimeAlerts result={result} />

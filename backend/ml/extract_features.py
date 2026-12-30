@@ -1210,6 +1210,7 @@ def extract_all(
 
 
 def main():
+    no_cache = "--no-cache" in sys.argv[1:]
     if not os.path.exists(RAW_IN):
         print(f"Error: {RAW_IN} not found. Run scrape_filings.py first.")
         sys.exit(1)
@@ -1217,8 +1218,16 @@ def main():
     with open(RAW_IN, "r", encoding="utf-8") as f:
         raw_payload = json.load(f)
 
+    cached_features = None
+    if not no_cache and os.path.exists(FEATURES_OUT):
+        try:
+            with open(FEATURES_OUT, "r", encoding="utf-8") as f:
+                cached_features = json.load(f)
+        except Exception:
+            cached_features = None
+
     client = InklingClient()
-    features = extract_all(raw_payload, client)
+    features = extract_all(raw_payload, client, cached_features=cached_features)
 
     with open(FEATURES_OUT, "w", encoding="utf-8") as f:
         json.dump(features, f, ensure_ascii=False, indent=2)

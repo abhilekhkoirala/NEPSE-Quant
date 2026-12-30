@@ -112,6 +112,24 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
     corrFlat: Cfinal,
   });
 
+  // Display-only 20-day turnover liquidity percentile per ticker (for tearsheets)
+  const avgTurn20 = raw.tickers.map((_, i) => {
+    const row = raw.turnover?.[i];
+    if (!row) return null;
+    let sum = 0, cnt = 0;
+    for (let d = Math.max(0, corrEnd2 - 20); d < corrEnd2; d++) {
+      if (Number.isFinite(row[d]) && row[d] > 0) { sum += row[d]; cnt++; }
+    }
+    return cnt > 0 ? sum / cnt : 0;
+  });
+  const validTurns = avgTurn20.filter(v => v != null && v > 0).sort((a, b) => a - b);
+  const liquidityPct = avgTurn20.map(v => {
+    if (v == null || validTurns.length === 0) return null;
+    let below = 0;
+    for (const x of validTurns) if (x <= v) below++;
+    return +(below / validTurns.length * 100).toFixed(0);
+  });
+
   const last60 = benchRetsFinal.slice(-60);
   const downsideVolFinal = Math.sqrt(last60.reduce((a, x) => a + (x < 0 ? x * x : 0), 0) / (last60.length || 1)) * Math.sqrt(504);
   let rscale = regimeScale(lastRegime, downsideVolFinal, p.targetVol, p.crisisScale, p.stressScale);
@@ -158,9 +176,16 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
         signal: +filteredFinal[i].toFixed(5),
         rawSignal: +overlaidSignal[i].toFixed(5),
         weight: +weights[i].toFixed(4),
+        fullBullWeight: +rawWfinal[i].toFixed(4),
         sector: raw.sectorNames[raw.sectors[i]] ?? "Other",
         sparkline60: sparkline60ByTicker[t],
         factors: factorParts[i],
+        overlays: {
+          news: +((rawOverlaid[i] - blendedFinal[i])).toFixed(3),
+          fundamentals: +(fundAdj[i] * 0.35).toFixed(3),
+          catalyst: +(catalystAdj[i] * 0.30).toFixed(3),
+          qualityMult: +qualityFinal[i].toFixed(3),
+        },
         fundamentals: f ? {
           pe: Number.isFinite(f.pe) ? f.pe : null,
           roe: Number.isFinite(f.roe) ? f.roe : null,
@@ -173,6 +198,10 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
           lockinWarning: Boolean(cat.lockin_expiry_warning),
           dilutionPressure: cat.dilution_pressure ?? 0,
           summary: cat.summary || "",
+          bonusPct: cat.bonus_pct ?? null,
+          cashDivPct: cat.cash_div_pct ?? null,
+          rightShareRatio: cat.right_share_ratio ?? null,
+          sourceUrl: cat.source_url || null,
         } : null,
       };
     })
@@ -201,6 +230,11 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
     lastPrices: raw.lastPrices,
     dates: raw.dates,
     corr: Cfinal,
+    vols: volsFinal,
+    betas: finalBetas,
+    liquidMask: liquidFinal,
+    liquidityPct,
+    rawWeights: rawWfinal,
     homoData,
     regimeSeries,
     curve,

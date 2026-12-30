@@ -6,6 +6,7 @@ import { RangeTooltip } from "../../components/charts/RangeTooltip.jsx";
 import { MetricRow } from "../../components/common/MetricCard.jsx";
 import { monthYear } from "../../lib/format.js";
 import backtestsApi from "../../lib/api/backtests.js";
+import { PaperTrackRecord } from "./PaperTrackRecord.jsx";
 
 // The bootstrap risk band (resampled percentile band around the realized
 // curve) is computed server-side (backend/src/quant/backtest.js, exposed
@@ -210,6 +211,8 @@ function BacktestResults({ result }) {
           </div>
         </>
       )}
+
+      <PaperTrackRecord />
     </div>
   );
 }

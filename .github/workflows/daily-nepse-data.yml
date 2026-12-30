@@ -33,12 +33,18 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install lightweight scraper dependencies
+      - name: Set up Node.js 22 (for daily paper ledger update)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install lightweight scraper & ledger dependencies
         run: |
           python3 -m pip install --upgrade pip
           pip install requests pandas beautifulsoup4 pypdf
+          npm --prefix backend ci --omit=dev
 
-      - name: Seed from existing data-snapshot branch (preserves Brain 2 & history)
+      - name: Seed from existing data-snapshot branch (preserves Brain 2, paper ledger & history)
         run: |
           mkdir -p backend/data
           if git ls-remote --exit-code --heads origin data-snapshot >/dev/null 2>&1; then
@@ -122,13 +128,16 @@ jobs:
               except Exception as exc:
                   print(f"Warning: could not fetch BRAIN2_FEATURES_URL: {exc}")
 
-          # Never overwrite Colab Inkling-2 extractions with deterministic fallback!
+          # Never overwrite Colab/Modal Inkling-2 extractions with deterministic fallback!
           if is_inkling(local_feat):
               print(f"Preserving existing Inkling-2 features (extracted_at={local_feat.get('extracted_at')}).")
           else:
               print("No Inkling-2 features present — running deterministic extract_features.py fallback.")
               subprocess.run([sys.executable, "../ml/extract_features.py"], check=True)
           PY
+
+      - name: Update zero-lookahead live paper-trading ledger
+        run: node backend/scripts/update_paper_ledger.js
 
       - name: Publish clean snapshot to orphan data-snapshot branch
         run: |
@@ -143,7 +152,8 @@ jobs:
             nepse_news.json \
             ipo_data.json \
             nepse_filing_features.json \
-            nepse_filings_raw.json; do
+            nepse_filings_raw.json \
+            paper_ledger.json; do
             if [ -f "backend/data/$f" ]; then
               cp "backend/data/$f" "$SNAP_DIR/data/$f"
             fi

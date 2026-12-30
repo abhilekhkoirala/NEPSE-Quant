@@ -541,3 +541,202 @@ test("lastIndexLevel ignores closes after the last price date", async () => {
   assert.equal(lastIndexLevel(csv, ["2026-01-01", "2026-01-02"]), 110);
   assert.equal(lastIndexLevel("", ["2026-01-01"]), null);
 });
+
+test("buildStockPicks surfaces healthy Peer Catch-Up setups and rejects falling knives and red flags", async () => {
+  const { buildStockPicks } = await import("../src/quant/stockPicker.js");
+  const nD = 60;
+  const tickers = ["LEAD1", "LEAD2", "CATCH", "KNIFE", "FLAGGED", "UTIL1"];
+  const sectors = [0, 0, 0, 0, 0, 1];
+  const sectorNames = ["Commercial Banks", "Hydro"];
+  const makeRow = (last20Daily) => Array.from({ length: nD }, (_, d) => (d >= nD - 20 ? last20Daily : 0.0005));
+  const returns = [
+    makeRow(0.004),   // LEAD1: ~+8.3% in 20d
+    makeRow(0.0035),  // LEAD2: ~+7.3% in 20d
+    makeRow(0.0008),  // CATCH: ~+1.6% in 20d (healthy laggard)
+    makeRow(-0.006),  // KNIFE: ~-11.3% in 20d (falling knife -> must reject)
+    makeRow(0.0005),  // FLAGGED: healthy price but red_flag -> must reject
+    makeRow(-0.001),  // UTIL1: lagging sector
+  ];
+  const nS = tickers.length;
+  const corr = new Float64Array(nS * nS);
+  for (let i = 0; i < nS; i++) {
+    for (let j = 0; j < nS; j++) {
+      if (i === j) corr[i * nS + j] = 1;
+      else if (sectors[i] === sectors[j]) corr[i * nS + j] = (i === 3 || j === 3) ? 0.15 : 0.65;
+      else corr[i * nS + j] = 0.1;
+    }
+  }
+  const dates = Array.from({ length: nD + 1 }, (_, i) => new Date(Date.UTC(2026, 9, 1) + i * 86400000).toISOString().slice(0, 10));
+  const result = {
+    tickers,
+    sectors,
+    sectorNames,
+    returns,
+    nD,
+    dates,
+    corr,
+    lastPrices: [500, 480, 420, 200, 350, 300],
+    vols: [0.015, 0.016, 0.014, 0.035, 0.015, 0.02],
+    betas: [1.0, 0.95, 0.9, 1.4, 0.95, 0.8],
+    liquidMask: [true, true, true, true, true, true],
+    benchmarkSeries: new Array(nD).fill(0.0002),
+    combinedScale: 0,
+    lastRegime: "calm",
+    trendGateState: { currentState: "bear", maLen: 50, pctVsMA: -2.5 },
+    nrbMacro: { stance: "neutral" },
+    params: { topN: 4 },
+    signalData: [
+      { ticker: "LEAD1", sector: "Commercial Banks", signal: 1.2, weight: 0, fullBullWeight: 0.35, factors: { near52w: 0.9, lowVol: 0.6, sectorMom: 0.7, topo: 0.2 }, overlays: { qualityMult: 1 }, catalyst: { score: 0.45, bonusPct: 15, types: ["bonus_share"] } },
+      { ticker: "LEAD2", sector: "Commercial Banks", signal: 1.0, weight: 0, fullBullWeight: 0.30, factors: { near52w: 0.7, lowVol: 0.5, sectorMom: 0.7, topo: 0.1 }, overlays: { qualityMult: 1 }, catalyst: null },
+      { ticker: "CATCH", sector: "Commercial Banks", signal: 0.6, weight: 0, fullBullWeight: 0.20, factors: { near52w: 0.2, lowVol: 0.45, sectorMom: 0.7, topo: 0.0 }, overlays: { qualityMult: 1 }, catalyst: null },
+      { ticker: "FLAGGED", sector: "Commercial Banks", signal: 0.1, weight: 0, fullBullWeight: 0.0, factors: { near52w: 0.2, lowVol: 0.4, sectorMom: 0.7, topo: 0.0 }, overlays: { qualityMult: 1 }, catalyst: { score: -0.85, types: ["red_flag"] } },
+      { ticker: "UTIL1", sector: "Hydro", signal: -0.1, weight: 0, fullBullWeight: 0.15, factors: { near52w: -0.2, lowVol: 0.1, sectorMom: -0.3, topo: 0.0 }, overlays: { qualityMult: 1 }, catalyst: null },
+      { ticker: "KNIFE", sector: "Commercial Banks", signal: -1.1, weight: 0, fullBullWeight: 0.0, factors: { near52w: -1.5, lowVol: -1.2, sectorMom: 0.7, topo: -0.2 }, overlays: { qualityMult: 1 }, catalyst: null },
+    ],
+  };
+
+  const picks = buildStockPicks(result);
+  const catchTickers = picks.catchUp.map(p => p.ticker);
+  assert.ok(catchTickers.includes("CATCH"), `Expected healthy laggard CATCH in peer catch-up, got ${catchTickers}`);
+  assert.ok(!catchTickers.includes("KNIFE"), "Falling knife must be excluded from peer catch-up");
+  assert.ok(!catchTickers.includes("FLAGGED"), "Red-flag stock must be excluded from peer catch-up");
+  const catchEntry = picks.catchUp.find(p => p.ticker === "CATCH");
+  assert.ok(catchEntry.why.includes("LEAD1"), `Expected peer ticker LEAD1 in plain-English thesis: ${catchEntry.why}`);
+  assert.ok(picks.catalysts.some(p => p.ticker === "LEAD1"), "Positive bonus share stock must appear in catalysts");
+  assert.ok(picks.cautions.some(p => p.ticker === "FLAGGED"), "Red-flag stock must appear in cautions");
+  assert.ok(picks.cautions.some(p => p.ticker === "KNIFE"), "Sharp high-vol drop must appear in cautions");
+});
+
+test("buildStockTearsheet and _computeRiskShares return valid ERC risk shares and same-sector competitors", async () => {
+  const { buildStockTearsheet, _computeRiskShares } = await import("../src/quant/tearsheet.js");
+  const nS = 3;
+  const corr = new Float64Array([
+    1.0, 0.6, 0.1,
+    0.6, 1.0, 0.1,
+    0.1, 0.1, 1.0,
+  ]);
+  const vols = [0.02, 0.02, 0.015];
+  const rawWeights = [0.35, 0.35, 0.30];
+  const shares = _computeRiskShares(rawWeights, corr, vols, nS);
+  const totalShare = Object.values(shares).reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(totalShare - 100) <= 0.3, `ERC risk shares must sum to ~100%, got ${totalShare}`);
+
+  const nD = 30;
+  const dates = Array.from({ length: nD + 1 }, (_, i) => new Date(Date.UTC(2026, 10, 1) + i * 86400000).toISOString().slice(0, 10));
+  const result = {
+    tickers: ["AAA", "BBB", "CCC"],
+    sectors: [0, 0, 1],
+    sectorNames: ["Banks", "Hydro"],
+    returns: [new Array(nD).fill(0.002), new Array(nD).fill(0.004), new Array(nD).fill(0.001)],
+    nD,
+    dates,
+    corr,
+    lastPrices: [400, 500, 300],
+    vols,
+    betas: [1.0, 1.1, 0.8],
+    liquidMask: [true, true, true],
+    liquidityPct: [80, 90, 60],
+    rawWeights,
+    benchmarkSeries: new Array(nD).fill(0.001),
+    combinedScale: 1,
+    lastRegime: "calm",
+    trendGateState: { currentState: "bull", maLen: 50, pctVsMA: 3.1 },
+    nrbMacro: { stance: "accommodative" },
+    params: { topN: 3 },
+    prevSignals: { AAA: 0.7 },
+    signalData: [
+      { ticker: "AAA", sector: "Banks", signal: 0.9, weight: 0.35, fullBullWeight: 0.35, factors: { near52w: 0.4, lowVol: 0.5, sectorMom: 0.3, topo: 0.1 }, overlays: { news: 0, fundamentals: 0.1, catalyst: 0, qualityMult: 1 } },
+      { ticker: "BBB", sector: "Banks", signal: 0.8, weight: 0.35, fullBullWeight: 0.35, factors: { near52w: 0.6, lowVol: 0.3, sectorMom: 0.3, topo: 0.0 }, overlays: { news: 0, fundamentals: 0, catalyst: 0, qualityMult: 1 } },
+      { ticker: "CCC", sector: "Hydro", signal: 0.5, weight: 0.30, fullBullWeight: 0.30, factors: { near52w: 0.1, lowVol: 0.6, sectorMom: -0.1, topo: 0.2 }, overlays: { news: 0, fundamentals: 0, catalyst: 0, qualityMult: 1 } },
+    ],
+  };
+
+  const ts = buildStockTearsheet("aaa", result, { announcementsExtracted: [] }, []);
+  assert.equal(ts.ticker, "AAA");
+  assert.equal(ts.competitors.length, 1);
+  assert.equal(ts.competitors[0].ticker, "BBB", "Competitors must only include same-sector peers excluding self");
+  assert.equal(ts.priceHistory.length, nD);
+  assert.equal(buildStockTearsheet("UNKNOWN", result), null);
+});
+
+test("paperLedger initializes Day 0, skips duplicate dates, steps with fees/CGT/circuit-lock, and computes Spearman IC", async () => {
+  const { computeSpearmanIC, stepPaperPortfolio, updatePaperLedger } = await import("../src/quant/paperLedger.js");
+  const { shouldAcceptRemotePaperLedger } = await import("../src/services/dataService.js");
+
+  const scores = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`S${i}`, i + 1]));
+  const sameOrder = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`S${i}`, (i + 1) * 0.01]));
+  const revOrder = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`S${i}`, -(i + 1) * 0.01]));
+  assert.equal(computeSpearmanIC(scores, sameOrder), 1);
+  assert.equal(computeSpearmanIC(scores, revOrder), -1);
+
+  // Lower-circuit lock on -15% day prevents forced sale of LOCKED stock
+  const prevState = {
+    equity: 1.0, peak: 1.0, maxDD: 0, txDrag: 0, cgtDrag: 0, circuitLocks: 0,
+    positions: {
+      LOCKED: { weight: 0.5, wacc: 100, entryDate: "2026-10-01" },
+      GAIN: { weight: 0.5, wacc: 100, entryDate: "2026-10-01" },
+    },
+  };
+  const stepped = stepPaperPortfolio(
+    prevState,
+    { NEWCO: 1.0 },
+    { LOCKED: -0.15, GAIN: 0.10, NEWCO: 0.0 },
+    { LOCKED: 85, GAIN: 110, NEWCO: 200 },
+    "2026-12-30"
+  );
+  assert.equal(stepped.state.circuitLocks, 1, "Lower-circuit -15% sell must be locked");
+  assert.ok(stepped.state.positions.LOCKED && stepped.state.positions.LOCKED.weight > 0.3, "LOCKED must remain held");
+  assert.ok(stepped.state.cgtDrag > 0, "Profitable exit of GAIN must incur CGT drag");
+  assert.ok(stepped.state.txDrag > 0, "Rebalance must incur NEPSE transaction cost drag");
+
+  // Full updatePaperLedger Day 0 -> idempotent repeat -> Day 1 step
+  const nD = 25;
+  const makeResult = (lastDate, lastRet) => ({
+    tickers: ["A", "B", "C", "D", "E", "F", "G", "H"],
+    sectors: [0, 0, 0, 0, 1, 1, 1, 1],
+    sectorNames: ["Banks", "Hydro"],
+    returns: Array.from({ length: 8 }, (_, idx) => {
+      const row = new Array(nD).fill(0.001);
+      row[nD - 1] = lastRet + idx * 0.001;
+      return row;
+    }),
+    nD,
+    dates: [...Array.from({ length: nD }, (_, i) => `2026-11-${String(i + 1).padStart(2, "0")}`), lastDate],
+    corr: new Float64Array(64).fill(0.4),
+    lastPrices: [100, 110, 120, 130, 140, 150, 160, 170],
+    vols: new Array(8).fill(0.015),
+    betas: new Array(8).fill(1.0),
+    liquidMask: new Array(8).fill(true),
+    benchmarkSeries: new Array(nD).fill(0.001),
+    combinedScale: 1.0,
+    lastRegime: "calm",
+    trendGateState: { currentState: "bull", maLen: 50, pctVsMA: 2.0 },
+    nrbMacro: { stance: "neutral" },
+    params: { topN: 4 },
+    signalData: ["A", "B", "C", "D", "E", "F", "G", "H"].map((t, i) => ({
+      ticker: t, sector: i < 4 ? "Banks" : "Hydro", signal: 1 - i * 0.2,
+      weight: i < 4 ? 0.25 : 0, fullBullWeight: i < 4 ? 0.25 : 0,
+      factors: { near52w: 1 - i * 0.2, lowVol: 0.5, sectorMom: 0.2, topo: 0.1 },
+      overlays: { qualityMult: 1 },
+    })),
+  });
+
+  const day0 = updatePaperLedger(null, makeResult("2026-12-29", 0.002));
+  assert.equal(day0.updated, true);
+  assert.equal(day0.ledger.sessions, 0);
+
+  const dup = updatePaperLedger(day0.ledger, makeResult("2026-12-29", 0.002));
+  assert.equal(dup.updated, false);
+  assert.equal(dup.reason, "already_recorded");
+
+  const day1 = updatePaperLedger(day0.ledger, makeResult("2026-12-30", 0.01));
+  assert.equal(day1.updated, true);
+  assert.equal(day1.ledger.sessions, 1);
+  assert.equal(day1.ledger.entries.length, 2);
+
+  // Sync guard protects newer local ledger from stale remote overwrite
+  assert.equal(shouldAcceptRemotePaperLedger(day1.ledger, day0.ledger), false);
+  assert.equal(shouldAcceptRemotePaperLedger(day0.ledger, day1.ledger), true);
+  assert.equal(shouldAcceptRemotePaperLedger(day0.ledger, { bad: true }), false);
+});
+

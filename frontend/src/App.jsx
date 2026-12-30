@@ -12,6 +12,7 @@ import { Regime } from "./features/regime/Regime.jsx";
 import { PortfolioPage } from "./features/portfolio/PortfolioPage.jsx";
 import { IPOTab } from "./features/ipo/IPOTab.jsx";
 import { AIAnalysis } from "./features/ai/AIAnalysis.jsx";
+import { StockTearsheet } from "./features/stock/StockTearsheet.jsx";
 import stocksApi from "./lib/api/stocks.js";
 import signalsApi from "./lib/api/signals.js";
 import regimeApi from "./lib/api/regime.js";
@@ -29,6 +30,11 @@ const TABS = [
   { id: "ipo", navLabel: "IPO" },
   { id: "analyst", navLabel: "Analyst" },
 ];
+
+function parseStockPath(pathname) {
+  const m = String(pathname || "").match(/^\/stock\/([A-Za-z0-9._-]+)\/?$/i);
+  return m ? decodeURIComponent(m[1]).toUpperCase() : null;
+}
 
 function formatComputedAt(iso) {
   if (!iso) return null;
@@ -90,8 +96,9 @@ export default function App() {
   const [status, setStatus] = useState({ phase: "Connecting", pct: 10 });
   const [result, setResult] = useState(null);
   const [fatalError, setFatalError] = useState(null);
-  const [tab, setTab] = useState("today")
-  const [portfolioSub, setPortfolioSub] = useState(null);;
+  const [tab, setTab] = useState("today");
+  const [activeStock, setActiveStock] = useState(() => parseStockPath(window.location.pathname));
+  const [portfolioSub, setPortfolioSub] = useState(null);
   const [tabRevealed, setTabRevealed] = useState(false);
   const [params, setParams] = useState(DEFAULT_PARAMS);
   const [running, setRunning] = useState(false);
@@ -101,14 +108,43 @@ export default function App() {
   const [portfolioVersion, setPortfolioVersion] = useState(0);
 
   useEffect(() => {
+    const onPopState = () => setActiveStock(parseStockPath(window.location.pathname));
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
     setTabRevealed(false);
     const id = requestAnimationFrame(() => requestAnimationFrame(() => setTabRevealed(true)));
     return () => cancelAnimationFrame(id);
-  }, [tab]);
+  }, [tab, activeStock]);
 
   useEffect(() => { if (result) saveLastVisit(result); }, [result]);
 
+  const openStock = useCallback((ticker) => {
+    const t = String(ticker || "").trim().toUpperCase();
+    if (!t) return;
+    setActiveStock(t);
+    const nextUrl = `/stock/${encodeURIComponent(t)}`;
+    if (window.location.pathname !== nextUrl) {
+      window.history.pushState({ stock: t }, "", nextUrl);
+    }
+    window.scrollTo(0, 0);
+  }, []);
+
+  const closeStock = useCallback(() => {
+    setActiveStock(null);
+    if (window.location.pathname.startsWith("/stock/")) {
+      window.history.pushState({}, "", "/");
+    }
+    window.scrollTo(0, 0);
+  }, []);
+
   const goTo = useCallback((id, sub = null) => {
+    setActiveStock(null);
+    if (window.location.pathname.startsWith("/stock/")) {
+      window.history.pushState({}, "", "/");
+    }
     setPortfolioSub(sub);
     setTab(id);
     window.scrollTo(0, 0);
@@ -208,7 +244,7 @@ export default function App() {
 
   const last = result.regimeSeries[result.regimeSeries.length - 1] || {};
   const regimeName = (REGIME_LABELS[result.lastRegime] || "unclear").toLowerCase();
-  const header = {
+  const header = activeStock ? null : {
     signals: ["Signals", `${result.signalData.length} stocks, ranked by the model. Select one to see what drives its score.`],
     regime: [`The market is ${["stress", "crisis"].includes(regimeName) ? "in " : ""}${regimeName}.`, regimeDescriptor(last.regime, last.avgCorr, last.realisedVol)],
     portfolio: ["Portfolio", portfolioCount > 0 ? `${portfolioCount} holdings imported.` : "Import your holdings to see what the model would change."],
@@ -219,9 +255,11 @@ export default function App() {
 
   return (<div className="app-shell" style={{ minHeight: "100vh", background: K.bg, fontFamily: K.fontUI, color: K.text }}>
     <header className="topbar">
-      <span className="topbar-brand">NEPSEQuant</span>
+      <button type="button" className="topbar-brand" onClick={() => goTo("today")} style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: 0 }}>
+        NEPSEQuant
+      </button>
       <nav className="topbar-nav" aria-label="Main">
-        {TABS.map(t => <NavItem key={t.id} label={t.navLabel} active={t.id === tab} onClick={() => goTo(t.id)} />)}
+        {TABS.map(t => <NavItem key={t.id} label={t.navLabel} active={!activeStock && t.id === tab} onClick={() => goTo(t.id)} />)}
       </nav>
       {result.asOfDate && <span className="topbar-status">Prices from {shortDate(result.asOfDate)}</span>}
     </header>
@@ -236,14 +274,20 @@ export default function App() {
 
       {header && <PageHeader title={header[0]} subtitle={header[1]} />}
 
-      <div key={tab} className={`reveal${tabRevealed ? " in-view" : ""}`}>
-        {tab === "today" && <Today result={result} portfolioCount={portfolioCount} refreshKey={portfolioVersion} goTo={goTo} />}
-        {tab === "backtest" && <BacktestPage result={result} params={params} setParams={setParams} onRun={runPipeline} running={running} />}
-        {tab === "signals" && <Signals result={result} newsData={newsData} />}
-        {tab === "regime" && <Regime result={result} newsData={newsData} />}
-        {tab === "portfolio" && <PortfolioPage initialSub={portfolioSub} result={result} userPortfolioCount={portfolioCount} refreshKey={portfolioVersion} onUploaded={handlePortfolioUploaded} />}
-        {tab === "ipo" && <IPOTab result={result} />}
-        {tab === "analyst" && <AIAnalysis result={result} newsData={newsData} />}
+      <div key={activeStock || tab} className={`reveal${tabRevealed ? " in-view" : ""}`}>
+        {activeStock ? (
+          <StockTearsheet ticker={activeStock} onBack={closeStock} onSelectTicker={openStock} />
+        ) : (
+          <>
+            {tab === "today" && <Today result={result} portfolioCount={portfolioCount} refreshKey={portfolioVersion} goTo={goTo} onSelectTicker={openStock} />}
+            {tab === "backtest" && <BacktestPage result={result} params={params} setParams={setParams} onRun={runPipeline} running={running} />}
+            {tab === "signals" && <Signals result={result} newsData={newsData} onSelectTicker={openStock} />}
+            {tab === "regime" && <Regime result={result} newsData={newsData} onSelectTicker={openStock} />}
+            {tab === "portfolio" && <PortfolioPage initialSub={portfolioSub} result={result} userPortfolioCount={portfolioCount} refreshKey={portfolioVersion} onUploaded={handlePortfolioUploaded} />}
+            {tab === "ipo" && <IPOTab result={result} />}
+            {tab === "analyst" && <AIAnalysis result={result} newsData={newsData} />}
+          </>
+        )}
       </div>
     </main>
   </div>);
