@@ -1,8 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
-import { K, SP, RADIUS, REGIME_LABELS, regimeDescriptor } from "./components/common/theme.js";
+import { K, SP, RADIUS } from "./components/common/theme.js";
 import { NavItem } from "./components/navigation/NavItem.jsx";
 import { Loading } from "./components/layout/Loading.jsx";
-import { PageHeader } from "./components/layout/PageHeader.jsx";
 import { Today } from "./features/today/Today.jsx";
 import { BacktestPage } from "./features/backtests/BacktestPage.jsx";
 import { shortDate } from "./lib/format.js";
@@ -133,18 +132,20 @@ export default function App() {
   }, []);
 
   const closeStock = useCallback(() => {
-    setActiveStock(null);
-    if (window.location.pathname.startsWith("/stock/")) {
-      window.history.pushState({}, "", "/");
+    // Opened from inside the app: step back, so the browser's Back button does
+    // not return here. Opened from a link: there is nothing to step back to.
+    if (window.history.state?.stock) {
+      window.history.back();
+      return;
     }
+    setActiveStock(null);
+    if (parseStockPath(window.location.pathname)) window.history.replaceState({}, "", "/");
     window.scrollTo(0, 0);
   }, []);
 
   const goTo = useCallback((id, sub = null) => {
     setActiveStock(null);
-    if (window.location.pathname.startsWith("/stock/")) {
-      window.history.pushState({}, "", "/");
-    }
+    if (parseStockPath(window.location.pathname)) window.history.pushState({}, "", "/");
     setPortfolioSub(sub);
     setTab(id);
     window.scrollTo(0, 0);
@@ -221,6 +222,11 @@ export default function App() {
     boot();
   }, []);
 
+  // New filings change the signals, the picks and the policy limit.
+  const handleFilingsRefreshed = useCallback(async () => {
+    setResult(await fetchComposedResult());
+  }, []);
+
   const handlePortfolioUploaded = useCallback(async () => {
     setPortfolioVersion(v => v + 1);
     const holdings = await portfolioApi.getHoldings().catch(() => null);
@@ -242,17 +248,6 @@ export default function App() {
 
   if (!result) return <Loading phase={status.phase} pct={status.pct} tabs={TABS} />;
 
-  const last = result.regimeSeries[result.regimeSeries.length - 1] || {};
-  const regimeName = (REGIME_LABELS[result.lastRegime] || "unclear").toLowerCase();
-  const header = activeStock ? null : {
-    signals: ["Signals", `${result.signalData.length} stocks, ranked by the model. Select one to see what drives its score.`],
-    regime: [`The market is ${["stress", "crisis"].includes(regimeName) ? "in " : ""}${regimeName}.`, regimeDescriptor(last.regime, last.avgCorr, last.realisedVol)],
-    portfolio: ["Portfolio", portfolioCount > 0 ? `${portfolioCount} holdings imported.` : "Import your holdings to see what the model would change."],
-    backtest: ["Backtest", `How the model would have done on past NEPSE prices. Last run ${formatComputedAt(result.computedAt) || "unknown"}.`],
-    ipo: ["IPO", "Open and upcoming issues, scored by the model."],
-    analyst: ["Analyst", "Ask questions about your model, the market and recent news."],
-  }[tab];
-
   return (<div className="app-shell" style={{ minHeight: "100vh", background: K.bg, fontFamily: K.fontUI, color: K.text }}>
     <header className="topbar">
       <button type="button" className="topbar-brand" onClick={() => goTo("today")} style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: 0 }}>
@@ -272,17 +267,15 @@ export default function App() {
         </div>
       )}
 
-      {header && <PageHeader title={header[0]} subtitle={header[1]} />}
-
       <div key={activeStock || tab} className={`reveal${tabRevealed ? " in-view" : ""}`}>
         {activeStock ? (
           <StockTearsheet ticker={activeStock} onBack={closeStock} onSelectTicker={openStock} />
         ) : (
           <>
             {tab === "today" && <Today result={result} portfolioCount={portfolioCount} refreshKey={portfolioVersion} goTo={goTo} onSelectTicker={openStock} />}
-            {tab === "backtest" && <BacktestPage result={result} params={params} setParams={setParams} onRun={runPipeline} running={running} />}
+            {tab === "backtest" && <BacktestPage result={result} params={params} setParams={setParams} onRun={runPipeline} running={running} lastRun={formatComputedAt(result.computedAt)} />}
             {tab === "signals" && <Signals result={result} newsData={newsData} onSelectTicker={openStock} />}
-            {tab === "regime" && <Regime result={result} newsData={newsData} onSelectTicker={openStock} />}
+            {tab === "regime" && <Regime result={result} newsData={newsData} onSelectTicker={openStock} onFilingsRefreshed={handleFilingsRefreshed} />}
             {tab === "portfolio" && <PortfolioPage initialSub={portfolioSub} result={result} userPortfolioCount={portfolioCount} refreshKey={portfolioVersion} onUploaded={handlePortfolioUploaded} />}
             {tab === "ipo" && <IPOTab result={result} />}
             {tab === "analyst" && <AIAnalysis result={result} newsData={newsData} />}

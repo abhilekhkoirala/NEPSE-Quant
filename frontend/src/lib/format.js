@@ -13,8 +13,13 @@ function monthYear(iso) {
   return isNaN(d) ? "" : d.toLocaleDateString("en-US", { month: "short", year: "2-digit", timeZone: "UTC" });
 }
 
+function monthOfYear(iso) {
+  const d = new Date(`${String(iso).slice(0, 10)}T00:00:00Z`);
+  return isNaN(d) ? "" : d.toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
+}
+
 function safeUrl(u) {
   return typeof u === "string" && /^https?:\/\//i.test(u.trim()) ? u.trim() : null;
 }
 
-export { shortDate, monthYear, safeUrl };
+export { shortDate, monthYear, monthOfYear, safeUrl };

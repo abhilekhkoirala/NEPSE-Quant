@@ -1,43 +1,13 @@
-import { useState, useEffect } from "react";
-import { K, SP } from "../../components/common/theme.js";
-import { SL } from "../../components/layout/Panel.jsx";
 import { Slider } from "../../components/forms/Slider.jsx";
 
 const pct0 = (v) => `${(v * 100).toFixed(0)}%`;
 const pct1 = (v) => `${(v * 100).toFixed(1)}%`;
 const pct2 = (v) => `${(v * 100).toFixed(2)}%`;
 
-function Params({ params, setParams, onRun, running }) {
-  const [local, setLocal] = useState({ ...params });
-  const [preset, setPreset] = useState(null);
-  const [open, setOpen] = useState(false); // phones only; always open on wider screens
-  useEffect(() => { setLocal({ ...params }); }, [params]);
-  const up = (k, v) => { setLocal(p => ({ ...p, [k]: v })); setPreset(null); };
-
-  const applyPreset = (key) => {
-    const p = key === "growth"
-      ? { ...local, topN: 18, trendMA: 0, bearFloor: 0.0, emb: 60, crisisScale: 0.65, stressScale: 1.0, ddFloor: 0.35, stopLoss: 0.30, momBlend: 0.60, maxPos: 0.15, targetVol: 0.35 }
-      : key === "balanced"
-        ? { ...local, topN: 18, trendMA: 50, bearFloor: 0.0, emb: 60, crisisScale: 0.45, stressScale: 0.95, ddFloor: 0.25, stopLoss: 0.28, momBlend: 0.55, maxPos: 0.15, targetVol: 0.30 }
-        : { ...local, topN: 24, trendMA: 50, bearFloor: 0.0, emb: 60, crisisScale: 0.25, stressScale: 0.85, ddFloor: 0.18, stopLoss: 0.22, momBlend: 0.40, maxPos: 0.12, targetVol: 0.22 };
-    setLocal(p);
-    setPreset(key);
-  };
-
+function Params({ local, setLocal, onRun, running }) {
+  const up = (k, v) => setLocal(p => ({ ...p, [k]: v }));
   return (<div>
-    <SL>Settings</SL>
-    <div style={{ display: "flex", marginBottom: SP.md }}>
-      {[["preserve", "Preserve"], ["balanced", "Balanced"], ["growth", "Growth"]].map(([key, label], i) => (
-        <button key={key} onClick={() => applyPreset(key)} aria-pressed={preset === key}
-          className={`btn-segment${preset === key ? " active" : ""}`}
-          style={{ flex: 1, borderRadius: i === 0 ? "6px 0 0 6px" : i === 2 ? "0 6px 6px 0" : 0, marginLeft: i > 0 ? -1 : 0 }}
-        >{label}</button>
-      ))}
-    </div>
-    <button onClick={() => onRun({ ...local })} disabled={running} className={`btn btn-lg ${running ? "btn-ghost" : "btn-primary"}`} style={{ width: "100%", justifyContent: "center", marginBottom: SP.lg }}>{running ? "Running…" : "Run backtest"}</button>
-    <button className="link phone-only" aria-expanded={open} onClick={() => setOpen(o => !o)}>{open ? "Hide the settings" : "Change the settings"}</button>
-
-    <div className={`param-sliders${open ? " open" : ""}`}>
+    <div className="columns" style={{ "--cols": 4, columnGap: 40 }}>
     <div>
       <Slider label="Top N holdings" hint="Concentrated global equity count (2× rank-buffer hysteresis)." min={8} max={40} step={1} value={local.topN ?? 18} onChange={v => up("topN", v)} format={(v) => `${v} stocks`} />
       <Slider label="Trend gate MA" hint="NEPSE Index SMA dual-momentum filter (0d = off)." min={0} max={200} step={10} value={local.trendMA ?? 100} onChange={v => up("trendMA", v)} format={(v) => v === 0 ? "Off" : `${v}d`} />
@@ -52,8 +22,6 @@ function Params({ params, setParams, onRun, running }) {
       <Slider label="Transaction cost" min={0.001} max={0.015} step={0.0005} value={local.txCost} onChange={v => up("txCost", v)} format={pct2} />
     </div>
 
-    <div style={{ borderTop: `1px solid ${K.border}`, marginTop: SP.sm, paddingTop: SP.lg }}>
-      <div style={{ fontSize: 14, fontWeight: 600, marginBottom: SP.md }}>Risk controls</div>
       <div>
         <Slider label="Crisis exposure" hint="Exposure kept during crisis. Higher = more aggressive." min={0.10} max={1.0} step={0.05} value={local.crisisScale} onChange={v => up("crisisScale", v)} format={pct0} />
         <Slider label="Stress exposure" hint="Exposure kept during stress. 100% = no reduction." min={0.50} max={1.20} step={0.05} value={local.stressScale} onChange={v => up("stressScale", v)} format={pct0} />
@@ -65,7 +33,7 @@ function Params({ params, setParams, onRun, running }) {
         <Slider label="Target volatility" hint="Downside volatility target for position sizing." min={0.10} max={0.35} step={0.01} value={local.targetVol} onChange={v => up("targetVol", v)} format={pct0} />
       </div>
     </div>
-    </div>
+    <button onClick={onRun} disabled={running} className={`btn btn-lg ${running ? "btn-ghost" : "btn-primary"}`} style={{ marginTop: 20 }}>{running ? "Running…" : "Run backtest"}</button>
   </div>);
 }
 

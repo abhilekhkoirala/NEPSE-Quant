@@ -1,6 +1,10 @@
 import { useState, useRef } from "react";
 import { K, SP, RADIUS } from "../../components/common/theme.js";
-import { Panel, SL } from "../../components/layout/Panel.jsx";
+import { SL } from "../../components/layout/Panel.jsx";
+import { PageHeader } from "../../components/layout/PageHeader.jsx";
+import { More } from "../../components/common/More.jsx";
+import { Waves } from "../../components/charts/Waves.jsx";
+import { shortDate } from "../../lib/format.js";
 import { EmptyState } from "../../components/common/EmptyState.jsx";
 import aiApi from "../../lib/api/ai.js";
 
@@ -19,10 +23,32 @@ function safeHref(url) {
   return /^https?:\/\//i.test(trimmed) ? trimmed : null;
 }
 
+const IDEAS = [
+  "What should I watch this week?",
+  "Which strong stocks have bad news?",
+  "Summarise the bank news",
+  "Is there policy news that affects NEPSE?",
+];
+
+// Price lookups and listing pages turn up in the feed as news. Keep them out of
+// the three stories at the top; the full list still has them.
+const LISTING = /dividend history|share price|^nepse today|top companies|highest dividend|market capitalization/i;
+// Some feeds end the title with the name of the site.
+const plainTitle = n => (n.source && n.title.endsWith(` - ${n.source}`) ? n.title.slice(0, -(n.source.length + 3)) : n.title);
+function topStories(items) {
+  const seen = new Set();
+  return items.filter(n => {
+    if (!n.title || LISTING.test(n.title) || seen.has(n.source)) return false;
+    seen.add(n.source);
+    return true;
+  }).slice(0, 3);
+}
+
 function AIAnalysis({ result, newsData = [] }) {
   const [loading, setLoading] = useState(false), [error, setError] = useState(null), [query, setQuery] = useState(""), [history, setHistory] = useState([]);
   const bottomRef = useRef(null);
   const recentNews = newsData.slice(0, 50);
+  const top = topStories(recentNews);
 
   async function ask(q) {
     if (!q.trim() || loading) return;
@@ -42,32 +68,21 @@ function AIAnalysis({ result, newsData = [] }) {
   }
 
   const sentColor = { positive: K.positive, negative: K.negative, neutral: K.textMuted };
-  const regimeLabel = { calm: "Calm", stress: "Stress", crisis: "Crisis", fragmented: "Fragmented" }[result.lastRegime] || "—";
 
   return (
-    <div className="grid-responsive" style={{ display: "grid", gridTemplateColumns: "1fr 340px", gap: SP.lg }}>
-      <Panel style={{ display: "flex", flexDirection: "column", minHeight: 520, minWidth: 0 }}>
-        <SL right="Gemini">Ask about the market</SL>
-        <div style={{ fontSize: 13, color: K.textMuted, marginBottom: SP.md, paddingBottom: SP.md, borderBottom: `1px solid ${K.border}` }}>
-          Ensemble · {result.signalData.length} stocks · Regime <span style={{ color: K.textSecondary }}>{regimeLabel}</span> · {newsData.length > 0 ? `${newsData.length} news items loaded` : "price data only"}
+    <div>
+      <PageHeader title="Ask about the market." />
+      <form className="ask" onSubmit={e => { e.preventDefault(); ask(query); }}>
+        <input value={query} onChange={e => setQuery(e.target.value)} aria-label="Your question" placeholder={`Why is ${result.signalData[0]?.ticker ?? "NABIL"} ranked first?`} />
+        <button type="submit" disabled={loading || !query.trim()} className="btn btn-primary btn-lg">Ask</button>
+      </form>
+      {history.length === 0 && !loading && !error && (
+        <div className="ask-ideas">
+          {IDEAS.map(s => <button key={s} type="button" className="link" onClick={() => ask(s)}>{s}</button>)}
         </div>
-        <div style={{ flex: 1, overflowY: "auto", marginBottom: SP.md, maxHeight: 420 }}>
-          {history.length === 0 && (
-            <div style={{ padding: "20px 0" }}>
-              <div style={{ color: K.textMuted, marginBottom: SP.sm, fontSize: 13 }}>Try one of these</div>
-              {[
-                "Which stocks in my universe have the strongest positive news sentiment right now?",
-                "Are there any tickers with bearish news that contradict the quant signals?",
-                "Given current regime and news flow, what sector risks should I watch?",
-                "Summarise recent news for the banking sector.",
-                "Should I be worried about any regulatory or policy news affecting NEPSE?",
-              ].map(s => (
-                <button key={s} onClick={() => ask(s)} className="table-row" style={{ display: "block", width: "100%", textAlign: "left", fontFamily: K.fontUI, padding: `${SP.sm}px ${SP.md}px`, marginBottom: SP.xs, background: K.surfaceElevated, borderRadius: RADIUS.sm, cursor: "pointer", fontSize: 13, border: `1px solid ${K.border}`, color: K.textSecondary, lineHeight: 1.5 }}>
-                  {s}
-                </button>
-              ))}
-            </div>
-          )}
+      )}
+      {(history.length > 0 || loading || error) && (
+        <div style={{ maxWidth: 820, paddingTop: 32 }} aria-live="polite">
           {history.map((m, i) => (
             <div key={i} style={{ marginBottom: SP.md, padding: `${SP.sm}px ${SP.md}px`, background: m.role === "user" ? K.surfaceElevated : "transparent", borderLeft: `2px solid ${m.role === "user" ? K.accent : K.textMuted}`, borderRadius: RADIUS.sm }}>
               <div style={{ fontSize: 13, color: m.role === "user" ? K.accent : K.textMuted, marginBottom: 5 }}>{m.role === "user" ? "You" : "Research note"}</div>
@@ -78,23 +93,34 @@ function AIAnalysis({ result, newsData = [] }) {
           {error && <div style={{ fontSize: 13, color: K.negative }}>{error}</div>}
           <div ref={bottomRef} />
         </div>
-        <div style={{ display: "flex", gap: SP.sm }}>
-          <input className="input" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => e.key === "Enter" && ask(query)} aria-label="Your question" placeholder="Ask about risks, news impact, sector moves…" style={{ flex: 1, fontSize: 14 }} />
-          <button onClick={() => ask(query)} disabled={loading || !query.trim()} className="btn btn-primary">Ask</button>
-        </div>
-      </Panel>
+      )}
+      {history.length === 0 && <Waves />}
 
-      <Panel style={{ display: "flex", flexDirection: "column", minHeight: 520, minWidth: 0 }}>
-        <SL right={`${recentNews.length} items`}>NEPSE news</SL>
+      {top.length > 0 && (<>
+        <hr className="divider" />
+        <SL>In the news</SL>
+        <div className="three-up">
+          {top.map((n, i) => {
+            const href = safeHref(n.url);
+            return (
+              <div className="change" key={i}>
+                <p style={{ fontSize: 17, color: K.text }}>{href ? <a href={href} target="_blank" rel="noopener noreferrer" className="link" style={{ color: K.text }}>{plainTitle(n)}</a> : plainTitle(n)}</p>
+                <span style={{ fontSize: 14 }}>{n.source}{n.date ? `, ${shortDate(n.date)}` : ""}</span>
+              </div>
+            );
+          })}
+        </div>
+      </>)}
+      <More title={`All ${recentNews.length} news items`}>
         {recentNews.length === 0 ? (
-          <div style={{ flex: 1, display: "flex", alignItems: "center" }}>
+          <div>
             <EmptyState
               title="No news loaded"
               description={<>Run <code style={{ fontFamily: K.fontMono, fontSize: 13, background: K.surfaceElevated, border: `1px solid ${K.border}`, borderRadius: RADIUS.sm, padding: "1px 6px", color: K.text }}>scrape_nepse.py</code> to populate <code style={{ fontFamily: K.fontMono, fontSize: 13, background: K.surfaceElevated, border: `1px solid ${K.border}`, borderRadius: RADIUS.sm, padding: "1px 6px", color: K.text }}>nepse_news.json</code>, then expose it via <code style={{ fontFamily: K.fontMono, fontSize: 13, background: K.surfaceElevated, border: `1px solid ${K.border}`, borderRadius: RADIUS.sm, padding: "1px 6px", color: K.text }}>/api/news</code></>}
             />
           </div>
         ) : (
-          <div style={{ flex: 1, overflowY: "auto", maxHeight: 480 }}>
+          <div>
             {(() => {
               const pos = recentNews.filter(n => n.sentiment_hint === "positive").length;
               const neg = recentNews.filter(n => n.sentiment_hint === "negative").length;
@@ -147,7 +173,7 @@ function AIAnalysis({ result, newsData = [] }) {
             })}
           </div>
         )}
-      </Panel>
+      </More>
     </div>
   );
 }

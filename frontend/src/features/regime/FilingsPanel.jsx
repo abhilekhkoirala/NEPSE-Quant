@@ -22,7 +22,7 @@ const FILTERS = [
   { id: "reports", label: "Reports & AGM", match: t => t === "financial_report" || t === "agm" },
 ];
 
-function FilingsPanel({ onSelectTicker }) {
+function FilingsPanel({ onSelectTicker, onRefreshed }) {
   const [data, setData] = useState(null);
   const [filter, setFilter] = useState("all");
   const [refreshing, setRefreshing] = useState(false);
@@ -42,6 +42,7 @@ function FilingsPanel({ onSelectTicker }) {
     try {
       await filingsApi.refresh();
       load();
+      await onRefreshed?.();
     } catch (e) {
       setErr(e.message);
     } finally {
@@ -71,7 +72,7 @@ function FilingsPanel({ onSelectTicker }) {
             Read by <span style={{ color: K.textSecondary }}>{modeBadge}</span>
             {extractedLabel ? ` · ${extractedLabel}` : ""}
           </span>
-          <button onClick={onRefresh} disabled={refreshing} className="btn btn-ghost" style={{ padding: "4px 10px", fontSize: 13 }}>
+          <button onClick={onRefresh} disabled={refreshing} className="btn btn-ghost" style={{ padding: "4px 10px", fontSize: 13, whiteSpace: "nowrap" }}>
             {refreshing ? "Extracting…" : "Refresh filings"}
           </button>
         </div>

@@ -188,7 +188,11 @@ function buildStockTearsheet(rawTicker, result, filingFeatures = null, newsItems
     overlays: sig.overlays || null,
     fundamentals: sig.fundamentals || null,
     catalyst: sig.catalyst || null,
-    competitors: peerInfo.closestPeers || [],
+    // `path` is each peer's price shape over the same window, for the chart.
+    competitors: (peerInfo.closestPeers || []).map(p => ({
+      ...p,
+      path: _reconstructPriceHistory(result.returns[result.tickers.indexOf(p.ticker)], 100, result.dates, 252).map(h => h.price),
+    })),
     leadingPeers: peerInfo.leadingPeers || [],
     diversifiers: diversifiers.slice(0, 5),
     priceHistory,

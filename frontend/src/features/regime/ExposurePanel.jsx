@@ -1,4 +1,3 @@
-import { K, ROW } from "../../components/common/theme.js";
 import { SL } from "../../components/layout/Panel.jsx";
 
 // The four limits the pipeline multiplies together (scaleParts, computed in
@@ -18,7 +17,7 @@ function ExposurePanel({ result }) {
     <div>
       <SL>Why the limit on shares is {pct(result.combinedScale ?? 0)}</SL>
       {rows.map(([label, v]) => (
-        <div key={label} style={{ ...ROW, gap: 16 }}><span style={{ color: K.textSecondary }}>{label}</span><span style={{ fontFamily: K.fontMono }}>{pct(v)}</span></div>
+        <div key={label} className="row"><span>{label}</span><span className="bar"><span style={{ width: `${Math.min(100, v * 100)}%` }} /></span><span className="mono">{pct(v)}</span></div>
       ))}
       <p className="note">The model multiplies these four limits. Any one at 0% keeps it in cash.</p>
     </div>

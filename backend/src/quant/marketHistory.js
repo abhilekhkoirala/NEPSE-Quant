@@ -7,6 +7,26 @@
 // without it the series is rebased to 100 at the start of the window.
 import { buildRegimeMap } from "./regime.js";
 
+// Equal-weight path of each sector over the same window as the index, starting
+// at 1. Drawn as the faint ridges behind the index line; only the shape is used.
+function buildSectorPaths({ returns, sectors, sectorNames }, days = 252) {
+  const nD = returns?.[0]?.length || 0;
+  if (nD < 2 || !sectorNames?.length) return [];
+  const from = Math.max(0, nD - days);
+  return sectorNames.map((name, s) => {
+    const rows = returns.filter((_, i) => sectors[i] === s);
+    let sum = 0;
+    const path = [];
+    for (let t = from; t < nD; t++) {
+      let acc = 0, n = 0;
+      for (const row of rows) if (Number.isFinite(row[t])) { acc += row[t]; n++; }
+      if (n) sum += acc / n;
+      path.push(+Math.exp(sum).toFixed(4));
+    }
+    return { name, count: rows.length, path };
+  }).filter(s => s.count >= 3).map(({ name, path }) => ({ name, path }));
+}
+
 function buildMarketHistory({ benchmarkSeries, dates, regimeSeries, lastLevel = null, label = "NEPSE Index" }, days = 252) {
   const nD = benchmarkSeries?.length || 0;
   if (nD < 2) return null;
@@ -35,4 +55,4 @@ function buildMarketHistory({ benchmarkSeries, dates, regimeSeries, lastLevel = 
   return { label, rebased: !hasLevel, points, currentRegimeSince: dates?.[start] ?? null };
 }
 
-export { buildMarketHistory };
+export { buildMarketHistory, buildSectorPaths };

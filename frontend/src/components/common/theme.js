@@ -12,7 +12,7 @@
 
 const K = {
   // Surfaces
-  bg: "#0B0D0F",
+  bg: "#090B0D",
   surface: "#111418",
   surfaceElevated: "#1A1F25",
   border: "#252A31",

@@ -163,6 +163,24 @@ function _describeCatalyst(cat) {
   return null;
 }
 
+// One short sentence for the Today page. The full reasoning stays in `why`.
+function _capitalise(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
+
+function _shortReason(setup, d, peer, reasons, sectorRank) {
+  const cat = _describeCatalyst(d.catalyst);
+  if (setup === "Caution") return `${_capitalise(reasons[0])}.`;
+  if (setup === "Catalyst") return cat ? `Recent ${cat}.` : "Recent positive filing.";
+  if (setup === "Peer Catch-Up") {
+    const names = peer.leadingPeers.slice(0, 2).map(p => p.ticker).join(" and ");
+    return `${names} ${peer.leadingPeers.length > 1 ? "have" : "has"} moved first. It trails similar stocks by ${(peer.catchUpGap * 100).toFixed(1)} points.`;
+  }
+  const high = (d.factors?.near52w ?? 0) > 0.25, steady = (d.factors?.lowVol ?? 0) > 0.15;
+  const where = sectorRank === 1 ? " in the strongest sector" : sectorRank != null && sectorRank <= 3 ? " in a strong sector" : "";
+  const base = high ? `Near its yearly high${where || (steady ? ", with small daily moves" : "")}`
+    : steady ? `Small daily moves${where}` : `Strong overall score${where}`;
+  return cat && (d.catalyst?.score ?? 0) > 0 ? `${base}, plus a ${cat}.` : `${base}.`;
+}
+
 function _buildRiskNote(d, peer, marketGate, volAnn) {
   const flags = [];
   if (d.catalyst?.lockinWarning) flags.push("Lock-in expiry supply risk");
@@ -204,7 +222,7 @@ function buildStockPicks(result) {
       : `Model is ${investedPct}% invested (${lastRegime || "calm"} market, NRB policy ${nrbMacro?.stance || "neutral"}).`,
   };
 
-  const makeEntry = (d, rank, setup, why) => {
+  const makeEntry = (d, rank, setup, why, reasons = []) => {
     const idx = idxByTicker[d.ticker];
     const volAnn = idx != null && Number.isFinite(vols?.[idx]) ? vols[idx] * Math.sqrt(252) : null;
     const peer = peerByTicker[d.ticker] || {};
@@ -228,6 +246,7 @@ function buildStockPicks(result) {
       catalyst: d.catalyst || null,
       fundamentals: d.fundamentals || null,
       why,
+      short: _shortReason(setup, d, peer, reasons, secInfo?.rank),
       risk: _buildRiskNote(d, peer, marketGate, volAnn),
     };
   };
@@ -329,7 +348,7 @@ function buildStockPicks(result) {
     const sev = ((d.catalyst?.types || []).includes("red_flag") ? 3 : 0) + (d.catalyst?.lockinWarning ? 2 : 0) + (d.catalyst?.dilutionPressure ?? 0) * 2 + (peer.own20d != null && peer.own20d < -0.10 ? 1 : 0);
     cautionCandidates.push({
       sev,
-      entry: makeEntry(d, rank, "Caution", `Flagged for ${reasons.join(" and ")}.`),
+      entry: makeEntry(d, rank, "Caution", `Flagged for ${reasons.join(" and ")}.`, reasons),
     });
   });
   cautionCandidates.sort((a, b) => b.sev - a.sev);
