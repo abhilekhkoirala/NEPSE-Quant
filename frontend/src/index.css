@@ -135,6 +135,11 @@ h1, h2, h3{ font-family: var(--font-ui); font-weight: 600; letter-spacing: norma
 .index-axis{ display: flex; justify-content: space-between; border-top: 1px solid var(--border); padding-top: 8px; font-size: 13px; color: var(--text-muted); }
 .index-chart figcaption{ margin-top: 10px; font-size: 13px; color: var(--text-secondary); }
 
+/* ---------- hover box over percentile bands ---------- */
+.range-tip{ min-width: 190px; padding: 10px 12px; font-size: 14px; background: var(--surface-elevated); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.range-tip-row{ display: flex; justify-content: space-between; gap: 24px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.range-tip-row strong{ font-weight: 600; }
+
 /* ---------- today ---------- */
 .three-up{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 20px 48px; }
 .rank-cols{ row-gap: 0; }
