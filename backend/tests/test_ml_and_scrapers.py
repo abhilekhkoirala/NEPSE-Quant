@@ -565,6 +565,79 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertIn("Unicode PDF", rows[0]["messages"][1]["content"])
             self.assertEqual(json.loads(rows[0]["messages"][2]["content"])["policy_rate_pct"], 4.25)
 
+    def test_nrb_recency_selection_and_max_llm_cap(self):
+        docs = [
+            {
+                "id": "old_mp",
+                "title": "Monetary Policy 2025/26 (in English)",
+                "url": "https://www.nrb.org.np/contents/uploads/2025/08/Monetary_Policy_2082-083_English.pdf",
+                "text": "The policy rate is 5.0 percent.",
+            },
+            {
+                "id": "new_macro",
+                "title": "Current Macroeconomic and Financial Situation",
+                "url": "https://www.nrb.org.np/contents/uploads/2026/12/Macro_Report.pdf",
+                "text": "The policy rate is 6.0 percent.",
+            },
+            {
+                "id": "new_mp",
+                "title": "Monetary Policy 2083/84 1st Quarter Review",
+                "url": "https://www.nrb.org.np/contents/uploads/2026/12/Monetary_Policy_83_84_Q1_Review-2.pdf",
+                "text": "The policy rate is 4.25 percent and the interbank rate is 2.75 percent.",
+            },
+        ]
+        parsed = ef.deterministic_parse_nrb(docs)
+        self.assertEqual(parsed["source_title"], "Monetary Policy 2083/84 1st Quarter Review")
+        self.assertEqual(parsed["policy_rate_pct"], 4.25)
+        self.assertEqual(parsed["interbank_rate_pct"], 2.75)
+
+        class _CountingClient:
+            model = "fake-sft"
+            def __init__(self):
+                self.calls = 0
+            def is_configured(self):
+                return True
+            def is_reachable(self):
+                return True
+            def extract_json(self, system_prompt, user_prompt, max_tokens=600):
+                self.calls += 1
+                if "Nepal Rastra Bank" in system_prompt:
+                    return {
+                        "stance": "accommodative",
+                        "margin_lending_stance": "neutral",
+                        "policy_rate_pct": 4.25,
+                        "interbank_rate_pct": 2.75,
+                        "bank_rate_pct": None,
+                        "macro_exposure_scale": 1.0,
+                        "summary": "Accommodative Q1 review",
+                        "cited_signals": ["4.25%"],
+                    }
+                return {
+                    "catalyst_type": "bonus_share",
+                    "bonus_pct": 20.0,
+                    "cash_div_pct": None,
+                    "right_share_ratio": None,
+                    "lockin_expiry_warning": False,
+                    "dilution_pressure": 0.0,
+                    "catalyst_score": 0.7,
+                    "summary": "Newest notice",
+                }
+
+        client = _CountingClient()
+        raw = {
+            "nrb_documents": docs,
+            "announcements": [
+                {"id": "new1", "title": "NABIL announces 20% bonus share", "tickers": ["NABIL"], "published_at": "2026-12-29"},
+                {"id": "old1", "title": "NBL announces 5% bonus share", "tickers": ["NBL"], "published_at": "2026-12-10"},
+            ],
+        }
+        res = ef.extract_all(raw, client, max_llm_announcements=1)
+        # 1 NRB call + 1 newest announcement call (NABIL) = 2 total LLM calls
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(res["nrbMacro"]["source_title"], "Monetary Policy 2083/84 1st Quarter Review")
+        self.assertEqual(res["bySymbol"]["NABIL"]["extractor"], "inkling-2:fake-sft")
+        self.assertEqual(res["bySymbol"]["NBL"]["extractor"], "deterministic")
+
 
 if __name__ == "__main__":
     unittest.main()

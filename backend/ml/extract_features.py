@@ -23,6 +23,7 @@ import math
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -514,10 +515,56 @@ def _parse_paired_rate_list(sent: str) -> "tuple[bool, dict]":
     return True, out
 
 
+_NRB_UPLOAD_YM_RE = re.compile(r"/uploads/(20\d{2})/(0[1-9]|1[0-2])/")
+_ISO_DATE_PREFIX_RE = re.compile(r"^(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])")
+_NRB_MONETARY_POLICY_RE = re.compile(
+    r"(?:monetary[\s_-]*policy|\bmp[\s_-]*(?:mid|20\d{2})|मौद्रिक\s*नीति)",
+    re.IGNORECASE,
+)
+
+
+def _nrb_doc_recency_key(doc: dict, orig_idx: int) -> tuple:
+    """Rank clean NRB PDFs newest-first without inventing publication timestamps.
+
+    Uses explicit published_at/date when available, else the NRB WordPress
+    `/uploads/YYYY/MM/` path segment, preferring Monetary Policy documents over
+    generic Macroeconomic Reports within the same month.
+    """
+    date_tuple = (0, 0, 0)
+    for field in ("published_at", "date"):
+        val = str(doc.get(field) or "").strip()
+        m = _ISO_DATE_PREFIX_RE.match(val)
+        if m:
+            date_tuple = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            break
+    if date_tuple == (0, 0, 0):
+        url = str(doc.get("url") or "")
+        m_url = _NRB_UPLOAD_YM_RE.search(url)
+        if m_url:
+            date_tuple = (int(m_url.group(1)), int(m_url.group(2)), 0)
+
+    title_and_url = f"{doc.get('title') or ''} {doc.get('url') or ''}"
+    is_mp = 1 if _NRB_MONETARY_POLICY_RE.search(title_and_url) else 0
+    return (date_tuple, is_mp, -orig_idx)
+
+
+def select_primary_nrb_doc(nrb_docs: list):
+    """Return the newest non-Preeti NRB policy document (or None if none clean)."""
+    clean_indexed = [
+        (idx, d)
+        for idx, d in enumerate(nrb_docs or [])
+        if not is_garbled_preeti_text(d.get("text") or "")
+    ]
+    if not clean_indexed:
+        return None
+    _, primary = max(clean_indexed, key=lambda pair: _nrb_doc_recency_key(pair[1], pair[0]))
+    return primary
+
+
 def deterministic_parse_nrb(nrb_docs: list) -> dict:
     """Deterministic Nepali + English parser for official NRB Monetary Policy PDFs."""
-    clean_docs = [d for d in (nrb_docs or []) if not is_garbled_preeti_text(d.get("text") or "")]
-    if not clean_docs:
+    primary = select_primary_nrb_doc(nrb_docs)
+    if primary is None:
         had_preeti = bool(nrb_docs)
         return {
             "stance": "neutral",
@@ -537,7 +584,6 @@ def deterministic_parse_nrb(nrb_docs: list) -> dict:
             "extractor": "deterministic",
         }
 
-    primary = clean_docs[0]
     text = _normalize_rate_text(primary.get("text") or "")
 
     # 0. Handle 'respectively' / 'क्रमशः' AND compound-subject paired lists explicitly,
@@ -780,24 +826,27 @@ def deterministic_parse_announcement(ann: dict) -> dict:
     }
 
 
-def extract_all(raw_payload: dict, client: InklingClient) -> dict:
+def extract_all(raw_payload: dict, client: InklingClient, max_llm_announcements: int = 0) -> dict:
     use_llm = client.is_reachable()
     mode_label = f"inkling-2 ({client.model})" if use_llm else "deterministic"
-    print(f"  Extraction engine: {mode_label}")
+    print(f"  Extraction engine: {mode_label}", flush=True)
 
-    # 1. NRB Macro extraction (shared prompt builder with SFT — M22, null-safe — C7, skip Preeti gibberish)
+    # 1. NRB Macro extraction (shared prompt builder with SFT — M22, null-safe — C7, skip Preeti gibberish, newest-first)
     raw_nrb_docs = raw_payload.get("nrb_documents") or []
     nrb_docs = []
     for d in raw_nrb_docs:
         if is_garbled_preeti_text(d.get("text") or ""):
-            print(f"  [skip] Skipping legacy Preeti-encoded NRB PDF: {d.get('title')}")
+            print(f"  [skip] Skipping legacy Preeti-encoded NRB PDF: {d.get('title')}", flush=True)
             continue
         nrb_docs.append(d)
+    primary_nrb = select_primary_nrb_doc(nrb_docs)
     nrb_macro = None
-    if use_llm and nrb_docs:
-        primary = nrb_docs[0]
-        user_prompt = build_nrb_user_prompt(primary.get("title") or "", primary.get("text") or "")
+    if use_llm and primary_nrb is not None:
+        t0 = time.time()
+        print(f"  [Brain 2 NRB] Extracting: {primary_nrb.get('title')}", flush=True)
+        user_prompt = build_nrb_user_prompt(primary_nrb.get("title") or "", primary_nrb.get("text") or "")
         llm_res = client.extract_json(NRB_SYSTEM_PROMPT, user_prompt, max_tokens=1200)
+        dt = time.time() - t0
         if llm_res and llm_res.get("stance") in ("accommodative", "neutral", "tightening"):
             scale = _safe_float(llm_res.get("macro_exposure_scale"), 1.0)
             nrb_macro = {
@@ -809,13 +858,21 @@ def extract_all(raw_payload: dict, client: InklingClient) -> dict:
                 "macro_exposure_scale": round(max(0.75, min(1.0, scale)), 3),
                 "summary": str(llm_res.get("summary") or "")[:300],
                 "cited_signals": [str(x)[:160] for x in (llm_res.get("cited_signals") or [])[:5]],
-                "source_title": primary.get("title"),
-                "source_url": primary.get("url"),
-                "pages": primary.get("pages", 0),
-                "published_at": primary.get("published_at") if "published_at" in primary else primary.get("date"),
-                "first_seen_at": primary.get("first_seen_at"),
+                "source_title": primary_nrb.get("title"),
+                "source_url": primary_nrb.get("url"),
+                "pages": primary_nrb.get("pages", 0),
+                "published_at": primary_nrb.get("published_at") if "published_at" in primary_nrb else primary_nrb.get("date"),
+                "first_seen_at": primary_nrb.get("first_seen_at"),
                 "extractor": f"inkling-2:{client.model}",
             }
+            print(
+                f"  [Brain 2 NRB] Done in {dt:.1f}s -> stance={nrb_macro['stance']}, "
+                f"policy={nrb_macro['policy_rate_pct']}%, interbank={nrb_macro['interbank_rate_pct']}%, "
+                f"scale={nrb_macro['macro_exposure_scale']}",
+                flush=True,
+            )
+        else:
+            print(f"  [Brain 2 NRB] Invalid/empty LLM reply in {dt:.1f}s — falling back to deterministic parser", flush=True)
     if nrb_macro is None:
         nrb_macro = deterministic_parse_nrb(nrb_docs)
 
@@ -831,16 +888,28 @@ def extract_all(raw_payload: dict, client: InklingClient) -> dict:
         )
     )
 
+    tagged_positions = [pos for pos, (_, ann) in enumerate(indexed_anns) if (ann.get("tickers") or [])]
+    if max_llm_announcements and max_llm_announcements > 0 and len(tagged_positions) > max_llm_announcements:
+        # indexed_anns is oldest->newest, so the tail contains the newest ticker-tagged notices
+        llm_pos_set = set(tagged_positions[-max_llm_announcements:])
+    else:
+        llm_pos_set = set(tagged_positions)
+    llm_total = len(llm_pos_set)
+    llm_done = 0
+
     by_symbol = {}
     announcements_extracted = []
     recent_catalysts = []
 
-    for _, ann in indexed_anns:
+    for pos, (_, ann) in enumerate(indexed_anns):
         tickers = ann.get("tickers") or []
         parsed = None
-        if use_llm and tickers:
+        if use_llm and pos in llm_pos_set:
+            llm_done += 1
+            t0 = time.time()
             user_prompt = build_corp_user_prompt(tickers, ann.get("text") or ann.get("title") or "")
             llm_c = client.extract_json(CORP_SYSTEM_PROMPT, user_prompt, max_tokens=600)
+            dt = time.time() - t0
             if llm_c and "catalyst_type" in llm_c:
                 # C7: Use _safe_float so null/malformed LLM numeric fields never abort extraction!
                 dil = _safe_float(llm_c.get("dilution_pressure"), 0.0)
@@ -861,6 +930,16 @@ def extract_all(raw_payload: dict, client: InklingClient) -> dict:
                     "source_url": ann.get("url"),
                     "extractor": f"inkling-2:{client.model}",
                 }
+                print(
+                    f"  [Brain 2 {llm_done}/{llm_total}] {','.join(tickers[:3])} -> "
+                    f"{parsed['catalyst_type']} (score={parsed['catalyst_score']:+.2f}, {dt:.1f}s)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"  [Brain 2 {llm_done}/{llm_total}] {','.join(tickers[:3])} -> fallback ({dt:.1f}s)",
+                    flush=True,
+                )
         if parsed is None:
             parsed = deterministic_parse_announcement(ann)
 

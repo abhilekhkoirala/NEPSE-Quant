@@ -17,6 +17,10 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+
+# Keep Inkling-2 attention in 16-bit + 4-bit routed MoE experts (matches SFT training, ~46% lower KLD, fits 24 GB L4)
+os.environ.setdefault("UNSLOTH_NF4_HYBRID_EXPERTS_ONLY", "1")
 
 try:
     from unsloth import FastModel
@@ -136,8 +140,15 @@ def main():
     parser.add_argument("--drive-out", default="/content/drive/MyDrive/nepse-inkling2/latest_filing_features.json")
     parser.add_argument("--reasoning-effort", default="low")
     parser.add_argument("--skip-scrape", action="store_true")
+    parser.add_argument(
+        "--max-announcements",
+        type=int,
+        default=0,
+        help="Optional cap on newest ticker-tagged notices sent to Inkling-2 (0 = all scraped notices)",
+    )
     args = parser.parse_args()
 
+    t_start = time.time()
     os.makedirs(args.data_dir, exist_ok=True)
     if not args.skip_scrape:
         scraper = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scrapers", "scrape_filings.py"))
@@ -152,7 +163,7 @@ def main():
         adapter_dir=args.adapter_dir,
         reasoning_effort=args.reasoning_effort,
     )
-    features = extract_all(raw_payload, client)
+    features = extract_all(raw_payload, client, max_llm_announcements=args.max_announcements)
 
     out_path = os.path.join(args.data_dir, "nepse_filing_features.json")
     with open(out_path, "w", encoding="utf-8") as f:
@@ -172,9 +183,20 @@ def main():
         shutil.copy2(out_path, args.drive_out)
         print(f"Synced daily features to Google Drive -> {args.drive_out}")
 
+    elapsed = time.time() - t_start
+    vram_msg = ""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
+            total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            vram_msg = f" | Peak VRAM: {peak_gb:.2f}/{total_gb:.1f} GB"
+    except Exception:
+        pass
+
     print(
-        f"Daily Inkling-2-Mini extraction complete ({features['ticker_count']} tickers; "
-        f"counts={features.get('extractor_counts')}). Exiting cleanly."
+        f"Daily Inkling-2-Mini extraction complete in {elapsed:.1f}s{vram_msg} "
+        f"({features['ticker_count']} tickers; counts={features.get('extractor_counts')}). Exiting cleanly."
     )
 
 
