@@ -5,8 +5,7 @@
 //   set(collection, id, data, opt) -> true, or false when opt.version is out of date
 //   remove(collection, id)
 // opt.version: undefined writes always, null only creates, otherwise only
-// replaces that exact version. opt.expiresAt (ms) is stored as a timestamp, so a
-// Firestore expiry policy can clean up old documents.
+// replaces that exact version.
 const METADATA = "http://metadata.google.internal/computeMetadata/v1";
 const TIMEOUT_MS = 10_000;
 
@@ -29,8 +28,8 @@ function createMemoryStore() {
   };
 }
 
-function createFirestoreStore({ fetchImpl = (...a) => fetch(...a), database = process.env.FIRESTORE_DATABASE || "(default)" } = {}) {
-  let token = null, project = null;
+function createFirestoreStore({ fetchImpl = (...a) => fetch(...a), database = "(default)", project = null } = {}) {
+  let token = null;
 
   async function metadata(path) {
     const res = await fetchImpl(`${METADATA}/${path}`, { headers: { "Metadata-Flavor": "Google" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
@@ -39,7 +38,7 @@ function createFirestoreStore({ fetchImpl = (...a) => fetch(...a), database = pr
   }
 
   async function call(method, path, { query = "", body } = {}) {
-    if (!project) project = process.env.GOOGLE_CLOUD_PROJECT || (await (await metadata("project/project-id")).text()).trim();
+    if (!project) project = (await (await metadata("project/project-id")).text()).trim();
     if (!token || token.until < Date.now()) {
       const t = await (await metadata("instance/service-accounts/default/token")).json();
       token = { value: t.access_token, until: Date.now() + (t.expires_in - 120) * 1000 };
@@ -66,12 +65,11 @@ function createFirestoreStore({ fetchImpl = (...a) => fetch(...a), database = pr
       const { json, missing } = await call("GET", `${c}/${id}`);
       return missing ? null : { data: JSON.parse(json.fields.json.stringValue), version: json.updateTime };
     },
-    async set(c, id, data, { version, expiresAt } = {}) {
+    async set(c, id, data, { version } = {}) {
       const query = version === undefined ? ""
         : version === null ? "?currentDocument.exists=false"
           : `?currentDocument.updateTime=${encodeURIComponent(version)}`;
       const fields = { json: { stringValue: JSON.stringify(data) } };
-      if (expiresAt) fields.expiresAt = { timestampValue: new Date(expiresAt).toISOString() };
       const { missing, conflict } = await call("PATCH", `${c}/${id}`, { query, body: { fields } });
       return !missing && !conflict;
     },

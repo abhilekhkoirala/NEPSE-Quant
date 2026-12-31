@@ -1,11 +1,11 @@
 // Logging in and out, and what is saved. See services/accountService.js.
 import { Router } from "express";
 import { asyncRoute, sendError } from "./_utils.js";
-import { CODE_TTL, SESSION_TTL, isAvailable, sendCode, logIn, logOut, accountFor, saveToAccount } from "../services/accountService.js";
+import { SESSION_TTL, signInSettings, logIn, logOut, accountFor, saveToAccount } from "../services/accountService.js";
 import { cookieOptions, forgetVisitor, getGuest, readCookie } from "../services/visitorSession.js";
 
-const SESSION_COOKIE = "nq_session", LOGIN_COOKIE = "nq_login";
-const STATUS = { BAD_EMAIL: 400, WRONG_CODE: 400, CODE_EXPIRED: 410, TOO_MANY_CODES: 429, MAIL_FAILED: 502, LOGGED_OUT: 401 };
+const SESSION_COOKIE = "nq_session";
+const STATUS = { BAD_SIGN_IN: 401, TOO_MANY_LOGINS: 429, LOGGED_OUT: 401 };
 const router = Router();
 
 // Runs before every API route. Someone who is logged in gets req.account, and
@@ -24,8 +24,9 @@ const loadAccount = asyncRoute(async (req, res, next) => {
   next();
 });
 
+// `google` holds the public settings for Google's window. Login is hidden without it.
 const answer = async account => ({
-  available: account ? true : await isAvailable(),
+  google: await signInSettings(),
   user: account ? { email: account.email, holdings: account.portfolio?.length ?? 0 } : null,
 });
 
@@ -48,18 +49,11 @@ const step = fn => asyncRoute(async (req, res) => {
   }
 });
 
-router.post("/code", step(async (req, res) => {
-  if (!await isAvailable()) return sendError(res, 503, "LOGIN_NOT_SET_UP", "Login isn't set up on this server yet.");
-  res.cookie(LOGIN_COOKIE, await sendCode(req.body?.email, req.ip), cookieOptions(req, CODE_TTL));
-  res.json({ ok: true });
-}));
-
 router.post("/login", step(async (req, res) => {
-  if (!await isAvailable()) return sendError(res, 503, "LOGIN_NOT_SET_UP", "Login isn't set up on this server yet.");
-  const { token, account } = await logIn(readCookie(req, LOGIN_COOKIE), req.body?.code, getGuest(req));
+  if (!await signInSettings()) return sendError(res, 503, "LOGIN_NOT_SET_UP", "Login isn't set up on this server yet.");
+  const { token, account } = await logIn(req.body?.idToken, req.ip, getGuest(req));
   // The holdings are in the account now: nothing stays behind in this browser.
   forgetVisitor(req, res);
-  res.clearCookie(LOGIN_COOKIE, cookieOptions(req));
   res.cookie(SESSION_COOKIE, token, cookieOptions(req, SESSION_TTL));
   res.json(await answer(account));
 }));

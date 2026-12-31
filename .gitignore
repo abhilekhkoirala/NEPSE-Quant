@@ -10,6 +10,7 @@ build/
 .env.local
 !.env.example
 .firebaserc
+firebase-applet-config.json
 
 # Scraped/generated data — working data, not source code
 backend/data/*

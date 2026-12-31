@@ -1,20 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import net from "node:net";
+import { execFileSync } from "node:child_process";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createApp } from "../src/app.js";
 import { configureForTests } from "../src/services/accountService.js";
 import { createFirestoreStore, createMemoryStore } from "../src/services/accountStore.js";
-import { mailConfig, sendMail } from "../src/services/mailer.js";
+import { createVerifier, signInConfig } from "../src/services/googleSignIn.js";
 import { refreshDefault } from "../src/services/pipelineService.js";
 
-// Moves the clock on, so one address can ask for several codes in a test.
+// Moves the clock on.
 const realNow = Date.now;
 let ahead = 0;
 Date.now = () => realNow() + ahead;
+const DAY = 86400_000;
+
+// Stands in for Google: the "token" is the email itself.
+const uidOf = email => createHash("sha256").update(email).digest("hex").slice(0, 28);
+const verify = async t => (/^.+@.+$/.test(t || "") ? { uid: uidOf(t.trim().toLowerCase()), email: t.trim().toLowerCase() } : null);
 
 async function withSite(fn, store = createMemoryStore()) {
-  const mails = [];
-  configureForTests({ store, send: async m => { mails.push(m); } });
+  configureForTests({ store, verify });
   const server = createApp().listen(0);
   await new Promise(r => server.once("listening", r));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -33,26 +38,24 @@ async function withSite(fn, store = createMemoryStore()) {
       }
       return { status: res.status, json: await res.json(), set };
     };
-    const code = () => mails.at(-1).subject.slice(0, 6);
-    return { call, jar, logIn: async email => {
-      ahead += 31_000;
-      assert.equal((await call("/api/account/code", { email })).status, 200);
-      return call("/api/account/login", { code: code() });
-    } };
+    return { call, jar, logIn: email => call("/api/account/login", { idToken: email }) };
   };
-  try { await fn(browser, mails); } finally { await new Promise(r => server.close(r)); }
+  try { await fn(browser); } finally { await new Promise(r => server.close(r)); }
 }
 const csv = rows => ({ csv: `Scrip,Current Balance\n${rows}\n` });
-const wrong = code => String((Number(code) + 1) % 1_000_000).padStart(6, "0");
+const { CERT, KEY } = (() => {
+  const pem = execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "-", "-subj", "/CN=test", "-days", "1"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  return { CERT: pem.slice(pem.indexOf("-----BEGIN CERTIFICATE")), KEY: pem.slice(0, pem.indexOf("-----BEGIN CERTIFICATE")) };
+})();
 
 test("Login is hidden until it is set up", async () => {
-  configureForTests({ store: null, send: null });
+  configureForTests({ store: null });
   const server = createApp().listen(0);
   await new Promise(r => server.once("listening", r));
   const base = `http://127.0.0.1:${server.address().port}/api/account`;
   try {
-    assert.deepEqual(await (await fetch(base)).json(), { available: false, user: null });
-    const res = await fetch(`${base}/code`, { method: "POST", headers: { "Content-Type": "application/json" }, body: '{"email":"a@example.com"}' });
+    assert.deepEqual(await (await fetch(base)).json(), { google: null, user: null });
+    const res = await fetch(`${base}/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: '{"idToken":"a@example.com"}' });
     assert.equal(res.status, 503);
   } finally { await new Promise(r => server.close(r)); }
 });
@@ -63,7 +66,7 @@ test("One account never sees another's portfolio, and it follows its owner acros
     const laptop = browser(), phone = browser(), other = browser(), guest = browser();
     await laptop.call("/api/portfolio/upload", csv("NABIL,1234\nNTC,5"));
     const login = await laptop.logIn("Anna@Example.com ");
-    assert.deepEqual(login.json, { available: true, user: { email: "anna@example.com", holdings: 2 } }, "what was uploaded before login is kept");
+    assert.deepEqual(login.json, { google: { projectId: "demo" }, user: { email: "anna@example.com", holdings: 2 } }, "what was uploaded before login is kept");
     const cookie = login.set.find(c => c.startsWith("nq_session="));
     assert.match(cookie, /HttpOnly/i); assert.match(cookie, /SameSite=Lax/i); assert.match(cookie, /Path=\/api/i);
     assert.ok(!laptop.jar.has("nq_visitor"), "nothing stays behind for the next person");
@@ -102,63 +105,68 @@ test("One account never sees another's portfolio, and it follows its owner acros
   });
 });
 
-test("A code works once, only in the browser that asked, and for five tries", async () => {
-  await withSite(async (browser, mails) => {
-    const a = browser(), thief = browser();
-    await a.call("/api/account/code", { email: "a@example.com" });
-    const code = mails[0].subject.slice(0, 6);
-    assert.equal((await thief.call("/api/account/login", { code })).json.error.code, "CODE_EXPIRED");
-    assert.equal((await a.call("/api/account/login", { code: wrong(code) })).json.error.code, "WRONG_CODE");
-    const loginId = a.jar.get("nq_login");
-    assert.equal((await a.call("/api/account/login", { code: `${code.slice(0, 3)} ${code.slice(3)}` })).status, 200);
-    a.jar.set("nq_login", loginId);
-    assert.equal((await a.call("/api/account/login", { code })).json.error.code, "CODE_EXPIRED", "used once");
+test("A session lasts 90 days from the last visit, and only the 20 newest are kept", async () => {
+  const store = createMemoryStore();
+  await withSite(async browser => {
+    const d = browser();
+    await d.logIn("d@example.com");
+    ahead += 60 * DAY;
+    assert.ok((await d.call("/api/account")).set.some(x => x.startsWith("nq_session=")), "a visit starts the 90 days again");
+    ahead += 80 * DAY;
+    assert.equal((await d.call("/api/account")).json.user.email, "d@example.com");
+    ahead += 100 * DAY;
+    assert.equal((await d.call("/api/account")).json.user, null);
+    for (let i = 0; i < 25; i++) await browser().logIn("d@example.com");
+    const { data } = await store.get("accounts", uidOf("d@example.com"));
+    assert.equal(Object.keys(data.sessions).length, 20);
+    const [uid] = d.jar.get("nq_session").split(".");
+    assert.ok(!JSON.stringify(data).includes(d.jar.get("nq_session").split(".")[1]), "the cookie is not stored");
+    d.jar.set("nq_session", `${uid}.${"0".repeat(64)}`);
+    assert.equal((await d.call("/api/account")).json.user, null, "knowing someone's id is not enough");
+  }, store);
+});
 
-    const b = browser();
-    await b.call("/api/account/code", { email: "b@example.com" });
-    const right = mails.at(-1).subject.slice(0, 6);
-    const tries = await Promise.all(Array.from({ length: 30 }, () => b.call("/api/account/login", { code: wrong(right) })));
-    assert.ok(tries.every(t => t.status >= 400));
-    for (let i = 0; i < 5; i++) await b.call("/api/account/login", { code: wrong(right) });
-    assert.equal((await b.call("/api/account/login", { code: right })).json.error.code, "CODE_EXPIRED", "five wrong tries end it");
-
-    const now = Date.now;
-    try {
-      const c = browser();
-      await c.call("/api/account/code", { email: "c@example.com" });
-      const late = mails.at(-1).subject.slice(0, 6);
-      Date.now = () => now() + 16 * 60_000;
-      assert.equal((await c.call("/api/account/login", { code: late })).json.error.code, "CODE_EXPIRED");
-      Date.now = now;
-      const d = browser();
-      await d.logIn("d@example.com");
-      Date.now = () => now() + 60 * 86400_000;
-      assert.ok((await d.call("/api/account")).set.some(x => x.startsWith("nq_session=")), "a visit starts the 90 days again");
-      Date.now = () => now() + 140 * 86400_000;
-      assert.equal((await d.call("/api/account")).json.user.email, "d@example.com");
-      Date.now = () => now() + 240 * 86400_000;
-      assert.equal((await d.call("/api/account")).json.user, null);
-    } finally { Date.now = now; }
+test("Refused sign-ins, repeated tries and requests from other sites", async () => {
+  await withSite(async browser => {
+    const a = browser();
+    for (const body of [{}, { idToken: "nope" }, { email: "a@example.com" }]) assert.equal((await a.call("/api/account/login", body)).status, 401);
+    assert.equal((await a.call("/api/account/logout", {}, { "Content-Type": "text/plain" })).status, 415);
+    for (let i = 0; i < 27; i++) await a.call("/api/account/login", {});
+    assert.equal((await a.call("/api/account/login", {})).status, 429);
   });
 });
 
-test("Bad addresses, repeated requests and requests from other sites are refused", async () => {
-  await withSite(async (browser, mails) => {
-    const a = browser();
-    for (const email of ["", "nope", "a@b", "a@example.com\r\nBcc: x@example.com", "a b@example.com", "<a@example.com>", { x: 1 }]) {
-      assert.equal((await a.call("/api/account/code", { email })).status, 400);
-    }
-    assert.equal(mails.length, 0);
-    assert.equal((await a.call("/api/account/code", { email: "a@example.com" })).status, 200);
-    assert.equal((await browser().call("/api/account/code", { email: "a@example.com" })).status, 429);
-    assert.equal((await a.call("/api/account/logout", {}, { "Content-Type": "text/plain" })).status, 415);
-  });
-  await withSite(async (browser, mails) => {
-    const statuses = [];
-    for (let i = 0; i < 20; i++) statuses.push((await browser().call("/api/account/code", { email: `p${i}@example.com` })).status);
-    assert.equal(mails.length, 15);
-    assert.equal(statuses.at(-1), 429);
-  });
+test("Only a fresh Google token for this project with a verified email is accepted", async () => {
+  // A throwaway certificate and key, made for this test
+  const verify = createVerifier("demo", async () => new Response(JSON.stringify({ k1: CERT }), { headers: { "cache-control": "public, max-age=600" } }));
+  const now = Math.floor(Date.now() / 1000);
+  const good = { aud: "demo", iss: "https://securetoken.google.com/demo", exp: now + 3600, iat: now, auth_time: now, sub: "abc123", email: "Anna@Example.com", email_verified: true, firebase: { sign_in_provider: "google.com" } };
+  const b64 = o => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const make = (claims = {}, head = {}, key = KEY) => {
+    const body = `${b64({ alg: "RS256", kid: "k1", ...head })}.${b64({ ...good, ...claims })}`;
+    return `${body}.${sign("RSA-SHA256", Buffer.from(body), key).toString("base64url")}`;
+  };
+  assert.deepEqual(await verify(make()), { uid: "abc123", email: "anna@example.com" });
+  const bad = {
+    "another project": { aud: "other" }, "another issuer": { iss: "https://accounts.google.com" }, "expired": { exp: now - 1 },
+    "from the future": { iat: now + 600 }, "an old sign-in": { auth_time: now - 3600 }, "no id": { sub: "" }, "an id with a path": { sub: "a/b" },
+    "an unverified email": { email_verified: false }, "a text instead of true": { email_verified: "true" }, "no email": { email: undefined },
+    "another way to sign in": { firebase: { sign_in_provider: "password" } },
+  };
+  for (const [name, claims] of Object.entries(bad)) assert.equal(await verify(make(claims)), null, name);
+  assert.equal(await verify(make({}, { kid: "k2" })), null, "an unknown key");
+  assert.equal(await verify(make({}, { alg: "none" })), null, "another algorithm");
+  assert.equal(await verify(make({}, {}, generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey)), null, "signed by someone else");
+  const [h, , sig] = make().split(".");
+  assert.equal(await verify(`${h}.${b64({ ...good, email: "bina@example.com" })}.${sig}`), null, "changed after signing");
+  for (const junk of [null, {}, "", "a.b", "a.b.c", "x".repeat(9000)]) assert.equal(await verify(junk), null);
+});
+
+test("Firebase settings are read, and broken ones keep login hidden", () => {
+  const c = signInConfig({ FIREBASE_APPLET_CONFIG: '{"apiKey":"k","projectId":"demo","appId":"1","firestoreDatabaseId":"db","other":"x"}' });
+  assert.deepEqual(c, { web: { apiKey: "k", projectId: "demo", appId: "1", authDomain: "demo.firebaseapp.com" }, database: "db" });
+  for (const raw of ["{", '{"projectId":"demo"}']) assert.equal(signInConfig({ FIREBASE_APPLET_CONFIG: raw }), null);
+  assert.equal(signInConfig({}, "/nowhere"), null);
 });
 
 test("When storage is down, market pages work and the portfolio says so", async () => {
@@ -206,33 +214,3 @@ test("The Firestore store reads, writes and notices conflicts", async () => {
   await assert.rejects(none.get("accounts", "x"), /does not exist/);
 });
 
-test("The mailer speaks SMTP and reports a refusal without the password", async () => {
-  const run = async refuse => {
-    const got = [];
-    const server = net.createServer(sock => {
-      let data = false; sock.write("220 hi\r\n");
-      sock.setEncoding("utf8");
-      sock.on("error", () => {});
-      sock.on("data", chunk => {
-        for (const line of chunk.split("\r\n").slice(0, -1)) {
-          got.push(line);
-          if (data) { if (line === ".") { data = false; sock.write("250 queued\r\n"); } continue; }
-          if (line.startsWith("EHLO")) sock.write("250-a\r\n250 AUTH PLAIN\r\n");
-          else if (line.startsWith("AUTH")) sock.write(refuse ? "535 bad login\r\n" : "235 ok\r\n");
-          else if (line === "DATA") { data = true; sock.write("354 go\r\n"); }
-          else if (line === "QUIT") sock.end("221 bye\r\n");
-          else sock.write("250 ok\r\n");
-        }
-      });
-    }).listen(0);
-    await new Promise(r => server.once("listening", r));
-    const config = { ...mailConfig({ LOGIN_EMAIL_USER: "site@example.com", LOGIN_EMAIL_PASSWORD: "abcd efgh" }), host: "127.0.0.1", port: server.address().port };
-    try { await sendMail({ to: "a@example.com", subject: "Hi", text: "one\n.two" }, config, net.connect); return got; }
-    finally { server.close(); }
-  };
-  const got = await run(false);
-  assert.ok(got.includes(`AUTH PLAIN ${Buffer.from("\0site@example.com\0abcdefgh").toString("base64")}`));
-  assert.ok(got.includes("RCPT TO:<a@example.com>") && got.includes("..two"));
-  await assert.rejects(run(true), err => /535/.test(err.message) && !err.message.includes("abcd"));
-  await assert.rejects(sendMail({ to: "a@example.com\r\nX: 1", subject: "Hi", text: "" }, { user: "u", pass: "p" }), /Unsafe/);
-});

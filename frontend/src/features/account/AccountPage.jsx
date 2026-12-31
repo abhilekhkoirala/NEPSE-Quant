@@ -1,71 +1,50 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { PageHeader } from "../../components/layout/PageHeader.jsx";
 import { RegimeMountains } from "../../components/charts/RegimeMountains.jsx";
 import accountApi from "../../lib/api/account.js";
 
-const CODE_LENGTH = 6;
+// What to say when Google's window did not finish. Closing it is not an error.
+const PROBLEMS = {
+  "auth/popup-closed-by-user": null,
+  "auth/cancelled-popup-request": null,
+  "auth/popup-blocked": "Your browser blocked Google's window. Allow pop-ups for this site and try again.",
+  "auth/network-request-failed": "Google can't be reached. Check your connection and try again.",
+  "auth/unauthorized-domain": "Google sign-in isn't set up for this address yet.",
+};
 
-// Two steps on one page: the email, then the 6-digit code that was sent to it.
-// Nobody has to leave the page, and there is no password.
-function LogIn({ onLoggedIn }) {
-  const [email, setEmail] = useState("");
-  const [sentTo, setSentTo] = useState(null);
-  const [code, setCode] = useState("");
+function LogIn({ settings, onLoggedIn }) {
+  const [google, setGoogle] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
-  const [note, setNote] = useState(null);
-  const codeRef = useRef(null);
-  useEffect(() => { if (sentTo) codeRef.current?.focus(); }, [sentTo]);
 
-  async function send(address) {
-    setBusy(true); setError(null); setNote(null);
-    try {
-      await accountApi.sendCode(address);
-      setCode("");
-      if (sentTo) setNote("A new code is on its way. Only the newest one works.");
-      setSentTo(address);
-    } catch (err) { setError(err.message); }
-    finally { setBusy(false); }
-  }
+  // Loaded before the click: browsers block a window that opens too long after it.
+  useEffect(() => {
+    let gone = false;
+    import("../../lib/googleSignIn.js")
+      .then(m => { m.prepare(settings); if (!gone) setGoogle(m); })
+      .catch(() => { if (!gone) setError("Google sign-in didn't load. Please reload the page."); });
+    return () => { gone = true; };
+  }, [settings]);
 
-  async function check(value) {
-    setBusy(true); setError(null); setNote(null);
-    try { onLoggedIn(await accountApi.logIn(value)); }
+  async function logIn() {
+    setBusy(true); setError(null);
+    try { await onLoggedIn(await accountApi.logIn(await google.signIn())); }
     catch (err) {
-      setError(err.message); setCode(""); setBusy(false);
-      requestAnimationFrame(() => codeRef.current?.focus());
+      const known = err.code in PROBLEMS;
+      setError(known ? PROBLEMS[err.code] : String(err.code).startsWith("auth/") ? "Google sign-in didn't work. Please try again." : err.message);
+      setBusy(false);
     }
   }
 
-  function typeCode(e) {
-    const value = e.target.value.replace(/\D/g, "").slice(0, CODE_LENGTH);
-    setCode(value);
-    if (value.length === CODE_LENGTH && !busy) check(value);
-  }
-
   return (<>
-    {!sentTo ? (<>
-      <PageHeader title="Welcome back." subtitle="Log in to see your portfolio on any device." />
-      <form className="login" onSubmit={e => { e.preventDefault(); if (email.trim() && !busy) send(email.trim()); }}>
-        <input type="email" name="email" autoComplete="email" aria-label="Your email" placeholder="you@example.com" required value={email} onChange={e => setEmail(e.target.value)} />
-        <button type="submit" className="btn btn-primary btn-lg" disabled={busy || !email.trim()}>{busy ? "Sending…" : "Email me a code"}</button>
-      </form>
-    </>) : (<>
-      <PageHeader title="Check your email." subtitle={`Enter the 6-digit code we sent to ${sentTo}. It works for 15 minutes.`} />
-      <form className="login" onSubmit={e => { e.preventDefault(); if (code.length === CODE_LENGTH && !busy) check(code); }}>
-        <input ref={codeRef} className="login-code" name="code" inputMode="numeric" autoComplete="one-time-code" aria-label="6-digit code" placeholder="000000" value={code} onChange={typeCode} readOnly={busy} />
-      </form>
-      <p className="calm-foot">
-        <button type="button" className="link" disabled={busy} onClick={() => send(sentTo)}>Send a new code</button>
-        <button type="button" className="link" disabled={busy} onClick={() => { setSentTo(null); setCode(""); setError(null); setNote(null); }}>Use a different email</button>
-      </p>
-    </>)}
-    <p className="login-message" role="status">{error || note || (busy && sentTo ? "One moment…" : "")}</p>
-    {!sentTo && <p className="note">New here? The same step makes your account. We only use your email to log you in.</p>}
+    <PageHeader title="Welcome back." subtitle="Log in to see your portfolio on any device." />
+    <button type="button" className="btn btn-primary btn-lg login-google" disabled={!google || busy} onClick={logIn}>{busy ? "One moment…" : "Continue with Google"}</button>
+    <p className="login-message" role="status">{error}</p>
+    <p className="note">New here? The same button makes your account. From Google we only keep your email address, and we never see your password.</p>
   </>);
 }
 
-function Account({ user, onChange }) {
+function Account({ account, onChange }) {
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
@@ -75,7 +54,7 @@ function Account({ user, onChange }) {
     catch (err) { setError(err.message); }
     finally { setBusy(false); }
   };
-  const n = user.holdings, saved = `${n} stock${n === 1 ? "" : "s"}`;
+  const { user } = account, n = user.holdings, saved = `${n} stock${n === 1 ? "" : "s"}`;
 
   return (<>
     <PageHeader title="You're logged in." subtitle={`As ${user.email}. This device remembers you until you log out, or don't visit for 90 days.`} />
@@ -92,7 +71,7 @@ function Account({ user, onChange }) {
       </div>
     </div>
     <p style={{ margin: "24px 0 0" }}>
-      <button type="button" className="btn btn-lg" disabled={busy} onClick={() => run(async () => { await accountApi.logOut(); onChange({ available: true, user: null }); })}>Log out</button>
+      <button type="button" className="btn btn-lg" disabled={busy} onClick={() => run(async () => { await accountApi.logOut(); onChange({ ...account, user: null }); })}>Log out</button>
     </p>
     <p className="login-message" role="status">{error}</p>
   </>);
@@ -101,7 +80,7 @@ function Account({ user, onChange }) {
 function AccountPage({ account, onLoggedIn, onChange, points }) {
   return (
     <div className="account-page">
-      <div>{account.user ? <Account user={account.user} onChange={onChange} /> : <LogIn onLoggedIn={onLoggedIn} />}</div>
+      <div>{account.user ? <Account account={account} onChange={onChange} /> : <LogIn settings={account.google} onLoggedIn={onLoggedIn} />}</div>
       <div className="bleed account-art" aria-hidden="true"><RegimeMountains points={points} /></div>
     </div>
   );

@@ -1,68 +1,65 @@
-// Accounts: log in with a 6-digit code sent by email, and keep one portfolio per
-// person. There are no passwords. What is stored:
-//   accounts/{hash of email}   the email, holdings and backtest settings
-//   sessions/{hash of cookie}  who is logged in on one browser, for 90 days
-//   logins/{hash of cookie}    a code that was sent and not used yet
-//   codeLimits/{hash of email} when codes were last sent to this address
-// Cookies and codes are stored only as hashes. A code works only in the browser
-// that asked for it, so nobody else can use one, even if they are told it.
-import { createHash, randomBytes, randomInt, timingSafeEqual } from "crypto";
+// Accounts: sign in with Google, and keep one portfolio per person. There are no
+// passwords. Everything about a person is in one document, accounts/{uid}:
+//   email, portfolio, params (backtest settings), createdAt,
+//   sessions  { hash of a cookie: when it ends }, one for each logged-in browser
+// The cookie itself is never stored. Old sessions are dropped at the next login,
+// so nothing has to be cleaned up.
+import { createHash, randomBytes } from "crypto";
 import { createFirestoreStore, createMemoryStore } from "./accountStore.js";
-import { mailConfig, sendMail } from "./mailer.js";
+import { createVerifier, signInConfig } from "./googleSignIn.js";
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
-const CODE_TTL = 15 * MINUTE, MAX_ATTEMPTS = 5;
-const EMAIL_PER_HOUR = 5, EMAIL_PER_DAY = 10, EMAIL_GAP = 30_000;
-const IP_PER_HOUR = 15, SITE_PER_DAY = 400; // Gmail stops a personal account at 500 a day
-const SESSION_TTL = 90 * DAY;
+const SESSION_TTL = 90 * DAY, MAX_SESSIONS = 20;
+const LOGINS_PER_HOUR = 30; // from one address
 const CACHE_MS = MINUTE, MAX_CACHED = 500;
 const MAX_ACCOUNT_BYTES = 900_000; // one Firestore document holds 1 MiB
-const EMAIL_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+const TOKEN_RE = /^([A-Za-z0-9]{1,128})\.([a-f0-9]{64})$/;
 
 const sha = s => createHash("sha256").update(s).digest("hex");
-const newId = () => randomBytes(32).toString("hex");
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
-let _store = null, _send = sendMail, _ready = null;
-const _hits = new Map();     // rate-limit key -> times
-const _sessions = new Map(); // session hash -> { uid, at }
+let _store = null, _verify = null, _web = null, _looked = false, _ready = null;
+const _hits = new Map();     // address -> times
 const _accounts = new Map(); // uid -> { data, at }
 
-// Login is offered only when both email and storage are set up. Locally,
-// LOGIN_DEV=true keeps accounts in memory and prints codes in the terminal.
+// Login is offered only when Google sign-in is set up and storage answers.
+// Locally, LOGIN_DEV=true keeps accounts in memory instead of Firestore.
 function _setUp() {
-  if (_store) return true;
-  if (process.env.K_SERVICE) {
-    if (!mailConfig()) return false;
-    _store = createFirestoreStore();
-  } else if (process.env.LOGIN_DEV === "true") {
-    _store = createMemoryStore();
-    _send = async ({ to, text }) => console.log(`[login] to ${to}: ${text.split("\n")[0]}`);
-  } else return false;
+  if (_looked) return !!_store;
+  _looked = true;
+  const config = signInConfig();
+  if (!config) return false;
+  if (process.env.K_SERVICE) _store = createFirestoreStore({ database: config.database, project: config.web.projectId });
+  else if (process.env.LOGIN_DEV === "true") _store = createMemoryStore();
+  else return false;
+  _web = config.web;
+  _verify = createVerifier(config.web.projectId);
   return true;
 }
 
-function configureForTests({ store, send }) {
-  _store = store; _send = send; _ready = null;
-  _hits.clear(); _sessions.clear(); _accounts.clear();
+function configureForTests({ store, verify, web = { projectId: "demo" } }) {
+  _looked = true; _store = store; _verify = verify; _web = web; _ready = null;
+  _hits.clear(); _accounts.clear();
 }
 
-async function isAvailable() {
-  if (!_setUp()) return false;
-  if (_ready && (_ready.ok || Date.now() - _ready.at < 5 * MINUTE)) return _ready.ok;
-  try {
-    await _store.get("accounts", "setup-check");
-    _ready = { ok: true, at: Date.now() };
-  } catch (err) {
-    console.error("[login] Storage is not ready, so login stays hidden:", err.message);
-    _ready = { ok: false, at: Date.now() };
+// The public settings the browser needs to open Google's window, or null.
+async function signInSettings() {
+  if (!_setUp()) return null;
+  if (!_ready || (!_ready.ok && Date.now() - _ready.at >= 5 * MINUTE)) {
+    try {
+      await _store.get("accounts", "setup-check");
+      _ready = { ok: true, at: Date.now() };
+    } catch (err) {
+      console.error("[login] Storage is not ready, so login stays hidden:", err.message);
+      _ready = { ok: false, at: Date.now() };
+    }
   }
-  return _ready.ok;
+  return _ready.ok ? _web : null;
 }
 
-function _allow(key, max, windowMs) {
-  const now = Date.now(), recent = (_hits.get(key) || []).filter(t => now - t < windowMs);
-  if (recent.length >= max) return false;
+function _allow(key) {
+  const now = Date.now(), recent = (_hits.get(key) || []).filter(t => now - t < HOUR);
+  if (recent.length >= LOGINS_PER_HOUR) return false;
   recent.push(now);
   _hits.delete(key);
   _hits.set(key, recent);
@@ -70,83 +67,38 @@ function _allow(key, max, windowMs) {
   return true;
 }
 
-function _cached(map, key) {
-  const hit = map.get(key);
-  return hit && Date.now() - hit.at < CACHE_MS ? hit : null;
-}
-function _remember(map, key, value) {
-  map.delete(key);
-  map.set(key, { ...value, at: Date.now() });
-  while (map.size > MAX_CACHED) map.delete(map.keys().next().value);
+function _remember(uid, data) {
+  _accounts.delete(uid);
+  _accounts.set(uid, { data, at: Date.now() });
+  while (_accounts.size > MAX_CACHED) _accounts.delete(_accounts.keys().next().value);
 }
 
-// Emails a code and returns the id that this browser must bring back with it.
-async function sendCode(rawEmail, ip) {
-  const email = String(rawEmail ?? "").trim().toLowerCase();
-  if (email.length > 254 || !EMAIL_RE.test(email)) throw fail("BAD_EMAIL", "That doesn't look like an email address.");
-  const wait = () => fail("TOO_MANY_CODES", "Too many codes were sent. Please wait a while and try again.");
-  if (!_allow(`ip:${ip}`, IP_PER_HOUR, HOUR)) throw wait();
+const _live = (sessions = {}) => Object.entries(sessions).filter(([, until]) => until > Date.now()).sort((a, b) => b[1] - a[1]);
 
-  const uid = sha(email), now = Date.now();
-  const limit = await _store.get("codeLimits", uid);
-  const sent = (limit?.data.sent || []).filter(t => now - t < DAY);
-  if (sent.length && now - sent.at(-1) < EMAIL_GAP) throw fail("TOO_MANY_CODES", "A code was just sent. Please wait half a minute before asking for another.");
-  if (sent.length >= EMAIL_PER_DAY || sent.filter(t => now - t < HOUR).length >= EMAIL_PER_HOUR) throw wait();
-  if (!_allow("site", SITE_PER_DAY, DAY)) throw wait();
-  if (!await _store.set("codeLimits", uid, { sent: [...sent, now] }, { version: limit?.version ?? null, expiresAt: now + DAY })) throw wait();
-
-  const loginId = newId(), code = String(randomInt(1_000_000)).padStart(6, "0");
-  await _store.set("logins", sha(loginId), { email, codeHash: sha(`${loginId}:${code}`), attempts: 0, until: now + CODE_TTL }, { version: null, expiresAt: now + CODE_TTL });
-  try {
-    await _send({
-      to: email, subject: `${code} is your NEPSEQuant code`,
-      text: `Your NEPSEQuant login code is ${code}.\n\nIt works for 15 minutes, in the browser where you asked for it.\nIf you didn't ask for this, you can ignore this email. Never share the code with anyone.\n`,
-    });
-  } catch (err) {
-    console.error("[login] Could not send a code:", err.message);
-    await _store.remove("logins", sha(loginId)).catch(() => {});
-    throw fail("MAIL_FAILED", "The email could not be sent. Please try again in a few minutes.");
-  }
-  return loginId;
-}
-
-// Checks a code and starts a session. `guest` is what this browser had before
-// logging in: it is kept if the account has nothing of its own yet.
-async function logIn(loginId, rawCode, guest = null) {
-  const expired = () => fail("CODE_EXPIRED", "That code no longer works. Please ask for a new one.");
-  if (!loginId) throw expired();
-  const key = sha(loginId), doc = await _store.get("logins", key);
-  if (!doc || doc.data.until < Date.now() || doc.data.attempts >= MAX_ATTEMPTS) throw expired();
-  // Count the try before looking at the code. Only one of several tries made at
-  // the same moment can count itself, and the others are turned away.
-  const attempts = doc.data.attempts + 1;
-  if (!await _store.set("logins", key, { ...doc.data, attempts }, { version: doc.version, expiresAt: doc.data.until })) {
-    throw fail("WRONG_CODE", "Please try that code again.");
-  }
-  const given = sha(`${loginId}:${String(rawCode ?? "").replace(/\D/g, "")}`);
-  if (!timingSafeEqual(Buffer.from(given), Buffer.from(doc.data.codeHash))) {
-    if (attempts >= MAX_ATTEMPTS) throw expired();
-    throw fail("WRONG_CODE", "That code isn't right. Please check it and try again.");
-  }
-  await _store.remove("logins", key);
-
-  const { email } = doc.data, uid = sha(email);
-  await _change(uid, old => {
-    if (!old) return { email, portfolio: guest?.portfolio ?? null, params: guest?.params ?? null, createdAt: Date.now() };
-    return !old.portfolio && guest?.portfolio ? { ...old, portfolio: guest.portfolio } : old;
+// Starts a session for whoever Google says signed in. `guest` is what this
+// browser had before: it is kept if the account has nothing of its own yet.
+async function logIn(idToken, ip, guest = null) {
+  if (!_allow(ip)) throw fail("TOO_MANY_LOGINS", "Too many tries. Please wait a while and try again.");
+  const who = await _verify(idToken);
+  if (!who) throw fail("BAD_SIGN_IN", "Google couldn't confirm that sign-in. Please try again.");
+  const secret = randomBytes(32).toString("hex");
+  const data = await _change(who.uid, old => {
+    const base = old || { portfolio: null, params: guest?.params ?? null, createdAt: Date.now() };
+    return {
+      ...base, email: who.email, portfolio: base.portfolio || guest?.portfolio || null,
+      sessions: Object.fromEntries([[sha(secret), Date.now() + SESSION_TTL], ..._live(base.sessions)].slice(0, MAX_SESSIONS)),
+    };
   });
-  const token = newId();
-  await _store.set("sessions", sha(token), { uid, until: Date.now() + SESSION_TTL }, { version: null, expiresAt: Date.now() + SESSION_TTL });
-  return { token, account: await _account(uid) };
+  return { token: `${who.uid}.${secret}`, account: { uid: who.uid, ...data } };
 }
 
-async function _account(uid) {
-  const hit = _cached(_accounts, uid);
-  if (hit) return { uid, ...hit.data };
+async function _read(uid) {
+  const hit = _accounts.get(uid);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.data;
   const doc = await _store.get("accounts", uid);
   if (!doc) return null;
-  _remember(_accounts, uid, { data: doc.data });
-  return { uid, ...doc.data };
+  _remember(uid, doc.data);
+  return doc.data;
 }
 
 async function _change(uid, edit) {
@@ -156,7 +108,7 @@ async function _change(uid, edit) {
     if (!next || next === doc?.data) return next;
     if (Buffer.byteLength(JSON.stringify(next)) > MAX_ACCOUNT_BYTES) throw fail("PORTFOLIO_TOO_LARGE", "That portfolio is too large to save.");
     if (await _store.set("accounts", uid, next, { version: doc?.version ?? null })) {
-      _remember(_accounts, uid, { data: next });
+      _remember(uid, next);
       return next;
     }
   }
@@ -166,22 +118,19 @@ async function _change(uid, edit) {
 // The account that is logged in with this cookie, or null. `renewed` says that
 // the 90 days were started again, so the cookie should be sent again too.
 async function accountFor(token) {
-  if (!/^[a-f0-9]{64}$/.test(token || "") || !_setUp()) return null;
-  const key = sha(token);
-  let uid = _cached(_sessions, key)?.uid, renewed = false;
-  if (!uid) {
-    const doc = await _store.get("sessions", key);
-    if (!doc || doc.data.until < Date.now()) return null;
-    uid = doc.data.uid;
-    if (doc.data.until - Date.now() < SESSION_TTL - DAY) {
-      const until = Date.now() + SESSION_TTL;
-      // If this fails, the session was just ended or renewed elsewhere.
-      renewed = await _store.set("sessions", key, { uid, until }, { version: doc.version, expiresAt: until });
-    }
-    _remember(_sessions, key, { uid });
+  const [, uid, secret] = TOKEN_RE.exec(token || "") || [];
+  if (!uid || !_setUp()) return null;
+  const key = sha(secret);
+  let data = await _read(uid), renewed = false;
+  const until = data?.sessions?.[key];
+  if (!until || until < Date.now()) return null;
+  if (until - Date.now() < SESSION_TTL - DAY) {
+    data = await _change(uid, old => (old?.sessions?.[key]
+      ? { ...old, sessions: { ...old.sessions, [key]: Date.now() + SESSION_TTL } } : old));
+    if (!data?.sessions?.[key]) return null; // logged out at this very moment
+    renewed = true;
   }
-  const account = await _account(uid);
-  return account && { ...account, renewed };
+  return { uid, ...data, renewed };
 }
 
 async function saveToAccount(account, patch) {
@@ -191,9 +140,13 @@ async function saveToAccount(account, patch) {
 }
 
 async function logOut(token) {
-  if (!token || !_setUp()) return;
-  _sessions.delete(sha(token));
-  await _store.remove("sessions", sha(token));
+  const [, uid, secret] = TOKEN_RE.exec(token || "") || [];
+  if (!uid || !_setUp()) return;
+  await _change(uid, old => {
+    if (!old?.sessions?.[sha(secret)]) return old;
+    const { [sha(secret)]: _gone, ...sessions } = old.sessions;
+    return { ...old, sessions };
+  });
 }
 
-export { SESSION_TTL, CODE_TTL, isAvailable, sendCode, logIn, logOut, accountFor, saveToAccount, configureForTests };
+export { SESSION_TTL, signInSettings, logIn, logOut, accountFor, saveToAccount, configureForTests };

@@ -109,7 +109,7 @@ export default function App() {
   const [newsData, setNewsData] = useState([]);
   const [portfolioCount, setPortfolioCount] = useState(0);
   const [portfolioVersion, setPortfolioVersion] = useState(0);
-  const [account, setAccount] = useState({ available: false, user: null });
+  const [account, setAccount] = useState({ google: null, user: null });
 
   useEffect(() => {
     const onPopState = () => setActiveStock(parseStockPath(window.location.pathname));
@@ -251,8 +251,8 @@ export default function App() {
     if (composed) { setResult(composed); setParams(composed.params); }
   }, []);
   const handleLoggedIn = useCallback(async next => {
+    goTo("portfolio"); // first, so the account page doesn't flash by
     await handleAccountChanged(next);
-    goTo("portfolio");
   }, [handleAccountChanged, goTo]);
 
   if (fatalError) {
@@ -270,7 +270,7 @@ export default function App() {
 
   if (!result) return <Loading phase={status.phase} pct={status.pct} tabs={TABS} />;
 
-  const accountTab = account.available ? { id: "account", navLabel: account.user ? "Account" : "Log in" } : null;
+  const accountTab = account.google || account.user ? { id: "account", navLabel: account.user ? "Account" : "Log in" } : null;
 
   return (<div className="app-shell" style={{ minHeight: "100vh", background: K.bg, fontFamily: K.fontUI, color: K.text }}>
     <header className="topbar">
@@ -303,7 +303,7 @@ export default function App() {
             {tab === "backtest" && <BacktestPage result={result} params={params} setParams={setParams} onRun={runPipeline} running={running} lastRun={formatComputedAt(result.computedAt)} />}
             {tab === "signals" && <Signals result={result} onSelectTicker={openStock} />}
             {tab === "regime" && <Regime result={result} onSelectTicker={openStock} onFilingsRefreshed={handleFilingsRefreshed} />}
-            {tab === "portfolio" && <PortfolioPage initialSub={portfolioSub} result={result} userPortfolioCount={portfolioCount} refreshKey={portfolioVersion} onUploaded={handlePortfolioUploaded} onSelectTicker={openStock} onLogIn={account.available && !account.user ? () => goTo("account") : null} />}
+            {tab === "portfolio" && <PortfolioPage initialSub={portfolioSub} result={result} userPortfolioCount={portfolioCount} refreshKey={portfolioVersion} onUploaded={handlePortfolioUploaded} onSelectTicker={openStock} onLogIn={account.google && !account.user ? () => goTo("account") : null} />}
             {tab === "account" && <AccountPage account={account} onLoggedIn={handleLoggedIn} onChange={handleAccountChanged} points={result.terrain?.points} />}
             {tab === "ipo" && <IPOTab />}
             {tab === "analyst" && <AIAnalysis result={result} newsData={newsData} />}
