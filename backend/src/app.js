@@ -16,6 +16,7 @@ import iposRouter from "./api/ipos.js";
 import aiRouter from "./api/ai.js";
 import filingsRouter from "./api/filings.js";
 import paperLedgerRouter from "./api/paperLedger.js";
+import alertsRouter from "./api/alerts.js";
 import { errorMiddleware } from "./api/_utils.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -68,12 +69,13 @@ function createApp() {
   app.use("/api/ai", aiRouter);
   app.use("/api/filings", filingsRouter);
   app.use("/api/paper-ledger", paperLedgerRouter);
+  app.use("/api/alerts", alertsRouter);
 
   // Serve built Vite SPA when present (enables single-service Cloud Run deploys)
   const indexHtml = join(FRONTEND_DIST_DIR, "index.html");
   if (existsSync(indexHtml)) {
     app.use(express.static(FRONTEND_DIST_DIR));
-    app.get(/^(?!\/api(?:\/|$)).*/, (req, res) => res.sendFile(indexHtml));
+    app.get(/^(?!\/(?:api|assets)(?:\/|$)).*/, (req, res) => res.sendFile(indexHtml));
   }
 
   app.use(errorMiddleware);

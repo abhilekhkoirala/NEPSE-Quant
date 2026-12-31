@@ -33,6 +33,7 @@ coverage/
 # Exclude heavy ML/scraper archives, raw PDFs, tests, and local Dockerfiles (Starter Tier uses --no-build)
 /backend/Dockerfile
 /backend/.dockerignore
+/alerts-worker/
 /backend/ml/
 /backend/scrapers/
 /backend/tests/

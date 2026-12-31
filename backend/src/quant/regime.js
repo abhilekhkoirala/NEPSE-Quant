@@ -292,10 +292,12 @@ function computeTrendGate(benchmarkRets, { maLen = 50, band = 0.015, confirmDays
   let runningSum = 0;
   let lastPctVsMA = 0;
 
+  let prevState = state;
   // Evaluate k = 0..nD:
   //   k < nD gives the causal gate active during trading day `k` (using P[0..k]).
   //   k === nD gives the live post-close state after the final observed day `nD - 1`.
   for (let k = 0; k <= nD; k++) {
+    if (k === nD) prevState = state;
     runningSum += P[k];
     if (k >= safeMA) {
       runningSum -= P[k - safeMA];
@@ -338,6 +340,10 @@ function computeTrendGate(benchmarkRets, { maLen = 50, band = 0.015, confirmDays
     states,
     switches,
     currentState: state,
+    prevState,
+    upStreak,
+    downStreak,
+    confirmDays: safeConfirm,
     currentScale: state === "bull" ? 1.0 : safeBearFloor,
     pctVsMA: +(lastPctVsMA * 100).toFixed(2),
     maLen: safeMA,

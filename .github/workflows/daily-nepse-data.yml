@@ -46,6 +46,7 @@ jobs:
           npm --prefix backend ci --omit=dev
 
       - name: Seed from existing data-snapshot branch (preserves Brain 2, paper ledger & history)
+        id: seed
         run: |
           mkdir -p backend/data
           if git ls-remote --exit-code --heads origin data-snapshot >/dev/null 2>&1; then
@@ -56,6 +57,11 @@ jobs:
           else
             echo "No existing data-snapshot branch yet — starting fresh."
           fi
+          prev_date=""
+          if [ -f backend/data/nepse_prices.csv ]; then
+            prev_date=$(tail -n 1 backend/data/nepse_prices.csv | cut -d',' -f1 | tr -d '\r\n ')
+          fi
+          echo "prev_price_date=$prev_date" >> "$GITHUB_OUTPUT"
 
       # An incomplete scrape keeps yesterday's files, the rest of the snapshot is still
       # published, and the last step then marks the run as failed.
@@ -128,6 +134,16 @@ jobs:
           GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           export GIT_CONFIG_VALUE_0
           bash .github/scripts/publish_snapshot.sh "$REPO_URL" backend/data
+
+      - name: Send Telegram daily close wrap (best-effort, skips holidays)
+        if: ${{ steps.prices.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WATCHLIST_TICKERS: ${{ secrets.WATCHLIST_TICKERS }}
+          PREV_PRICE_DATE: ${{ steps.seed.outputs.prev_price_date }}
+        run: node backend/scripts/send_daily_digest.js
 
       - name: Report incomplete data
         if: ${{ steps.prices.outcome == 'failure' || steps.ledger.outcome == 'failure' }}
