@@ -54,8 +54,10 @@ function createFirestoreStore({ fetchImpl = (...a) => fetch(...a), database = "(
     if (res.ok) return { json };
     const status = json.error?.status || "", message = json.error?.message || `HTTP ${res.status}`;
     // A missing database is also "not found", but it is a setup problem.
-    if (status === "NOT_FOUND" && !/database/i.test(message)) return { missing: true };
-    if (status === "FAILED_PRECONDITION" && !/database|api/i.test(message)) return { conflict: true };
+    // Match whole word "database" so "/databases/<id>/documents/..." in real
+    // Firestore document-not-found messages is not misclassified as a missing DB.
+    if (status === "NOT_FOUND" && !/\bdatabase\b/i.test(message)) return { missing: true };
+    if (status === "FAILED_PRECONDITION" && !/\b(?:database|api)\b/i.test(message)) return { conflict: true };
     if (status === "ALREADY_EXISTS") return { conflict: true };
     throw new Error(`Firestore ${method} failed: ${message}`);
   }

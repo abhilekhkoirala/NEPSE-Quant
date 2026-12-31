@@ -192,7 +192,7 @@ test("The Firestore store reads, writes and notices conflicts", async () => {
     if (url.includes("/token")) return reply(200, { access_token: "t", expires_in: 3600 });
     assert.equal(o.headers.Authorization, "Bearer t");
     const u = new URL(url), d = docs.get(u.pathname), q = u.searchParams;
-    if (o.method === "GET") return d ? reply(200, d) : reply(404, { error: { status: "NOT_FOUND", message: "Document not found." } });
+    if (o.method === "GET") return d ? reply(200, d) : reply(404, { error: { status: "NOT_FOUND", message: `Document "${u.pathname.replace(/^\/v1\//, "")}" not found.` } });
     if (o.method === "DELETE") { docs.delete(u.pathname); return reply(200, {}); }
     if (q.get("currentDocument.exists") === "false" && d) return reply(409, { error: { status: "ALREADY_EXISTS", message: "Document already exists" } });
     if (q.has("currentDocument.updateTime") && q.get("currentDocument.updateTime") !== d?.updateTime) return reply(400, { error: { status: "FAILED_PRECONDITION", message: "the stored version does not match" } });
