@@ -20,7 +20,7 @@ const MAX_ROWS = 24;
 
 // Your holdings against the model: the headline and the drawing say how far
 // apart they are, and the tabs hold the tools to close the gap.
-function PortfolioPage({ result, userPortfolioCount, refreshKey, onUploaded, initialSub, onSelectTicker }) {
+function PortfolioPage({ result, userPortfolioCount, refreshKey, onUploaded, initialSub, onSelectTicker, onLogIn = null }) {
   const has = userPortfolioCount > 0;
   const [sub, setSub] = useState(initialSub || "bridge");
   const [trades, setTrades] = useState({ data: null, error: null });
@@ -55,10 +55,11 @@ function PortfolioPage({ result, userPortfolioCount, refreshKey, onUploaded, ini
 
   return (
     <div>
-      <PageHeader title={title} subtitle={subtitle} />
+      <PageHeader title={title} subtitle={<>{subtitle}{has && onLogIn && <> <button type="button" className="link" onClick={onLogIn}>Log in</button> to keep it on all your devices.</>}</>} />
       {has ? rows.length > 0 && <GapChart rows={rows} /> : (<>
         <PortfolioUpload onUploaded={onUploaded} />
         <p className="note">Use a CSV file with the columns Scrip and Current Balance, as most NEPSE brokers export it.</p>
+        {onLogIn && <p className="note"><button type="button" className="link" onClick={onLogIn}>Log in</button> to keep it on all your devices.</p>}
       </>)}
 
       {has ? (<>

@@ -11,6 +11,7 @@ import { saveLastVisit } from "./lib/lastVisit.js";
 import { Signals } from "./features/signals/Signals.jsx";
 import { Regime } from "./features/regime/Regime.jsx";
 import { PortfolioPage } from "./features/portfolio/PortfolioPage.jsx";
+import { AccountPage } from "./features/account/AccountPage.jsx";
 import { IPOTab } from "./features/ipo/IPOTab.jsx";
 import { AIAnalysis } from "./features/ai/AIAnalysis.jsx";
 import { StockTearsheet } from "./features/stock/StockTearsheet.jsx";
@@ -20,6 +21,7 @@ import regimeApi from "./lib/api/regime.js";
 import backtestsApi from "./lib/api/backtests.js";
 import newsApi from "./lib/api/news.js";
 import portfolioApi from "./lib/api/portfolio.js";
+import accountApi from "./lib/api/account.js";
 import { DEFAULT_PARAMS } from "./lib/api/defaultParams.js";
 
 const TABS = [
@@ -107,6 +109,7 @@ export default function App() {
   const [newsData, setNewsData] = useState([]);
   const [portfolioCount, setPortfolioCount] = useState(0);
   const [portfolioVersion, setPortfolioVersion] = useState(0);
+  const [account, setAccount] = useState({ available: false, user: null });
 
   useEffect(() => {
     const onPopState = () => setActiveStock(parseStockPath(window.location.pathname));
@@ -167,6 +170,8 @@ export default function App() {
       setRunning(false);
     }
   }, []);
+
+  useEffect(() => { accountApi.get().then(setAccount).catch(() => {}); }, []);
 
   useEffect(() => {
     async function boot() {
@@ -233,7 +238,22 @@ export default function App() {
     setPortfolioVersion(v => v + 1);
     const holdings = await portfolioApi.getHoldings().catch(() => null);
     if (holdings) setPortfolioCount(holdings.count);
+    accountApi.get().then(setAccount).catch(() => {});
   }, []);
+
+  // Someone logged in, logged out or deleted their holdings: nothing that
+  // belonged to the previous state may stay on the screen.
+  const handleAccountChanged = useCallback(async next => {
+    setAccount(next);
+    setPortfolioCount(next.user?.holdings ?? 0);
+    setPortfolioVersion(v => v + 1);
+    const composed = await fetchComposedResult().catch(() => null);
+    if (composed) { setResult(composed); setParams(composed.params); }
+  }, []);
+  const handleLoggedIn = useCallback(async next => {
+    await handleAccountChanged(next);
+    goTo("portfolio");
+  }, [handleAccountChanged, goTo]);
 
   if (fatalError) {
     return (<div style={{ minHeight: "100vh", background: K.bg, display: "flex", alignItems: "center", justifyContent: "center", padding: SP.xl }}>
@@ -250,6 +270,8 @@ export default function App() {
 
   if (!result) return <Loading phase={status.phase} pct={status.pct} tabs={TABS} />;
 
+  const accountTab = account.available ? { id: "account", navLabel: account.user ? "Account" : "Log in" } : null;
+
   return (<div className="app-shell" style={{ minHeight: "100vh", background: K.bg, fontFamily: K.fontUI, color: K.text }}>
     <header className="topbar">
       <button type="button" className="topbar-brand" onClick={() => goTo("today")} style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: 0 }}>
@@ -258,8 +280,9 @@ export default function App() {
       <nav className="topbar-nav" aria-label="Main">
         {TABS.map(t => <NavItem key={t.id} label={t.navLabel} active={!activeStock && t.id === tab} onClick={() => goTo(t.id)} />)}
       </nav>
-      <PhoneMenu tabs={TABS} current={activeStock ? null : tab} onPick={goTo} />
+      <PhoneMenu tabs={accountTab ? [...TABS, accountTab] : TABS} current={activeStock ? null : tab} onPick={goTo} />
       {result.asOfDate && <span className="topbar-status">Prices from {shortDate(result.asOfDate)}</span>}
+      {accountTab && <button type="button" className="topbar-account" aria-current={!activeStock && tab === "account" ? "page" : undefined} onClick={() => goTo("account")}>{accountTab.navLabel}</button>}
     </header>
 
     <main className="workspace">
@@ -280,7 +303,8 @@ export default function App() {
             {tab === "backtest" && <BacktestPage result={result} params={params} setParams={setParams} onRun={runPipeline} running={running} lastRun={formatComputedAt(result.computedAt)} />}
             {tab === "signals" && <Signals result={result} onSelectTicker={openStock} />}
             {tab === "regime" && <Regime result={result} onSelectTicker={openStock} onFilingsRefreshed={handleFilingsRefreshed} />}
-            {tab === "portfolio" && <PortfolioPage initialSub={portfolioSub} result={result} userPortfolioCount={portfolioCount} refreshKey={portfolioVersion} onUploaded={handlePortfolioUploaded} onSelectTicker={openStock} />}
+            {tab === "portfolio" && <PortfolioPage initialSub={portfolioSub} result={result} userPortfolioCount={portfolioCount} refreshKey={portfolioVersion} onUploaded={handlePortfolioUploaded} onSelectTicker={openStock} onLogIn={account.available && !account.user ? () => goTo("account") : null} />}
+            {tab === "account" && <AccountPage account={account} onLoggedIn={handleLoggedIn} onChange={handleAccountChanged} points={result.terrain?.points} />}
             {tab === "ipo" && <IPOTab />}
             {tab === "analyst" && <AIAnalysis result={result} newsData={newsData} />}
           </>

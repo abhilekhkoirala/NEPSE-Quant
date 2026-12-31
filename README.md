@@ -122,7 +122,12 @@ Automated daily snapshots run via GitHub Actions ([`.github/workflows/daily-neps
 | `/api/backtests` | `POST` | Run the full quant pipeline |
 | `/api/backtests/current` | `GET` | Latest cached pipeline result |
 | `/api/backtests/current/risk-band` | `GET` | Block-bootstrap equity confidence band |
-| `/api/portfolio/holdings` | `GET` | Your uploaded portfolio with live pricing (kept per browser, in memory, for 12 hours) |
+| `/api/portfolio/holdings` | `GET` | Your uploaded portfolio with live pricing (saved to your account when logged in, otherwise kept per browser, in memory, for 12 hours) |
+| `/api/account` | `GET` | Whether login is set up, and who is logged in |
+| `/api/account/code` | `POST` | Email a 6-digit login code |
+| `/api/account/login` | `POST` | Log in with the code (90-day session cookie) |
+| `/api/account/logout` | `POST` | End this browser's session |
+| `/api/account/delete-holdings` | `POST` | Delete the saved portfolio |
 | `/api/portfolio/upload` | `POST` | Upload portfolio CSV (supports optional `WACC`, `Holding Days`) |
 | `/api/portfolio/optimal-holdings` | `GET` | Target whole-share allocation |
 | `/api/portfolio/cash-allocation` | `POST` | Deploy fresh cash across top-N signals |
@@ -158,9 +163,17 @@ npm run build && npm start
 ```
 The root `.gcloudignore` and `package.json` (`npm start`) support single-service **Google Cloud Run** (`--no-build --base-image=nodejs22`) deployments directly from the repository root.
 
+### Login (optional)
+Login is hidden until all of this is set up on the Cloud Run service:
+1. Create a **Firestore** database (Native mode, *production mode* rules) in the same Google Cloud project. The server uses its own service account, so there is no key. If the database is not called `(default)`, set `FIRESTORE_DATABASE` to its name.
+2. Create an [app password](https://myaccount.google.com/apppasswords) for the Gmail address that will send the codes (needs 2-Step Verification). A separate address for the site is best, because people see it.
+3. Set `LOGIN_EMAIL_USER` and `LOGIN_EMAIL_PASSWORD` on the service. Never commit them.
+
+To try it locally, run the backend with `LOGIN_DEV=true`: accounts stay in memory and codes are printed in the terminal.
+
 ### Running Tests & Checks
 ```bash
-# Node quant, execution, alerts & API regression tests (60 tests)
+# Node quant, execution, alerts, login & API regression tests (67 tests)
 npm --prefix backend test
 
 # Python ML parser, cache, verifier & scraper regression tests (31 tests)

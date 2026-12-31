@@ -429,7 +429,7 @@ a.news-row:hover .news-title{ color: var(--accent); }
 .menu-pages button[aria-current="page"]{ color: var(--accent); }
 
 @media (max-width: 767px){
-  .topbar .topbar-nav{ display: none; }
+  .topbar .topbar-nav, .topbar-account{ display: none; }
   .topbar > .menu-open{ display: block; }
   .topbar-status{ order: 4; width: 100%; margin: 0; }
   .calm-lead{ font-size: 21px; }
@@ -452,3 +452,19 @@ a.news-row:hover .news-title{ color: var(--accent); }
   .news-row{ display: block; }
   .news-title{ display: block; font-size: 17px; }
 }
+
+/* ---------- log in and account ---------- */
+.topbar-account{ flex-shrink: 0; min-height: 44px; margin-left: -8px; padding: 0; background: none; border: none; font: 400 15px var(--font-ui); color: var(--accent); cursor: pointer; }
+.topbar-account[aria-current="page"]{ color: var(--text); font-weight: 600; }
+.account-page{ display: flex; flex-direction: column; justify-content: space-between; gap: 48px; min-height: calc(100vh - 68px - 40px); margin-bottom: -96px; }
+.account-art .mountains{ height: 330px; }
+.login{ max-width: 480px; }
+.login input{ display: block; width: 100%; min-height: 56px; padding: 0; background: none; border: none; border-bottom: 1px solid var(--border-strong); border-radius: 0; color: var(--text); font: 300 22px var(--font-ui); }
+.login input:focus-visible{ outline: none; border-bottom-color: var(--accent); box-shadow: 0 1px 0 var(--accent); }
+.login input::placeholder{ color: var(--text-muted); }
+.login .btn{ margin-top: 24px; }
+.login .login-code{ max-width: 300px; min-height: 76px; font-size: 52px; font-weight: 200; letter-spacing: 0.12em; font-variant-numeric: tabular-nums; }
+.login .login-code::placeholder{ color: var(--border-strong); }
+.login-message{ min-height: 24px; margin: 16px 0 0; color: var(--text); }
+.account{ max-width: 980px; }
+@media (max-width: 767px){ .account-art .mountains{ height: 230px; } .login .btn{ width: 100%; justify-content: center; } }

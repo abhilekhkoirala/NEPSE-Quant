@@ -22,6 +22,13 @@ const MAX_CSV_CHARS = 500_000;
 
 const router = Router();
 
+// Logged in, but the account can't be read right now: say so, instead of
+// showing an empty portfolio or saving an upload somewhere else.
+router.use((req, res, next) => {
+  if (req.accountUnavailable) return sendError(res, 503, "ACCOUNT_UNAVAILABLE", "Your saved portfolio can't be reached right now. Please try again in a minute.");
+  next();
+});
+
 function handlePipelineError(err, res) {
   if (err.code === "NO_PIPELINE_RESULT") { sendError(res, 409, err.code, err.message); return true; }
   return false;
@@ -38,7 +45,7 @@ router.get("/holdings", (req, res) => {
 // non-quote-aware split(",")) with the same quote-aware parser the
 // default portfolio.csv load path always used — see
 // dataService.parsePortfolioCSV.
-router.post("/upload", (req, res) => {
+router.post("/upload", asyncRoute(async (req, res) => {
   const csv = req.body?.csv;
   if (typeof csv !== "string" || !csv.trim()) {
     return sendError(res, 400, "BAD_REQUEST", "Body must include a non-empty `csv` string.");
@@ -50,9 +57,9 @@ router.post("/upload", (req, res) => {
   if (holdings.length === 0) {
     return sendError(res, 422, "UNPARSEABLE_CSV", "Could not find Scrip / Current Balance columns in that CSV.");
   }
-  updateVisitor(req, res, { portfolio: holdings });
+  await updateVisitor(req, res, { portfolio: holdings });
   res.json({ ok: true, count: holdings.length });
-});
+}));
 
 // GET /api/portfolio/optimal-holdings
 router.get("/optimal-holdings", asyncRoute(async (req, res) => {
