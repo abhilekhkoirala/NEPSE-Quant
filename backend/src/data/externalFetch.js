@@ -32,11 +32,6 @@ const BROWSER_HEADERS = {
   "Accept-Language": "en-US,en;q=0.9",
 };
 
-async function fetchMerolaganiPrice(symbol) {
-  const profile = await fetchMerolaganiProfile(symbol);
-  return profile ? profile.price : null;
-}
-
 // Fetches price, P/E ratio, and ROE from the merolagani CompanyDetail page.
 async function fetchMerolaganiProfile(symbol) {
   const { profile } = await fetchMerolaganiProfileWithReason(symbol);
@@ -124,4 +119,4 @@ async function fetchMerolaganiProfileCachedWithReason(symbol) {
   return result;
 }
 
-export { isTickerSymbol, fetchMerolaganiPrice, fetchMerolaganiProfile, fetchMerolaganiProfileCached, fetchMerolaganiProfileCachedWithReason };
+export { isTickerSymbol, fetchMerolaganiProfile, fetchMerolaganiProfileCached, fetchMerolaganiProfileCachedWithReason };

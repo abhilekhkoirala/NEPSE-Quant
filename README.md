@@ -160,10 +160,10 @@ The root `.gcloudignore` and `package.json` (`npm start`) support single-service
 
 ### Running Tests & Checks
 ```bash
-# Node quant, execution & API regression tests (53 tests)
+# Node quant, execution, alerts & API regression tests (60 tests)
 npm --prefix backend test
 
-# Python ML parser, cache, verifier & scraper regression tests (32 tests)
+# Python ML parser, cache, verifier & scraper regression tests (31 tests)
 python3 -m unittest backend/tests/test_ml_and_scrapers.py -v
 
 # SFT/GRPO pipeline self-test & syntax check

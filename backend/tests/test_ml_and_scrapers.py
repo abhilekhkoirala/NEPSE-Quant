@@ -25,10 +25,8 @@ Covers every Critical, High-regression (R1-R5), and Moderate audit finding
   - M9, M11, M12, M13, M14, M16, M17, M18, M19.
 """
 
-import contextlib
 import importlib
 import importlib.util
-import io
 import json
 import os
 import subprocess
@@ -752,10 +750,10 @@ class AuditRegressionTests(unittest.TestCase):
                         f.write(text)
                 return d
 
-            colab, modal_dir = adapter("drive", "weights-1"), adapter("vol", "weights-1")
+            colab, other_dir = adapter("drive", "weights-1"), adapter("other", "weights-1")
             retrained = adapter("retrained", "weights-2")
             label = crdi.model_label("base", colab)
-            self.assertEqual(label, crdi.model_label("base", modal_dir), "same adapter, different folder")
+            self.assertEqual(label, crdi.model_label("base", other_dir), "same adapter, different folder")
             self.assertNotEqual(label, crdi.model_label("base", retrained))
             self.assertEqual(crdi.model_label("base"), "base")
 
@@ -947,8 +945,7 @@ class AuditRegressionTests(unittest.TestCase):
 
 
 class SnapshotPublishTests(unittest.TestCase):
-    """GitHub Actions and Modal both write the data-snapshot branch. These run the
-    real publishing code against a local git repository."""
+    """Verify publish_snapshot.sh and sync_filing_features.py against a local bare git repo."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -957,17 +954,7 @@ class SnapshotPublishTests(unittest.TestCase):
         self.remote = os.path.join(self.tmp, "remote.git")
         subprocess.run(["git", "init", "-q", "--bare", self.remote], check=True)
         self.data = os.path.join(self.tmp, "actions")
-        self.modal_data = os.path.join(self.tmp, "modal")
         os.makedirs(self.data)
-        os.makedirs(self.modal_data)
-        # modal is not installed here: every decorator just returns the function
-        fake = mock.MagicMock()
-        fake.App.return_value.function.return_value = lambda f: f
-        fake.App.return_value.local_entrypoint.return_value = lambda f: f
-        sys.modules.pop("modal_daily_brain2", None)
-        with mock.patch.dict(sys.modules, {"modal": fake}):
-            self.modal = importlib.import_module("modal_daily_brain2")
-        self.addCleanup(sys.modules.pop, "modal_daily_brain2", None)
 
     def features(self, folder, mode, age_days):
         at = (datetime.now(timezone.utc) - timedelta(days=age_days)).isoformat()
@@ -984,7 +971,19 @@ class SnapshotPublishTests(unittest.TestCase):
         return subprocess.run(["bash", script, self.remote, self.data], capture_output=True, text=True,
                               env={**os.environ, "RETRY_SECONDS": "0", "BRAIN2_FEATURES_URL": ""})
 
-    def test_c2_actions_keeps_modal_features_pushed_during_its_run(self):
+    def push_external_features(self, mode, age_days):
+        """Simulate an external Brain 2 (e.g. Colab) push to data-snapshot."""
+        work = os.path.join(self.tmp, "external_clone")
+        subprocess.run(["git", "clone", "-q", "--depth=1", "--branch", "data-snapshot", self.remote, work], check=True)
+        at = self.features(os.path.join(work, "data"), mode, age_days)
+        subprocess.run(["git", "-C", work, "config", "user.name", "brain2-test"], check=True)
+        subprocess.run(["git", "-C", work, "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", work, "add", "data/nepse_filing_features.json"], check=True)
+        subprocess.run(["git", "-C", work, "commit", "-q", "-m", "external brain2"], check=True)
+        subprocess.run(["git", "-C", work, "push", "-q", "origin", "data-snapshot"], check=True)
+        return at
+
+    def test_actions_keeps_newer_external_features_and_caps_history(self):
         with open(os.path.join(self.data, "nepse_prices.csv"), "w") as f:
             f.write("day 1")
         os.makedirs(os.path.join(self.data, "filings_history"))
@@ -995,9 +994,8 @@ class SnapshotPublishTests(unittest.TestCase):
         first = self.publish_actions()
         self.assertEqual(first.returncode, 0, first.stderr)
 
-        # Modal pushes today's extraction while Actions is still scraping
-        newest = self.features(self.modal_data, "inkling-2 (x)", 0)
-        self.modal._publish_features_to_snapshot(self.modal_data, "", repo_url=self.remote)
+        # External Brain 2 run pushes today's extraction before the next Actions run
+        newest = self.push_external_features("inkling-2 (x)", 0)
         self.assertEqual(self.published("nepse_prices.csv"), "day 1")
 
         with open(os.path.join(self.data, "nepse_prices.csv"), "w") as f:
@@ -1009,32 +1007,6 @@ class SnapshotPublishTests(unittest.TestCase):
         names = subprocess.run(["git", "--git-dir", self.remote, "ls-tree", "--name-only", "data-snapshot:data/filings_history"],
                                check=True, capture_output=True, text=True).stdout.split()
         self.assertEqual((len(names), names[0]), (60, "2026-10-01_000010.json"))
-
-    def test_c2_modal_retries_when_the_branch_moves(self):
-        self.features(self.data, "deterministic", 0)
-        self.assertEqual(self.publish_actions().returncode, 0)
-        self.features(self.modal_data, "inkling-2 (x)", 0)
-        real_run, raced = self.modal._run, []
-        def racing_run(cmd, **kwargs):
-            if cmd[:2] == ["git", "push"] and not raced:
-                raced.append(True)
-                with open(os.path.join(self.data, "nepse_prices.csv"), "w") as f:
-                    f.write("newer")
-                self.assertEqual(self.publish_actions().returncode, 0)
-            return real_run(cmd, **kwargs)
-        with mock.patch.object(self.modal, "_run", racing_run), mock.patch.object(self.modal.time, "sleep"):
-            self.modal._publish_features_to_snapshot(self.modal_data, "", repo_url=self.remote)
-        self.assertEqual(self.published("nepse_prices.csv"), "newer")
-        self.assertIn("inkling-2", self.published("nepse_filing_features.json"))
-
-    def test_c3_token_stays_out_of_commands_and_outages_are_not_a_new_repo(self):
-        env = self.modal._git_env("ghp_secret")
-        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), self.assertRaises(subprocess.CalledProcessError) as err:
-            self.modal._publish_features_to_snapshot(self.modal_data, "ghp_secret", repo_url=self.remote + "-gone", attempts=1)
-        self.assertNotIn("ghp_secret", out.getvalue() + str(err.exception))
-        self.assertNotIn("git init", out.getvalue())
 
     def test_feature_file_choice(self):
         path = os.path.join(ROOT, "..", ".github", "scripts", "sync_filing_features.py")

@@ -2,9 +2,9 @@
 # Publish the data folder as the single commit on the data-snapshot branch.
 # Usage: publish_snapshot.sh <repo-url> <data-dir>
 #
-# The Modal Brain 2 job pushes to the same branch. The push only succeeds if the
-# branch is still at the commit we looked at; otherwise take Modal's newer features
-# and try again.
+# External Brain 2 runs (e.g., Colab) may push to the same branch. The push only
+# succeeds if the branch is still at the commit we looked at; otherwise take the
+# newer Brain 2 features and try again.
 set -euo pipefail
 
 REPO_URL="$1"

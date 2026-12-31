@@ -67,8 +67,8 @@ def model_label(model_id: str, adapter_dir: str = "") -> str:
     """Name stored with every extraction and used as the cache key.
 
     An adapter is identified by a hash of its contents, not by its folder or file
-    times: Colab and Modal keep the same adapter in different folders, a git clone
-    resets file times, and retrained weights must never reuse old extractions.
+    times: different runtimes may mount the same adapter in different folders, a git
+    clone resets file times, and retrained weights must never reuse old extractions.
     """
     if not adapter_dir:
         return model_id

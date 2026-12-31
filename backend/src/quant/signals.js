@@ -69,51 +69,6 @@ function ensembleSignal(rets, te, dA, dS, corrCache = null, dates = null) {
   return combined;
 }
 
-function meanReversionSignal(rets, te, lookback = 20) {
-  const ts = Math.max(0, te - lookback);
-  const active = [];
-  const scores = rets.map(r => {
-    let s = 0, cnt = 0;
-    for (let t = ts; t < te; t++) {
-      if (Number.isFinite(r[t])) { s += r[t]; cnt++; }
-    }
-    active.push(cnt >= 2);
-    return cnt >= 2 ? -s : 0;
-  });
-  return zscore(scores, active);
-}
-
-function momentumSignal(rets, te, lookback = 60) {
-  const ts = Math.max(0, te - lookback);
-  const active = [];
-  const scores = rets.map(r => {
-    let s = 0, cnt = 0;
-    for (let t = ts; t < te; t++) {
-      if (Number.isFinite(r[t])) { s += r[t]; cnt++; }
-    }
-    active.push(cnt >= 5);
-    return cnt >= 5 ? s : 0;
-  });
-  return zscore(scores, active);
-}
-
-function reversionSignal(rets, te, lookback = 5) {
-  const ts = Math.max(0, te - lookback);
-  const active = [];
-  const scores = rets.map(r => {
-    const vals = [];
-    for (let t = ts; t < te; t++) {
-      if (Number.isFinite(r[t])) vals.push(r[t]);
-    }
-    if (vals.length < 2) { active.push(false); return 0; }
-    active.push(true);
-    const mu = vals.reduce((a, b) => a + b, 0) / vals.length;
-    const vol = Math.sqrt(vals.reduce((a, b) => a + (b - mu) ** 2, 0) / vals.length) || 1e-9;
-    return -vals.reduce((a, b) => a + b, 0) / vol;
-  });
-  return zscore(scores, active);
-}
-
 // Adaptive gradient quality filter: penalises tail volatility relative to the
 // current cross-sectional median volatility (so thresholds auto-adjust if
 // NEPSE shifts into a higher- or lower-vol regime) plus negative return skew.
@@ -144,54 +99,6 @@ function qualityFilter(rets, te, lookback = 40) {
     if (st.skew < -1.5) q *= 0.6;
     if (st.skew < -2.5) q *= 0.4;
     return q;
-  });
-}
-
-// Liquidity filter: penalise bottom 20% of tickers by recent trading activity.
-// Uses the fraction of non-zero finite return days as a proxy for turnover.
-// Returns a multiplier in [0.2, 1.0] per ticker.
-function liquidityFilter(rets, te, lookback = 60) {
-  const ts = Math.max(0, te - lookback);
-  const activity = rets.map(r => {
-    let finite = 0, nonzero = 0;
-    for (let t = ts; t < te; t++) {
-      if (Number.isFinite(r[t])) {
-        finite++;
-        if (Math.abs(r[t]) > 1e-7) nonzero++;
-      }
-    }
-    if (finite < 5) return 0;
-    return nonzero / finite;
-  });
-  const validAct = activity.filter(a => a > 0);
-  const sorted = (validAct.length > 0 ? validAct : activity).slice().sort((a, b) => a - b);
-  const p20 = sorted[Math.floor(sorted.length * 0.20)] ?? 0;
-  const p80 = sorted[Math.floor(sorted.length * 0.80)] ?? 1;
-  const range = p80 - p20 || 1e-9;
-  return activity.map(a => {
-    const norm = Math.max(0, Math.min(1, (a - p20) / range));
-    return 0.2 + 0.8 * norm; // floor at 0.2 so illiquid stocks shrink but aren't zeroed
-  });
-}
-
-// Low-cap focus filter: on NEPSE, share price is a reasonable proxy for relative market cap
-// (par value is standardised at Rs. 100; higher price -> larger market cap).
-// Tickers with price in the bottom 50% by last price get a 1.0 multiplier (full weight),
-// the top quartile gets 0.4, and the second quartile scales linearly in between.
-function lowCapFilter(lastPrices) {
-  if (!lastPrices || lastPrices.length === 0) return [];
-  const n = lastPrices.length;
-  const valid = lastPrices.filter(p => Number.isFinite(p) && p > 0);
-  if (valid.length === 0) return new Array(n).fill(1);
-  const sorted = [...valid].sort((a, b) => a - b);
-  const p50 = sorted[Math.floor(sorted.length * 0.50)] ?? 1;
-  const p75 = sorted[Math.floor(sorted.length * 0.75)] ?? p50;
-  const range = p75 - p50 || 1e-9;
-  return lastPrices.map(p => {
-    if (!Number.isFinite(p) || p <= 0) return 1;
-    if (p <= p50) return 1.0;
-    if (p >= p75) return 0.4;
-    return 1.0 - 0.6 * ((p - p50) / range);
   });
 }
 
@@ -391,40 +298,6 @@ function turnoverLiquidityMask(turnover, rets, te, activeMask, { lookback = 20, 
   return am.map((ok, i) => ok && medians[i] > 0 && medians[i] >= floor);
 }
 
-// Legacy continuous turnover multiplier kept exported for backwards compatibility.
-function turnoverLiquidityFilter(turnover, rets, te, lookback = 20) {
-  if (!turnover || turnover.length !== rets.length) {
-    return liquidityFilter(rets, te, 60);
-  }
-  const ts = Math.max(0, te - lookback);
-  const medians = turnover.map((row, i) => {
-    const vals = [];
-    for (let t = ts; t < te; t++) {
-      if (Number.isFinite(rets[i]?.[t])) {
-        const v = row[t];
-        vals.push(Number.isFinite(v) && v > 0 ? v : 0);
-      }
-    }
-    if (vals.length < 3) return 0;
-    vals.sort((a, b) => a - b);
-    return vals[Math.floor(vals.length / 2)];
-  });
-
-  const pos = medians.filter(v => v > 0).sort((a, b) => a - b);
-  if (pos.length < 5) return liquidityFilter(rets, te, 60);
-
-  const p20 = pos[Math.floor(pos.length * 0.20)] ?? 0;
-  const p60 = pos[Math.floor(pos.length * 0.60)] ?? p20;
-  const logP20 = Math.log1p(p20);
-  const logRange = Math.max(1e-6, Math.log1p(p60) - logP20);
-
-  return medians.map(m => {
-    if (m <= 0) return 0.10;
-    const norm = Math.max(0, Math.min(1, (Math.log1p(m) - logP20) / logRange));
-    return 0.20 + 0.80 * norm;
-  });
-}
-
 // LIVE PORTFOLIO ONLY — NEVER call inside historical walkForward() to guarantee zero lookahead!
 // Applies a bounded quality/value adjustment using current scraped Merolagani fundamentals
 // (ROE, EPS, P/E, P/B). Missing data scores 0 (neutral).
@@ -467,63 +340,9 @@ function fundamentalQualityOverlay(tickers, fundamentals) {
   return adj;
 }
 
-// 60-day cross-sectional sector contrarian rotation (inverted sector momentum).
-// On retail-driven NEPSE, overheated sectors consistently mean-revert over 2–3 months
-// (positive Spearman Rank IC in both H1 2021–24 and H2 2024–26).
-function sectorRotationSignal(rets, sectors, nSectors, te, lookback = 60) {
-  const mom = sectorMomentumSignal(rets, sectors, nSectors, te, lookback);
-  return mom.map(x => (Number.isFinite(x) ? -x : 0));
-}
-
-// Anti-hype quiet-accumulation + 60-day mean-reversion signal.
-// Avoids retail turnover/operator pump spikes (-log(avgTurnover20 / avgTurnover120))
-// blended equally with 60-day return mean-reversion; falls back to pure 60-day
-// reversion when turnover history is unavailable.
-function quietVolumeSignal(turnover, rets, te, shortWin = 20, longWin = 120) {
-  const nS = rets.length;
-  const rev60 = meanReversionSignal(rets, te, 60);
-  if (!turnover || turnover.length !== nS) return rev60;
-
-  const tsS = Math.max(0, te - shortWin);
-  const tsL = Math.max(0, te - longWin);
-  const active = new Array(nS).fill(false);
-  const scores = new Array(nS).fill(0);
-
-  for (let i = 0; i < nS; i++) {
-    const row = turnover[i];
-    if (!row) continue;
-    let sShort = 0, cShort = 0, sLong = 0, cLong = 0;
-    for (let t = tsL; t < te; t++) {
-      const v = row[t];
-      if (Number.isFinite(v) && v > 0) {
-        sLong += v;
-        cLong++;
-        if (t >= tsS) {
-          sShort += v;
-          cShort++;
-        }
-      }
-    }
-    if (cShort >= 5 && cLong >= 20 && sShort > 0 && sLong > 0) {
-      active[i] = true;
-      scores[i] = -Math.log((sShort / cShort) / (sLong / cLong));
-    }
-  }
-
-  const hasAny = active.some(Boolean);
-  if (!hasAny) return rev60;
-  const qz = zscore(scores, active);
-  const blended = new Array(nS).fill(0);
-  for (let i = 0; i < nS; i++) {
-    blended[i] = active[i] ? (0.55 * qz[i] + 0.45 * rev60[i]) : rev60[i];
-  }
-  return zscore(blended, active);
-}
-
 export {
   zscore, activeMaskAt, applyFilterMultipliers,
-  ensembleSignal, meanReversionSignal, momentumSignal, reversionSignal,
-  lowVolSignal, near52wHighSignal, sectorMomentumSignal, sectorRotationSignal, quietVolumeSignal,
-  qualityFilter, liquidityFilter, turnoverLiquidityFilter, turnoverLiquidityMask, lowCapFilter,
+  ensembleSignal, lowVolSignal, near52wHighSignal, sectorMomentumSignal,
+  qualityFilter, turnoverLiquidityMask,
   fundamentalQualityOverlay, stockVols, estimateBetas,
 };

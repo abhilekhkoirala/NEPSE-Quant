@@ -333,7 +333,7 @@ function shouldAcceptRemoteFilingFeatures(localFeat, remoteFeat, { force = false
   if (!Number.isFinite(remoteTs)) return !Number.isFinite(localTs) && (remoteIsLLM || !localIsLLM);
   if (!Number.isFinite(localTs)) return remoteIsLLM || !localIsLLM;
 
-  // Inkling-2 wins over the deterministic parser, unless Modal/Colab stopped
+  // Inkling-2 wins over the deterministic parser, unless Colab stopped
   // running: after that many days fresh deterministic data beats a frozen LLM file.
   if (localIsLLM && !remoteIsLLM) return remoteTs - localTs > LLM_FEATURES_MAX_LAG_MS;
   if (remoteIsLLM && !localIsLLM) return localTs - remoteTs <= LLM_FEATURES_MAX_LAG_MS;

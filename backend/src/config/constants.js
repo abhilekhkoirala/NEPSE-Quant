@@ -1,6 +1,5 @@
 // Centralised tuning constants for the quant engine.
 const EWMA_LAMBDA = 0.94;  // EWMA decay factor for correlation estimation
-const REV_BLEND   = 0.12;  // base prior weight of 5-day reversion (adapted dynamically by trailing IC)
 
 // NEPSE resident individual Capital Gains Tax (CGT) rates effective 22 Sept 2026
 // (Nepal Gazette Vol. 76, Extraordinary Issue 40, Bhadra 31, 2083 B.S.):
@@ -20,7 +19,7 @@ function getCgtRates(dateStr = null, investorType = "individual") {
   const d = typeof dateStr === "string" && dateStr.length >= 10 ? dateStr.slice(0, 10) : null;
   if (!d || d >= "2026-09-22") {
     // Bhadra 31, 2083 Gazette (effective 22 Sept 2026)
-    return { shortTerm: 0.05, longTerm: 0.0375 };
+    return { shortTerm: CGT_SHORT_TERM_RATE, longTerm: CGT_LONG_TERM_RATE };
   }
   if (d >= "2026-07-17") {
     // FY 2083/84 initial budget window (17 July – 21 Sept 2026)
@@ -58,7 +57,6 @@ const FALLBACK_SEC_NAMES = ["Commercial Bank", "Finance", "Hydropower", "Non-Lif
 
 export {
   EWMA_LAMBDA,
-  REV_BLEND,
   CGT_SHORT_TERM_RATE,
   CGT_LONG_TERM_RATE,
   CGT_INSTITUTIONAL_RATE,
