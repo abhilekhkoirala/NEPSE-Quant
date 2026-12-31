@@ -3,7 +3,8 @@ name: Daily NEPSE Data & Filings Snapshot
 on:
   schedule:
     # Before the open: Mon-Fri at 03:25 UTC = 09:10 NPT, 1h50m ahead of the 11:00 open because
-    # GitHub often starts scheduled runs late. Refreshes news, IPOs and filings only.
+    # GitHub often starts scheduled runs late. Refreshes news, IPOs and filings only,
+    # then sends the Telegram heads-up.
     - cron: "25 3 * * 1-5"
     # After the close: Mon-Fri at 10:25 UTC = 16:10 NPT (NEPSE trading days since April 2026, ~70m after
     # the close and 20m after the Modal Brain 2 job)
@@ -47,8 +48,7 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Set up Node.js 22 (for daily paper ledger update)
-        if: ${{ env.RUN_MODE == 'full' }}
+      - name: Set up Node.js 22 (for the paper ledger and Telegram messages)
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -57,7 +57,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           pip install requests pandas beautifulsoup4 pypdf
-          if [ "$RUN_MODE" = "full" ]; then npm --prefix backend ci --omit=dev; fi
+          npm --prefix backend ci --omit=dev
 
       - name: Seed from existing data-snapshot branch (preserves Brain 2, paper ledger & history)
         id: seed
@@ -76,6 +76,8 @@ jobs:
             prev_date=$(tail -n 1 backend/data/nepse_prices.csv | cut -d',' -f1 | tr -d '\r\n ')
           fi
           echo "prev_price_date=$prev_date" >> "$GITHUB_OUTPUT"
+          # The heads-up compares against this to tell which headlines are new
+          cp backend/data/nepse_news.json "$RUNNER_TEMP/previous_news.json" || true
 
       # An incomplete scrape keeps yesterday's files, the rest of the snapshot is still
       # published, and the last step then marks the run as failed.
@@ -160,6 +162,15 @@ jobs:
           WATCHLIST_TICKERS: ${{ secrets.WATCHLIST_TICKERS }}
           PREV_PRICE_DATE: ${{ steps.seed.outputs.prev_price_date }}
         run: node backend/scripts/send_daily_digest.js
+
+      - name: Send Telegram heads-up before the open (best-effort)
+        if: ${{ env.RUN_MODE == 'before-open' }}
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WATCHLIST_TICKERS: ${{ secrets.WATCHLIST_TICKERS }}
+        run: PREV_NEWS_FILE="$RUNNER_TEMP/previous_news.json" node backend/scripts/send_heads_up.js
 
       - name: Report incomplete data
         if: ${{ steps.prices.outcome == 'failure' || steps.ledger.outcome == 'failure' }}

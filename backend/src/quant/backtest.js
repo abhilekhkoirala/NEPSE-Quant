@@ -730,6 +730,10 @@ async function walkForward(
     },
     trendGate: {
       currentState: trendGate.currentState,
+      prevState: trendGate.prevState,
+      upStreak: trendGate.upStreak,
+      downStreak: trendGate.downStreak,
+      confirmDays: trendGate.confirmDays,
       currentScale: trendGate.currentScale,
       pctVsMA: trendGate.pctVsMA,
       switches: trendGate.switches,

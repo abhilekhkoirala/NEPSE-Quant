@@ -1020,6 +1020,8 @@ class SnapshotPublishTests(unittest.TestCase):
         for script in ("scrape_nepse.py", "scrape_fundamentals.py", "update_paper_ledger.js", "send_daily_digest.js"):
             step = next(st for st in steps if script in st)
             self.assertRegex(step, r"\n        if: \$\{\{ env\.RUN_MODE == 'full'", script)
+        heads_up = next(st for st in steps if "send_heads_up.js" in st)
+        self.assertIn("if: ${{ env.RUN_MODE == 'before-open' }}", heads_up)
         for script in ("scrape_news.py", "scrape_ipo.py", "scrape_filings.py", "publish_snapshot.sh"):
             step = next(st for st in steps if script in st)
             self.assertNotIn("RUN_MODE", step, script)
