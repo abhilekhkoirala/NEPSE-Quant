@@ -37,10 +37,9 @@ Ideas for taking **NEPSE-Quant** ([n-quant.cloud.run](https://n-quant.cloud.run)
 
 ## 4. Alerts, Monitoring & Infrastructure
 
-- **Daily 4:15 PM NPT market digest (Telegram / Email)**: Send a concise post-close alert only when something actionable happens:
-  - Market regime change (`calm` ↔ `stress` ↔ `crisis`) or Trend Gate flip
-  - A stock in your portfolio hits its stop-loss or drops out of the rank buffer
-  - Brain 2 detects a red flag, lock-in expiry warning, or major bonus/right-share announcement on a held or top-ranked ticker
+- **Connect Telegram Bot for Daily Close Wrap & Intraday Alerts** *(code already live in `backend/scripts/send_daily_digest.js` and `alerts-worker/`)*:
+  - Create bot via `@BotFather` once Telegram access is ready, then add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` to GitHub Secrets (for the Mon–Fri post-close wrap) and Cloudflare Worker secrets (to switch the 5-min Worker from shadow-log mode to live delivery).
+  - Optional: add an alternative channel (Email / Discord / official Meta WhatsApp Cloud API) if Telegram remains inconvenient.
 - **Scraper health & freshness monitoring**: Surface the last successful scrape timestamp, per-source status (Merolagani, NRB, ShareSansar, NepseAlpha), and automatic retry notifications if a source breaks its HTML/API schema.
 - **User login so a portfolio follows you across devices**: Uploaded holdings and custom backtest settings are currently tied to one browser (an anonymous cookie, kept in server memory for up to 12 hours and lost on every restart or deploy). Add sign-in and save them per account, so the same portfolio shows on phone and laptop. Include sign-out and a way to delete saved holdings.
 - **Optional persistence & multi-portfolio support**: If expanding beyond a single personal workspace, add Firebase Auth + Firestore (or Postgres) for saved watchlists, multiple strategies (`Preserve` / `Balanced` / `Growth`), and personal trade journals.
@@ -49,7 +48,5 @@ Ideas for taking **NEPSE-Quant** ([n-quant.cloud.run](https://n-quant.cloud.run)
 
 ## 5. Product, UX & Performance
 
-- **Bundle code-splitting for Nepal mobile networks**: Split the ~704 kB JS bundle by route/chart (`Recharts`, `RegimeMountains`, `Analyst`) so `Today` loads near-instantly on mobile 4G.
-- **Per-stock research tearsheets (`/stock/:ticker`)**: Shareable single-stock view combining price history, 4-factor contribution breakdown, fundamentals, Brain 2 filing timeline, and sector correlation neighbors.
-- **Interactive Brain 2 catalyst feed**: Add filtering by catalyst type (`dividend`, `bonus_share`, `right_share_dilution`, `lockin_expiry`, `red_flag`) and direct links to the source Merolagani notice / NRB PDF on the `Regime` and `Signals` views.
 - **Nepali / English toggle**: Optional bilingual labels for key market concepts, NRB policy terms, and CGT explanations to make the tool accessible to a wider NEPSE audience.
+- *(Done)* Lean JS bundle (~281 kB after removing Recharts), shareable `/stock/:ticker` tearsheets, live out-of-sample paper-trading ledger, and filterable Brain 2 catalyst feed.

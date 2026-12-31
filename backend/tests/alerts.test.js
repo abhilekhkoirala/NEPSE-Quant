@@ -237,6 +237,22 @@ test("Cloudflare Worker enforces Mon-Fri NPT window, urgent cap bypass, and post
   assert.equal(store.get("sent:filing:500"), "1");
   assert.equal(store.get("last_ann_id"), "500");
 
+  // Shadow mode (no Telegram credentials): logs triggers to KV shadow_log:<date> and advances watermark
+  const shadowStore = new Map();
+  const shadowKv = {
+    get: async k => shadowStore.get(k) ?? null,
+    put: async (k, v) => { shadowStore.set(k, v); },
+  };
+  const shadowRes = await runIntradayCycle(
+    { BACKEND_URL: "https://n-quant.cloud.run", ALERTS_WEBHOOK_SECRET: "sec", ALERTS_KV: shadowKv },
+    { now: new Date("2026-12-31T06:30:00Z"), fetchImpl: okFetch }
+  );
+  assert.equal(shadowRes.ok, true);
+  assert.equal(shadowRes.mode, "shadow");
+  assert.equal(shadowRes.sentCount, 1);
+  assert.ok(shadowStore.has("shadow_log:2026-12-31"));
+  assert.equal(shadowStore.get("last_ann_id"), "500");
+
   // sendTelegramMessage unit test
   const tgOk = await sendTelegramMessage({
     botToken: "tok",

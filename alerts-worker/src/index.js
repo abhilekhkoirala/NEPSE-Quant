@@ -104,9 +104,10 @@ async function runIntradayCycle(env, { now = new Date(), force = false, fetchImp
   const secret = String(env.ALERTS_WEBHOOK_SECRET || "").trim();
   const botToken = String(env.TELEGRAM_BOT_TOKEN || "").trim();
   const chatId = String(env.TELEGRAM_CHAT_ID || "").trim();
-  if (!secret || !botToken || !chatId) {
-    console.error(JSON.stringify({ event: "misconfigured", hasSecret: Boolean(secret), hasBot: Boolean(botToken), hasChat: Boolean(chatId) }));
-    return { ok: false, error: "missing_secrets" };
+  const deliveryEnabled = Boolean(botToken && chatId);
+  if (!secret) {
+    console.error(JSON.stringify({ event: "misconfigured", hasSecret: false }));
+    return { ok: false, error: "missing_webhook_secret" };
   }
 
   const kv = env.ALERTS_KV;
@@ -154,17 +155,32 @@ async function runIntradayCycle(env, { now = new Date(), force = false, fetchImp
   );
 
   let sentMessageId = null;
+  const mode = deliveryEnabled ? "live" : "shadow";
   if (selected.length > 0) {
-    const htmlText = formatIntradayHtml(selected, payload.timeLabel || npt.timeLabel, backendUrl);
-    const tg = await sendTelegram(botToken, chatId, htmlText, fetchImpl);
-    if (!tg.ok) {
-      // Do NOT mark alerts sent or advance watermark on failed delivery!
-      console.error(JSON.stringify({ event: "telegram_failed", error: tg.error, attempted: selected.length }));
-      return { ok: false, error: tg.error };
+    if (deliveryEnabled) {
+      const htmlText = formatIntradayHtml(selected, payload.timeLabel || npt.timeLabel, backendUrl);
+      const tg = await sendTelegram(botToken, chatId, htmlText, fetchImpl);
+      if (!tg.ok) {
+        // Do NOT mark alerts sent or advance watermark on failed delivery!
+        console.error(JSON.stringify({ event: "telegram_failed", error: tg.error, attempted: selected.length }));
+        return { ok: false, error: tg.error };
+      }
+      sentMessageId = tg.messageId;
+    } else if (kv) {
+      // Shadow mode: log what would have been sent for review until Telegram is connected
+      const shadowKey = `shadow_log:${npt.date}`;
+      const prevRaw = await kv.get(shadowKey);
+      let prev = [];
+      try { prev = prevRaw ? JSON.parse(prevRaw) : []; } catch { prev = []; }
+      const entry = {
+        at: now.toISOString(),
+        timeLabel: payload.timeLabel || npt.timeLabel,
+        triggers: selected,
+      };
+      await kv.put(shadowKey, JSON.stringify([...prev, entry].slice(-40)), { expirationTtl: 14 * 24 * 60 * 60 });
     }
-    sentMessageId = tg.messageId;
 
-    // Mark sent ONLY after confirmed Telegram delivery
+    // Mark sent ONLY after confirmed delivery (or shadow log persistence)
     if (kv) {
       for (const t of selected) {
         const ttl = t.kind === "filing" ? FILING_DEDUP_TTL_SEC : MOVE_DEDUP_TTL_SEC;
@@ -176,13 +192,14 @@ async function runIntradayCycle(env, { now = new Date(), force = false, fetchImp
     }
   }
 
-  // Advance announcement watermark cleanly (seeds silently on first run, advances after delivery)
+  // Advance announcement watermark cleanly (seeds silently on first run, advances after delivery/shadow log)
   if (kv && Number.isFinite(payload.maxAnnouncementId) && payload.maxAnnouncementId > (lastSeenAnnouncementId || 0)) {
     await kv.put("last_ann_id", String(payload.maxAnnouncementId));
   }
 
   const summary = {
     event: "intraday_check_done",
+    mode,
     nptDate: npt.date,
     marketOpenToday: Boolean(payload.marketOpenToday),
     quotesParsed: payload.quotesParsed || 0,
@@ -197,11 +214,38 @@ async function runIntradayCycle(env, { now = new Date(), force = false, fetchImp
   return { ok: true, ...summary };
 }
 
+async function _constantTimeEqual(a, b) {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(String(a || ""))),
+    crypto.subtle.digest("SHA-256", enc.encode(String(b || ""))),
+  ]);
+  const va = new Uint8Array(ha);
+  const vb = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < va.length; i++) diff |= va[i] ^ vb[i];
+  return diff === 0;
+}
+
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const { pathname } = new URL(request.url);
     if (request.method === "GET" && pathname === "/health") {
-      return Response.json({ ok: true, service: "nepse-quant-alerts" });
+      const deliveryEnabled = Boolean(String(env.TELEGRAM_BOT_TOKEN || "").trim() && String(env.TELEGRAM_CHAT_ID || "").trim());
+      return Response.json({
+        ok: true,
+        service: "nepse-quant-alerts",
+        mode: deliveryEnabled ? "live" : "shadow",
+      });
+    }
+    if (request.method === "POST" && pathname === "/trigger") {
+      const expected = String(env.ALERTS_WEBHOOK_SECRET || "").trim();
+      const provided = String(request.headers.get("x-alert-secret") || "").trim();
+      if (!expected || !provided || !(await _constantTimeEqual(expected, provided))) {
+        return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      }
+      const res = await runIntradayCycle(env, { force: true });
+      return Response.json(res, { status: res.ok ? 200 : 502 });
     }
     return new Response("Not Found", { status: 404 });
   },
