@@ -41,7 +41,7 @@ Ideas for taking **NEPSE-Quant** ([n-quant.cloud.run](https://n-quant.cloud.run)
   - Create bot via `@BotFather` once Telegram access is ready, then add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` to GitHub Secrets (for the Mon–Fri post-close wrap) and Cloudflare Worker secrets (to switch the 5-min Worker from shadow-log mode to live delivery).
   - Optional: add an alternative channel (Email / Discord / official Meta WhatsApp Cloud API) if Telegram remains inconvenient.
 - **Scraper health & freshness monitoring**: Surface the last successful scrape timestamp, per-source status (Merolagani, NRB, ShareSansar, NepseAlpha), and automatic retry notifications if a source breaks its HTML/API schema.
-- **User login so a portfolio follows you across devices**: Uploaded holdings and custom backtest settings are currently tied to one browser (an anonymous cookie, kept in server memory for up to 12 hours and lost on every restart or deploy). Add sign-in and save them per account, so the same portfolio shows on phone and laptop. Include sign-out and a way to delete saved holdings.
+- *(Built, waiting for setup)* Google sign-in, with holdings and backtest settings saved per account, log out, and delete saved holdings. Login stays hidden until the setup in the README is done.
 - **Optional persistence & multi-portfolio support**: If expanding beyond a single personal workspace, add Firebase Auth + Firestore (or Postgres) for saved watchlists, multiple strategies (`Preserve` / `Balanced` / `Growth`), and personal trade journals.
 
 ---

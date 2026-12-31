@@ -127,7 +127,7 @@ router.post("/", asyncRoute(async (req, res) => {
   if (error) return sendError(res, 400, "INVALID_PARAMS", error);
   const result = await getOrRunCustom(params);
   const isCustom = result !== getCurrent();
-  if (isCustom || getVisitor(req)) updateVisitor(req, res, { params: isCustom ? params : null });
+  if (isCustom || getVisitor(req)?.params) await updateVisitor(req, res, { params: isCustom ? params : null });
   res.json(shapeBacktestResponse(result));
 }));
 

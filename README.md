@@ -122,7 +122,11 @@ Automated daily snapshots run via GitHub Actions ([`.github/workflows/daily-neps
 | `/api/backtests` | `POST` | Run the full quant pipeline |
 | `/api/backtests/current` | `GET` | Latest cached pipeline result |
 | `/api/backtests/current/risk-band` | `GET` | Block-bootstrap equity confidence band |
-| `/api/portfolio/holdings` | `GET` | Your uploaded portfolio with live pricing (kept per browser, in memory, for 12 hours) |
+| `/api/portfolio/holdings` | `GET` | Your uploaded portfolio with live pricing (saved to your account when logged in, otherwise kept per browser, in memory, for 12 hours) |
+| `/api/account` | `GET` | Whether login is set up, and who is logged in |
+| `/api/account/login` | `POST` | Log in with a Google sign-in (90-day session cookie) |
+| `/api/account/logout` | `POST` | End this browser's session |
+| `/api/account/delete-holdings` | `POST` | Delete the saved portfolio |
 | `/api/portfolio/upload` | `POST` | Upload portfolio CSV (supports optional `WACC`, `Holding Days`) |
 | `/api/portfolio/optimal-holdings` | `GET` | Target whole-share allocation |
 | `/api/portfolio/cash-allocation` | `POST` | Deploy fresh cash across top-N signals |
@@ -158,9 +162,17 @@ npm run build && npm start
 ```
 The root `.gcloudignore` and `package.json` (`npm start`) support single-service **Google Cloud Run** (`--no-build --base-image=nodejs22`) deployments directly from the repository root.
 
+### Login (optional)
+People sign in with Google. Login is hidden until this is set up in the site's Google Cloud project:
+1. Turn on **Google** sign-in in Firebase Authentication, and authorize the site's domains.
+2. Create a **Firestore** database (Native mode). Lock its rules with `allow read, write: if false;`, because only the server uses it, with its own service account.
+3. Save the web app's public settings as `backend/firebase-applet-config.json` before deploying. It needs `apiKey`, `authDomain`, `projectId`, `appId` and `firestoreDatabaseId`. The file is not committed.
+
+To try it locally, add the same file and run the backend with `LOGIN_DEV=true`, which keeps accounts in memory.
+
 ### Running Tests & Checks
 ```bash
-# Node quant, execution, alerts & API regression tests (60 tests)
+# Node quant, execution, alerts, login & API regression tests (68 tests)
 npm --prefix backend test
 
 # Python ML parser, cache, verifier & scraper regression tests (31 tests)
