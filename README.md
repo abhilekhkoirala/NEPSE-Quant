@@ -23,7 +23,7 @@ NEPSE-Quant runs all quantitative modeling, scraping, and AI orchestration serve
   - Applies filings, fundamentals, and news overlays **strictly to the live portfolio** (never injected into historical walk-forward backtests to prevent lookahead bias)
 - **AI Analyst & Automated Daily Data Sync**:
   - Gemini-powered AI analyst with full backend quant/regime/news context
-  - Automated Mon–Fri 4:10 PM NPT GitHub Actions workflow ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) publishing live snapshots to the orphan `data-snapshot` branch, synced automatically by Cloud Run every 30 minutes (local scheduler runs at 4:00 PM NPT outside Cloud Run)
+  - Automated Mon–Fri GitHub Actions workflow, 9:10 AM NPT (news, IPOs and filings) and 4:10 PM NPT (everything) ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) publishing live snapshots to the orphan `data-snapshot` branch, synced automatically by Cloud Run every 30 minutes (local scheduler runs at 4:00 PM NPT outside Cloud Run)
 
 ---
 
@@ -104,7 +104,7 @@ See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`back
 | `scrape_fundamentals.py` | Merolagani company pages | `nepse_fundamentals.json` |
 | `scrape_filings.py` | Merolagani JSON API announcements & NRB macro PDFs (`--backfill` supported) | `nepse_filings_raw.json`, `filings_history/`, `filings_pdfs/` |
 
-Automated daily snapshots run via GitHub Actions ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) every NEPSE trading day (Mon–Fri, 4:10 PM NPT) and publish to the `data-snapshot` orphan branch. The newest Inkling-2 extraction is kept unless it is more than 7 days old, in which case the rule-based parser takes over. An incomplete price scrape keeps the previous files and marks the run as failed; the paper ledger records any missed sessions on the next good run. Cloud Run syncs automatically from `data-snapshot` every 30 minutes without redeploys.
+Automated daily snapshots run via GitHub Actions ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) every NEPSE trading day (Mon–Fri) and publish to the `data-snapshot` orphan branch. The 4:10 PM NPT run refreshes everything after the close. The 9:10 AM NPT run refreshes only news, IPOs and filings before the 11:00 open; prices, the paper ledger and the Telegram wrap wait for the close. The newest Inkling-2 extraction is kept unless it is more than 7 days old, in which case the rule-based parser takes over. An incomplete price scrape keeps the previous files and marks the run as failed; the paper ledger records any missed sessions on the next good run. Cloud Run syncs automatically from `data-snapshot` every 30 minutes without redeploys.
 
 ---
 

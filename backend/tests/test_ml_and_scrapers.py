@@ -29,6 +29,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -987,7 +988,7 @@ class SnapshotPublishTests(unittest.TestCase):
         with open(os.path.join(self.data, "nepse_prices.csv"), "w") as f:
             f.write("day 1")
         os.makedirs(os.path.join(self.data, "filings_history"))
-        for i in range(70):
+        for i in range(130):
             with open(os.path.join(self.data, "filings_history", f"2026-10-01_{i:06d}.json"), "w") as f:
                 f.write("{}")
         self.features(self.data, "inkling-2 (x)", 1)
@@ -1006,7 +1007,22 @@ class SnapshotPublishTests(unittest.TestCase):
         self.assertEqual(json.loads(self.published("nepse_filing_features.json"))["extracted_at"], newest)
         names = subprocess.run(["git", "--git-dir", self.remote, "ls-tree", "--name-only", "data-snapshot:data/filings_history"],
                                check=True, capture_output=True, text=True).stdout.split()
-        self.assertEqual((len(names), names[0]), (60, "2026-10-01_000010.json"))
+        self.assertEqual((len(names), names[0]), (120, "2026-10-01_000010.json"))
+
+    def test_before_open_run_skips_everything_that_needs_a_close(self):
+        with open(os.path.join(ROOT, "..", ".github", "workflows", "daily-nepse-data.yml"), encoding="utf-8") as f:
+            text = f.read()
+        crons = re.findall(r'- cron: "([^"]+)"', text)
+        self.assertEqual(len(crons), 2)
+        # The schedule is matched by its text, so an edited cron must be edited in both places
+        self.assertEqual(re.findall(r"github\.event\.schedule == '([^']+)'", text), [crons[0]])
+        steps = re.split(r"\n      - name: ", text)[1:]
+        for script in ("scrape_nepse.py", "scrape_fundamentals.py", "update_paper_ledger.js", "send_daily_digest.js"):
+            step = next(st for st in steps if script in st)
+            self.assertRegex(step, r"\n        if: \$\{\{ env\.RUN_MODE == 'full'", script)
+        for script in ("scrape_news.py", "scrape_ipo.py", "scrape_filings.py", "publish_snapshot.sh"):
+            step = next(st for st in steps if script in st)
+            self.assertNotIn("RUN_MODE", step, script)
 
     def test_feature_file_choice(self):
         path = os.path.join(ROOT, "..", ".github", "scripts", "sync_filing_features.py")

@@ -2,11 +2,19 @@ name: Daily NEPSE Data & Filings Snapshot
 
 on:
   schedule:
-    # Mon-Fri at 10:25 UTC = 16:10 NPT (NEPSE trading days since April 2026, ~70m after
+    # Before the open: Mon-Fri at 03:25 UTC = 09:10 NPT, 1h50m ahead of the 11:00 open because
+    # GitHub often starts scheduled runs late. Refreshes news, IPOs and filings only.
+    - cron: "25 3 * * 1-5"
+    # After the close: Mon-Fri at 10:25 UTC = 16:10 NPT (NEPSE trading days since April 2026, ~70m after
     # the close and 20m after the Modal Brain 2 job)
     - cron: "25 10 * * 1-5"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "full = everything, before-open = news, IPOs and filings only"
+        type: choice
+        options: [full, before-open]
+        default: full
       skip_fundamentals:
         description: "Skip slow fundamentals scrape (default: false)"
         required: false
@@ -18,6 +26,11 @@ permissions:
 concurrency:
   group: daily-nepse-data
   cancel-in-progress: false
+
+# The before-open run never touches prices, fundamentals, the paper ledger or the daily wrap:
+# there is no new close yet, and a late start could save an unfinished price as one.
+env:
+  RUN_MODE: ${{ (github.event.schedule == '25 3 * * 1-5' || inputs.mode == 'before-open') && 'before-open' || 'full' }}
 
 jobs:
   scrape-and-publish:
@@ -35,6 +48,7 @@ jobs:
           cache: "pip"
 
       - name: Set up Node.js 22 (for daily paper ledger update)
+        if: ${{ env.RUN_MODE == 'full' }}
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -43,7 +57,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           pip install requests pandas beautifulsoup4 pypdf
-          npm --prefix backend ci --omit=dev
+          if [ "$RUN_MODE" = "full" ]; then npm --prefix backend ci --omit=dev; fi
 
       - name: Seed from existing data-snapshot branch (preserves Brain 2, paper ledger & history)
         id: seed
@@ -67,6 +81,7 @@ jobs:
       # published, and the last step then marks the run as failed.
       - name: Scrape NEPSE prices, sectors, index, and turnover
         id: prices
+        if: ${{ env.RUN_MODE == 'full' }}
         continue-on-error: true
         working-directory: backend/data
         run: python3 ../scrapers/scrape_nepse.py
@@ -77,7 +92,7 @@ jobs:
         run: python3 ../scrapers/scrape_news.py
 
       - name: Scrape NEPSE fundamentals (best-effort)
-        if: ${{ inputs.skip_fundamentals != 'true' }}
+        if: ${{ env.RUN_MODE == 'full' && inputs.skip_fundamentals != 'true' }}
         working-directory: backend/data
         continue-on-error: true
         run: python3 ../scrapers/scrape_fundamentals.py
@@ -113,6 +128,7 @@ jobs:
       # A damaged ledger is published unchanged (the site ignores it) and fails the run below
       - name: Update zero-lookahead live paper-trading ledger
         id: ledger
+        if: ${{ env.RUN_MODE == 'full' }}
         continue-on-error: true
         run: |
           rc=0
@@ -136,7 +152,7 @@ jobs:
           bash .github/scripts/publish_snapshot.sh "$REPO_URL" backend/data
 
       - name: Send Telegram daily close wrap (best-effort, skips holidays)
-        if: ${{ steps.prices.outcome == 'success' }}
+        if: ${{ env.RUN_MODE == 'full' && steps.prices.outcome == 'success' }}
         continue-on-error: true
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
