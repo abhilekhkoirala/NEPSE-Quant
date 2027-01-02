@@ -1,6 +1,6 @@
 // Pre-market heads-up: what is due today and what came in since the last session.
 // ==============================================================================
-// Pure logic used by backend/scripts/send_heads_up.js, which the 9:10 AM NPT data
+// Pure logic used by backend/scripts/send_heads_up.js, which the before-open data
 // run calls. Every line comes from a dated company notice, a new notice, a new
 // headline or the trend gate's own rule. Nothing here predicts prices.
 
@@ -146,20 +146,39 @@ function newNotices(notices, seenUrls, todayIso) {
   return [...out.values()];
 }
 
+// Drop a suspension warning once a newer "trading resumed" notice lifts it. Other
+// warnings on the stock stay, and so does any suspension newer than the resumption.
+function clearLiftedSuspensions(signalData, notices) {
+  const newest = { red_flag: new Map(), resumed: new Map() };
+  for (const n of notices) {
+    const byTicker = newest[classifyAnnouncementTitle(noticeText(n))?.type];
+    if (byTicker) for (const t of n.tickers || []) byTicker.set(t, Math.max(byTicker.get(t) ?? 0, noticeId(n)));
+  }
+  return signalData.map(d => {
+    const resumedId = newest.resumed.get(d.ticker);
+    if (!resumedId || !d.catalyst?.types?.includes("red_flag")) return d;
+    const warningId = Math.max(newest.red_flag.get(d.ticker) ?? 0, noticeId({ url: d.catalyst.sourceUrl }));
+    if (warningId > resumedId) return d;
+    return { ...d, catalyst: { ...d.catalyst, types: d.catalyst.types.filter(t => t !== "red_flag") } };
+  });
+}
+
 // ── Headlines ─────────────────────────────────────────────────────────────
 const POLICY_RE = /\bNRB\b|\bRastra\s+Bank\b|\bmonetary\s+policy\b|\binterest\s+rates?\b|\bSEBON\b|\bmargin\s+lending\b|\bcapital\s+gains?\b|\bNEPSE\b|\bNepal\s+Stock\s+Exchange\b/i;
 // Price recaps and evergreen pages: the after-close wrap already covers the day's moves
 const ROUTINE_RE = /\b\d+(?:\.\d+)?\s+points\b|\bclosing\b|\bdaily\b|\btoday\b|\banalysis\b|\bhistory\b|\bexchange\s+rates?\b|\bshare\s+price\b|\bhow\s+to\b|\bupcoming\s+IPOs\b|\bopens\s+the\s+week\b|\bindex:?$/i;
 const headlineKey = t => String(t || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().slice(0, 60);
 
-function newHeadlines(items, previousItems, focus, todayIso) {
-  if (!previousItems) return []; // can't tell what is new
-  const seen = new Set(previousItems.map(i => headlineKey(i.title)));
+// Goes by date alone. Comparing with the last snapshot would hide the evening's
+// headlines whenever the after-close run started late and had already saved them.
+function recentHeadlines(items, focus, todayIso) {
+  const seen = new Set();
+  const isRepeat = i => seen.size === seen.add(headlineKey(i.title)).size;
   // Monday covers the weekend; the other days cover the evening before
   const back = new Date(`${todayIso}T00:00:00Z`).getUTCDay() === 1 ? 3 : 1;
   const oldest = isoDay(Date.parse(todayIso) - back * DAY_MS);
   return items
-    .filter(i => i.date >= oldest && i.date <= todayIso && i.source !== "Merolagani" && !seen.has(headlineKey(i.title)) && !ROUTINE_RE.test(i.title))
+    .filter(i => i.date >= oldest && i.date <= todayIso && i.source !== "Merolagani" && !ROUTINE_RE.test(i.title) && !isRepeat(i))
     .map(i => ({ ...i, mine: (i.tickers_mentioned || []).some(t => focus.has(t)) }))
     .filter(i => i.mine || POLICY_RE.test(i.title))
     .sort((a, b) => Number(b.mine) - Number(a.mine));
@@ -175,7 +194,11 @@ function describeTrend(result) {
   const need = tg.confirmDays ?? 3;
   const streak = (inCash ? tg.upStreak : tg.downStreak) ?? 0;
   const side = inCash ? "above" : "below";
-  const move = inCash ? "back into stocks" : "to cash";
+  // bearFloor is the share the model keeps in stocks while the trend is down
+  const floorPct = Math.round((result.params?.bearFloor ?? 0) * 100);
+  const capped = `at most ${floorPct}% in stocks`;
+  const move = inCash ? (floorPct > 0 ? `back above ${floorPct}% in stocks` : "back into stocks") : floorPct > 0 ? `to ${capped}` : "to cash";
+  const stay = !inCash ? "in stocks" : floorPct > 0 ? capped : "in cash";
   const at = `NEPSE is at ${Math.round(level).toLocaleString("en-US")}`;
   const lineTxt = line.toLocaleString("en-US");
   if (streak >= need - 1) {
@@ -183,7 +206,7 @@ function describeTrend(result) {
   }
   return {
     couldSwitch: false,
-    text: `${at}. The model stays ${inCash ? "in cash" : "in stocks"} today. It moves ${move} after ${need} closes in a row ${side} about ${lineTxt}${streak > 0 ? ` (${streak} so far)` : ""}.`,
+    text: `${at}. The model stays ${stay} today. It moves ${move} after ${need} closes in a row ${side} about ${lineTxt}${streak > 0 ? ` (${streak} so far)` : ""}.`,
   };
 }
 
@@ -200,7 +223,7 @@ function listLines(items, limit, format) {
 }
 
 function buildHeadsUpMessage({
-  result, notices = [], seenUrls = new Set(), news = [], previousNews = null,
+  result, notices = [], seenUrls = new Set(), news = [],
   watchlist = [], siteUrl = "https://n-quant.cloud.run", now = new Date(),
 }) {
   const today = getNptParts(now).date;
@@ -215,10 +238,10 @@ function buildHeadsUpMessage({
   const dueToday = events.filter(e => e.date === today);
   const soon = events.filter(e => e.date > today && !e.meeting).sort((a, b) => a.date.localeCompare(b.date));
   const fresh = newNotices(notices, seenUrls, today).sort((a, b) => Number(b.urgent) - Number(a.urgent) || weight(a) - weight(b));
-  const headlines = newHeadlines(news, previousNews, focus, today);
+  const headlines = recentHeadlines(news, focus, today);
   const trend = describeTrend(result);
-  const resumed = new Set(notices.filter(n => classifyAnnouncementTitle(noticeText(n))?.type === "resumed").flatMap(n => n.tickers || []));
-  const cautions = (buildStockPicks(result).cautions || []).filter(c => !resumed.has(c.ticker));
+  const signalData = clearLiftedSuspensions(result.signalData || [], notices);
+  const cautions = buildStockPicks({ ...result, signalData }).cautions || [];
 
   const niceDate = iso => new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
   const lines = [`<b>Heads-up for ${niceDate(today)}</b>`];
@@ -239,4 +262,4 @@ function buildHeadsUpMessage({
   return lines.join("\n");
 }
 
-export { bsToIso, parseBsRange, parseBsDate, companyName, collectEvents, newNotices, newHeadlines, describeTrend, buildHeadsUpMessage };
+export { bsToIso, parseBsRange, parseBsDate, companyName, collectEvents, newNotices, recentHeadlines, clearLiftedSuspensions, describeTrend, buildHeadsUpMessage };

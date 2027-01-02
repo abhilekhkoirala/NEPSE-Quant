@@ -5,9 +5,7 @@
 // Usage:
 //   node backend/scripts/send_heads_up.js [--dry-run] [--force]
 //
-// PREV_NEWS_FILE is the news file from before this run's scrape; without it no
-// headline can be called new, so headlines are left out. Skips weekends and
-// anything after the 15:00 close, in case GitHub starts the run very late.
+// Skips weekends and anything after the 15:00 close.
 
 import { existsSync, readFileSync, readdirSync } from "fs";
 import { join } from "path";
@@ -65,7 +63,6 @@ async function main() {
     result: await runPipeline(raw, DEFAULT_PARAMS, news),
     ...loadNotices(npt.date),
     news,
-    previousNews: readJson(process.env.PREV_NEWS_FILE)?.items ?? null,
     watchlist: process.env.WATCHLIST_TICKERS || "",
     siteUrl: process.env.SITE_URL || "https://n-quant.cloud.run",
     now,

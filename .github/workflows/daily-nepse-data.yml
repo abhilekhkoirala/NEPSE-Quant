@@ -2,10 +2,11 @@ name: Daily NEPSE Data & Filings Snapshot
 
 on:
   schedule:
-    # Before the open: Mon-Fri at 03:25 UTC = 09:10 NPT, 1h50m ahead of the 11:00 open because
-    # GitHub often starts scheduled runs late. Refreshes news, IPOs and filings only,
-    # then sends the Telegram heads-up.
-    - cron: "25 3 * * 1-5"
+    # Before the open: hourly from 00:10 to 10:10 NPT, because GitHub can start scheduled runs
+    # hours late. run_mode.py lets only the first start between 07:00 and the 11:00 open through.
+    # Refreshes news, IPOs and filings only, then sends the Telegram heads-up.
+    - cron: "25 18-23 * * 0-4"
+    - cron: "25 0-4 * * 1-5"
     # After the close: Mon-Fri at 10:25 UTC = 16:10 NPT (NEPSE trading days since April 2026, ~70m after
     # the close and 20m after the Modal Brain 2 job)
     - cron: "25 10 * * 1-5"
@@ -24,17 +25,47 @@ on:
 permissions:
   contents: write
 
+# Before-open attempts queue behind each other, so a later one sees that an earlier one finished.
+# They have their own group because GitHub cancels a waiting run when another joins its group,
+# and that must never be the after-close run.
 concurrency:
-  group: daily-nepse-data
+  group: daily-nepse-start-${{ (github.event.schedule == '25 10 * * 1-5' || github.event_name == 'workflow_dispatch') && 'full' || 'before-open' }}
   cancel-in-progress: false
 
-# The before-open run never touches prices, fundamentals, the paper ledger or the daily wrap:
-# there is no new close yet, and a late start could save an unfinished price as one.
-env:
-  RUN_MODE: ${{ (github.event.schedule == '25 3 * * 1-5' || inputs.mode == 'before-open') && 'before-open' || 'full' }}
-
 jobs:
+  choose-mode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Decide what this run does
+        id: mode
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          MODE_INPUT: ${{ inputs.mode }}
+        run: |
+          files=""
+          if git ls-remote --exit-code --heads origin data-snapshot >/dev/null; then
+            git fetch -q --depth=1 --filter=blob:none origin data-snapshot
+            files=$(git ls-tree --name-only FETCH_HEAD data/filings_history/)
+          fi
+          mode=$(printf '%s\n' "$files" | python3 .github/scripts/run_mode.py "$SCHEDULE" "$MODE_INPUT")
+          echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
+
+  # The before-open run never touches prices, fundamentals, the paper ledger or the daily wrap:
+  # there is no new close yet, and a late start could save an unfinished price as one.
   scrape-and-publish:
+    needs: choose-mode
+    if: ${{ needs.choose-mode.outputs.mode != 'skip' }}
+    env:
+      RUN_MODE: ${{ needs.choose-mode.outputs.mode }}
+    concurrency:
+      group: daily-nepse-data
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 35
 
@@ -76,8 +107,6 @@ jobs:
             prev_date=$(tail -n 1 backend/data/nepse_prices.csv | cut -d',' -f1 | tr -d '\r\n ')
           fi
           echo "prev_price_date=$prev_date" >> "$GITHUB_OUTPUT"
-          # The heads-up compares against this to tell which headlines are new
-          cp backend/data/nepse_news.json "$RUNNER_TEMP/previous_news.json" || true
 
       # An incomplete scrape keeps yesterday's files, the rest of the snapshot is still
       # published, and the last step then marks the run as failed.
@@ -170,7 +199,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           WATCHLIST_TICKERS: ${{ secrets.WATCHLIST_TICKERS }}
-        run: PREV_NEWS_FILE="$RUNNER_TEMP/previous_news.json" node backend/scripts/send_heads_up.js
+        run: node backend/scripts/send_heads_up.js
 
       - name: Report incomplete data
         if: ${{ steps.prices.outcome == 'failure' || steps.ledger.outcome == 'failure' }}

@@ -1009,13 +1009,36 @@ class SnapshotPublishTests(unittest.TestCase):
                                check=True, capture_output=True, text=True).stdout.split()
         self.assertEqual((len(names), names[0]), (120, "2026-10-01_000010.json"))
 
+    def load_script(self, name):
+        spec = importlib.util.spec_from_file_location(name[:-3], os.path.join(ROOT, "..", ".github", "scripts", name))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_one_before_open_run_a_day_however_late_github_starts(self):
+        run_mode = self.load_script("run_mode.py").run_mode
+        early, full = "25 18-23 * * 0-4", "25 10 * * 1-5"
+        def at(text):
+            return datetime.fromisoformat(text + "+05:45")
+        # The late after-close run can finish just after midnight, which is not a morning run
+        late_close = ["data/filings_history/2027-01-04_000951.json", "data/filings_history/2026-12-24.json"]
+        self.assertEqual(run_mode(early, "", late_close, at("2027-01-04T06:59")), "skip")
+        self.assertEqual(run_mode(early, "", late_close, at("2027-01-04T07:40")), "before-open")
+        self.assertEqual(run_mode(early, "", late_close + ["data/filings_history/2027-01-04_074100.json"], at("2027-01-04T08:40")), "skip")
+        self.assertEqual(run_mode(early, "", late_close, at("2027-01-04T11:00")), "skip")
+        self.assertEqual(run_mode(early, "", [], at("2027-01-02T08:00")), "skip")  # Saturday
+        self.assertEqual(run_mode(full, "", [], at("2027-01-05T00:04")), "full")
+        self.assertEqual(run_mode("", "before-open", late_close, at("2027-01-04T13:00")), "before-open")
+        self.assertEqual(run_mode("", "full", [], at("2027-01-04T13:00")), "full")
+
     def test_before_open_run_skips_everything_that_needs_a_close(self):
         with open(os.path.join(ROOT, "..", ".github", "workflows", "daily-nepse-data.yml"), encoding="utf-8") as f:
             text = f.read()
         crons = re.findall(r'- cron: "([^"]+)"', text)
-        self.assertEqual(len(crons), 2)
-        # The schedule is matched by its text, so an edited cron must be edited in both places
-        self.assertEqual(re.findall(r"github\.event\.schedule == '([^']+)'", text), [crons[0]])
+        mode = self.load_script("run_mode.py")
+        # The after-close cron is matched by its text, so an edit must be made in all three places
+        self.assertEqual(crons[2:], [mode.FULL_CRON])
+        self.assertEqual(re.findall(r"github\.event\.schedule == '([^']+)'", text), [mode.FULL_CRON])
         steps = re.split(r"\n      - name: ", text)[1:]
         for script in ("scrape_nepse.py", "scrape_fundamentals.py", "update_paper_ledger.js", "send_daily_digest.js"):
             step = next(st for st in steps if script in st)
@@ -1027,10 +1050,7 @@ class SnapshotPublishTests(unittest.TestCase):
             self.assertNotIn("RUN_MODE", step, script)
 
     def test_feature_file_choice(self):
-        path = os.path.join(ROOT, "..", ".github", "scripts", "sync_filing_features.py")
-        spec = importlib.util.spec_from_file_location("sync_filing_features", path)
-        sync = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(sync)
+        sync = self.load_script("sync_filing_features.py")
         now = datetime(2026, 12, 30, tzinfo=timezone.utc)
         def feat(mode, day):
             return {"extractor_mode": mode, "extracted_at": day, "nrbMacro": {"stance": "neutral"}}

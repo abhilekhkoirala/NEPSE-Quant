@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { bsToIso, buildHeadsUpMessage, collectEvents, companyName, describeTrend, newHeadlines, newNotices, parseBsDate, parseBsRange } from "../src/quant/headsUp.js";
+import { bsToIso, buildHeadsUpMessage, collectEvents, companyName, clearLiftedSuspensions, describeTrend, newNotices, parseBsDate, parseBsRange, recentHeadlines } from "../src/quant/headsUp.js";
 
 const notice = (id, text, tickers = [], published_at = null) =>
   ({ text, tickers, published_at, url: `https://merolagani.com/AnnouncementDetail.aspx?id=${id}` });
@@ -57,11 +57,11 @@ test("Only unseen, recent notices that matter count as new", () => {
   assert.equal(companyName("Upper Balephi Hydropower Limited has notified"), "Upper Balephi Hydropower");
 });
 
-test("Headlines need an earlier news file, and routine market recaps are dropped", () => {
-  const items = ["NRB cuts policy rate", "NEPSE falls 19.98 points", "SEBON approves new rules", "Football final tonight"]
+test("Headlines cover yesterday and today once each, without routine market recaps", () => {
+  const items = ["NRB cuts policy rate", "NEPSE falls 19.98 points", "SEBON approves new rules", "Football final tonight", "NRB cuts policy rate"]
     .map(title => ({ title, date: "2026-12-31", source: "X", tickers_mentioned: [] }));
-  assert.deepEqual(newHeadlines(items, null, new Set(), "2027-01-01"), []);
-  assert.deepEqual(newHeadlines(items, [items[2]], new Set(), "2027-01-01").map(i => i.title), ["NRB cuts policy rate"]);
+  assert.deepEqual(recentHeadlines(items, new Set(), "2027-01-01").map(i => i.title), ["NRB cuts policy rate", "SEBON approves new rules"]);
+  assert.deepEqual(recentHeadlines(items, new Set(), "2027-01-02"), []);
 });
 
 test("The trend line says a switch is possible today only when one more close would do it", () => {
@@ -70,6 +70,29 @@ test("The trend line says a switch is possible today only when one more close wo
   assert.equal(near.couldSwitch, true);
   assert.match(near.text, /closes above about 2,587 today, the model moves back into stocks/);
   assert.match(describeTrend(result({ currentState: "bull", downStreak: 2 })).text, /below about 2,613 today, the model moves to cash/);
+});
+
+test("With a trend floor, the wording gives the share kept in stocks instead of cash", () => {
+  const at = gate => describeTrend({ ...result(gate), params: { topN: 10, bearFloor: 0.25 } }).text;
+  assert.match(at({}), /stays at most 25% in stocks today\. It moves back above 25% in stocks after/);
+  assert.match(at({ currentState: "bull", downStreak: 2 }), /the model moves to at most 25% in stocks/);
+});
+
+test("A resumed notice clears only an older suspension warning", () => {
+  const released = notice(100, "Transactions Released - NIC Asia Bank Limited (NICA)", ["NICA"]);
+  const suspended = id => notice(id, "NIC Asia Bank Limited trading suspended by NEPSE", ["NICA"]);
+  const cautions = (catalyst, notices) => {
+    const r = result();
+    r.signalData[0].catalyst = { score: -0.3, types: ["red_flag"], sourceUrl: suspended(90).url, ...catalyst };
+    return buildHeadsUpMessage({ result: r, notices, now: new Date("2027-01-01T03:30:00Z") }).match(/NICA: .*/)?.[0];
+  };
+  assert.match(cautions({}, [suspended(90)]), /red flag/);
+  assert.equal(cautions({}, [suspended(90), released]), undefined);
+  assert.match(cautions({}, [released, suspended(110)]), /red flag/);
+  assert.match(cautions({ sourceUrl: suspended(110).url }, [released]), /red flag/);
+  assert.match(cautions({ lockinWarning: true }, [suspended(90), released]), /Lock-in expiry/);
+  assert.match(cautions({ types: ["right_share"], dilutionPressure: 0.5, rightShareRatio: 0.5 }, [released]), /dilution/);
+  assert.deepEqual(clearLiftedSuspensions([{ ticker: "X" }], [released]), [{ ticker: "X" }]);
 });
 
 test("The message lists today's events with safe links, and says so when there are none", () => {
