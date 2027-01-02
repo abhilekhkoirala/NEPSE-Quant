@@ -5,6 +5,7 @@ import { shortDate, signedPct } from "../../lib/format.js";
 import paperLedgerApi from "../../lib/api/paperLedger.js";
 
 const ENOUGH = 20; // trading days before the signal checks mean much
+const STALE_DAYS = 10; // the T-bill rate is checked every trading day
 const SIGNALS = [
   ["near52w", "Near the yearly high"], ["lowVol", "Small daily moves"], ["peerLead20", "Rising with similar stocks"],
   ["peerCatchUp", "Trailing similar stocks"], ["topo", "Similar stocks are strong"], ["catalysts", "Company filings"],
@@ -29,6 +30,7 @@ function PaperTrackRecord() {
   const old = ledger?.modelHistory?.at(-1);
   const cash = s.balanced?.holdingsCount === 0 ? ", because it is in cash" : "";
   const bill = s.tbill;
+  const staleRates = bill && Date.parse(ledger.lastDate) - Date.parse(bill.checkedAt) > STALE_DAYS * 86400000;
   const curve = (ledger?.entries || []).map(e => ({ date: e.date, equity: e.equities?.topLeaders, benchmark: e.equities?.benchmark, tbill: e.equities?.tbill }));
   const checks = SIGNALS.map(([k, name]) => ({ name, ...ledger?.rollingFactorIC?.[k] })).filter(r => r.samples >= ENOUGH && r.hitRate != null);
   return (
@@ -46,7 +48,7 @@ function PaperTrackRecord() {
           <div style={{ marginTop: 40 }}><GrowthChart curve={curve} benchmarkLabel="NEPSE Index" name="leaders" height={240} /></div>
           <p className="calm-foot">
             <span>The catch-up picks are at {signedPct(s.peerCatchUp?.retPct)}{old ? "" : `, and the model is at ${signedPct(s.balanced?.retPct)}${cash}`}. All after fees and tax.</span>
-            {bill && <span>T-bills are short loans to the Nepal government. This one pays {bill.rate.toFixed(2)}% a year before tax, set on {shortDate(bill.rateDate, true)}.</span>}
+            {bill && <span>T-bills are short loans to the Nepal government. This one pays {bill.rate.toFixed(2)}% a year before tax, set on {shortDate(bill.rateDate, true)}.{staleRates ? ` New rates were last checked on ${shortDate(bill.checkedAt, true)}, so this may be out of date.` : ""}</span>}
             {old && <span>The model's rules changed on {shortDate(ledger.modelSince, true)}, so its record started again. It is at {signedPct(s.balanced?.retPct)} since then{cash}{bill ? `, against ${tbillPct(ledger.modelTbillRetPct)} in T-bills` : ""}. Under the old rules it was at {signedPct(old.retPct)}{bill ? `, against ${tbillPct(old.tbillRetPct)} in T-bills` : ""}, from {shortDate(old.from, true)}.</span>}
             {days < ENOUGH && <span>{days} trading day{days === 1 ? " is" : "s are"} too few to judge. Which signals work will show here after {ENOUGH}.</span>}
           </p>

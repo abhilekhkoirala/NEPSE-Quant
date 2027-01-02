@@ -41,6 +41,7 @@ const TURNOVER_OUT = join(DATA_DIR, "nepse_turnover.csv");
 const FUNDAMENTALS_OUT = join(DATA_DIR, "nepse_fundamentals.json");
 const FILINGS_FEATURES_OUT = join(DATA_DIR, "nepse_filing_features.json");
 const PAPER_LEDGER_OUT = join(DATA_DIR, "paper_ledger.json");
+const TBILL_RATES_OUT = join(DATA_DIR, "tbill_rates.json");
 const NEWS_OUT = join(DATA_DIR, "nepse_news.json");
 const PORTFOLIO_FILE = join(DATA_DIR, "portfolio.csv");
 const PRICE_SCRAPER = join(SCRAPERS_DIR, "scrape_nepse.py");
@@ -118,6 +119,15 @@ function loadPaperLedger() {
     return _paperLedger;
   } catch (e) {
     console.warn("[data] Failed to parse paper_ledger.json:", e.message);
+    return null;
+  }
+}
+
+// Null when missing or unreadable: the built-in rates are used instead
+function loadTbillRates() {
+  try {
+    return JSON.parse(readFileSync(TBILL_RATES_OUT, "utf8"));
+  } catch {
     return null;
   }
 }
@@ -445,6 +455,8 @@ function _validateRemoteFile(filename, text, localFilingFeatures, localPaperLedg
     if (!shouldAcceptRemotePaperLedger(localPaperLedger, parsed, { force })) {
       return { ok: false, reason: "kept_newer_ledger" };
     }
+  } else if (filename === "tbill_rates.json") {
+    if (!Array.isArray(parsed?.rates)) return { ok: false, reason: "missing_rates_array" };
   } else if (filename === "nepse_news.json") {
     if (!parsed || !Array.isArray(parsed.items)) return { ok: false, reason: "missing_items_array" };
   } else if (!parsed || typeof parsed !== "object") {
@@ -481,6 +493,7 @@ async function syncRemoteData({
     { name: "nepse_news.json", path: NEWS_OUT, url: baseUrl ? `${baseUrl}/nepse_news.json` : "" },
     { name: "ipo_data.json", path: IPO_OUT, url: baseUrl ? `${baseUrl}/ipo_data.json` : "" },
     { name: "paper_ledger.json", path: PAPER_LEDGER_OUT, url: baseUrl ? `${baseUrl}/paper_ledger.json` : "" },
+    { name: "tbill_rates.json", path: TBILL_RATES_OUT, url: baseUrl ? `${baseUrl}/tbill_rates.json` : "" },
     {
       name: "nepse_filing_features.json",
       path: FILINGS_FEATURES_OUT,
@@ -642,7 +655,7 @@ export {
   DATA_DIR, CSV_OUT, SECTORS_OUT, INDEX_OUT, TURNOVER_OUT, FUNDAMENTALS_OUT, FILINGS_FEATURES_OUT, PAPER_LEDGER_OUT, NEWS_OUT, IPO_OUT, PORTFOLIO_FILE,
   DEFAULT_REMOTE_DATA_BASE, MODEL_INPUT_FILES,
   getDataVersion, findCoreCsvMismatch,
-  loadRaw, loadFundamentals, loadFilingFeatures, loadPaperLedger, invalidateRaw, loadDefaultPortfolio, parsePortfolioCSV,
+  loadRaw, loadFundamentals, loadFilingFeatures, loadPaperLedger, loadTbillRates, invalidateRaw, loadDefaultPortfolio, parsePortfolioCSV,
   isRemoteSyncMode, syncRemoteData, getRemoteSyncStatus, shouldAcceptRemoteFilingFeatures, shouldAcceptRemotePaperLedger,
   runScraper, isScraperRunning,
   runFundamentalsScraper, shouldRefreshFundamentals,

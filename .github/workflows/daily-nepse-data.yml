@@ -133,6 +133,13 @@ jobs:
         continue-on-error: true
         run: python3 ../scrapers/scrape_ipo.py
 
+      # Only the T-bill line on the live record uses this. A failure keeps the last good rates
+      # and the site shows when they were last checked.
+      - name: Fetch T-bill auction rates (best-effort)
+        if: ${{ env.RUN_MODE == 'full' }}
+        working-directory: backend/data
+        run: python3 ../scrapers/scrape_tbills.py || echo "::warning::T-bill rates not updated. The last good rates were kept."
+
       - name: Scrape NRB PDFs & corporate filings (accept partial-outage exit 2)
         working-directory: backend/data
         run: |

@@ -196,6 +196,18 @@ test("The T-bill line holds each bill for 91 days, then rolls into the newest ra
   assert.equal(tbillGrowth(null, "2026-04-12", rates), null);
 });
 
+test("Fetched T-bill auctions join the built-in rates, and bad rows or a missing file change nothing", async () => {
+  const { tbillRates, TBILL_RATES } = await import("../src/quant/tbill.js");
+  assert.deepEqual(tbillRates(null), { rates: TBILL_RATES, checkedAt: "2027-01-02" });
+  const file = { checked_at: "2027-03-25T17:00:00+05:45", rates: [
+    { date_bs: "2083-09-07", rate: 0.6695 }, { date_bs: "2083-12-09", rate: 1.2 },
+    { date_bs: "2083-12-16", rate: 50 }, { date_bs: "2083-13-01", rate: 1 }, { date_bs: null, rate: 1 },
+  ] };
+  const { rates, checkedAt } = tbillRates(file);
+  assert.deepEqual(rates, [...TBILL_RATES, { date: "2027-03-23", rate: 1.2 }]);
+  assert.equal(checkedAt, "2027-03-25");
+});
+
 test("The live record API compares each record with T-bills from its own first day", async () => {
   const p = { equity: 1, maxDD: 0, positions: {} };
   writeFileSync(join(DIR, "paper_ledger.json"), JSON.stringify({
@@ -209,7 +221,7 @@ test("The live record API compares each record with T-bills from its own first d
   try {
     await new Promise(r => server.once("listening", r));
     const d = await fetch(`http://127.0.0.1:${server.address().port}/api/paper-ledger`).then(r => r.json());
-    assert.deepEqual(d.summary.tbill, { retPct: 0.06, rate: 0.6695, rateDate: "2026-12-22" });
+    assert.deepEqual(d.summary.tbill, { retPct: 0.06, rate: 0.6695, rateDate: "2026-12-22", checkedAt: "2027-01-02" });
     assert.deepEqual([d.modelTbillRetPct, d.modelHistory[0].tbillRetPct], [0.03, 0.02]);
     assert.deepEqual(d.entries.map(e => e.equities.tbill), [1, 1.00055]);
   } finally {

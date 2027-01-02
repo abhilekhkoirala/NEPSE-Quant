@@ -13,7 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BRANCH=data-snapshot
 FILES="nepse_prices.csv nepse_sectors.csv nepse_index.csv nepse_turnover.csv
   nepse_fundamentals.json nepse_news.json ipo_data.json
-  nepse_filing_features.json nepse_filings_raw.json paper_ledger.json"
+  nepse_filing_features.json nepse_filings_raw.json paper_ledger.json tbill_rates.json"
 
 publish_once() {
   local snap seen
