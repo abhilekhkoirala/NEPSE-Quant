@@ -1015,34 +1015,48 @@ class SnapshotPublishTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    def test_one_before_open_run_a_day_however_late_github_starts(self):
-        run_mode = self.load_script("run_mode.py").run_mode
-        early, full = "25 18-23 * * 0-4", "25 10 * * 1-5"
+    def test_each_weekday_gets_one_run_of_each_kind_however_late_github_starts(self):
+        script = self.load_script("run_mode.py")
         def at(text):
             return datetime.fromisoformat(text + "+05:45")
-        # The late after-close run can finish just after midnight, which is not a morning run
-        late_close = ["data/filings_history/2027-01-04_000951.json", "data/filings_history/2026-12-24.json"]
-        self.assertEqual(run_mode(early, "", late_close, at("2027-01-04T06:59")), "skip")
-        self.assertEqual(run_mode(early, "", late_close, at("2027-01-04T07:40")), "before-open")
-        self.assertEqual(run_mode(early, "", late_close + ["data/filings_history/2027-01-04_074100.json"], at("2027-01-04T08:40")), "skip")
-        self.assertEqual(run_mode(early, "", late_close, at("2027-01-04T11:00")), "skip")
-        self.assertEqual(run_mode(early, "", [], at("2027-01-02T08:00")), "skip")  # Saturday
-        self.assertEqual(run_mode(full, "", [], at("2027-01-05T00:04")), "full")
-        self.assertEqual(run_mode("", "before-open", late_close, at("2027-01-04T13:00")), "before-open")
-        self.assertEqual(run_mode("", "full", [], at("2027-01-04T13:00")), "full")
+        def mode(when, last_price, *history):
+            files = ["data/filings_history/2026-12-24.json", *(f"data/filings_history/{h}.json" for h in history)]
+            return script.run_mode("schedule", "", last_price, files, at(when))
+        # Before the open. A late after-close run that finished after midnight is not a morning run.
+        late_close = "2027-01-05_000951"
+        self.assertEqual(mode("2027-01-05T07:10", "2027-01-04", late_close), "before-open")
+        self.assertEqual(mode("2027-01-05T08:10", "2027-01-04", late_close, "2027-01-05_071100"), "skip")
+        self.assertEqual(mode("2027-01-02T08:10", "2027-01-01"), "skip")  # Saturday
+        # While the market is open or the close is not final
+        for clock in ("11:00", "13:10", "15:10", "16:04"):
+            self.assertEqual(mode(f"2027-01-05T{clock}", "2027-01-04"), "skip", clock)
+        # After the close, until that session's price is saved
+        self.assertEqual(mode("2027-01-05T16:10", "2027-01-04", "2027-01-05_071100"), "full")
+        self.assertEqual(mode("2027-01-05T17:10", "2027-01-05", "2027-01-05_161100"), "skip")
+        self.assertEqual(mode("2027-01-06T00:10", "2027-01-04"), "full")  # still Tuesday's session
+        self.assertEqual(mode("2027-01-02T00:10", "2026-12-31"), "full")  # Friday's session
+        self.assertEqual(mode("2027-01-04T00:10", "2027-01-01"), "skip")  # Sunday has none
+        # A failed scrape is retried; a holiday, where no close appears, stops after three
+        tries = ["2027-01-05_161100", "2027-01-05_171100", "2027-01-05_181100"]
+        self.assertEqual(mode("2027-01-05T18:10", "2027-01-04", *tries[:2]), "full")
+        self.assertEqual(mode("2027-01-05T19:10", "2027-01-04", *tries), "skip")
+        # Started by hand
+        def by_hand(wanted, when):
+            return script.run_mode("workflow_dispatch", wanted, "2027-01-04", [], at(when))
+        self.assertEqual(by_hand("full", "2027-01-05T13:00"), "skip")
+        self.assertEqual(by_hand("before-open", "2027-01-05T13:00"), "before-open")
+        self.assertEqual(by_hand("full", "2027-01-05T17:00"), "full")
+        self.assertEqual(by_hand("full", "2027-01-02T13:00"), "full")  # Saturday
 
     def test_before_open_run_skips_everything_that_needs_a_close(self):
         with open(os.path.join(ROOT, "..", ".github", "workflows", "daily-nepse-data.yml"), encoding="utf-8") as f:
             text = f.read()
-        crons = re.findall(r'- cron: "([^"]+)"', text)
-        mode = self.load_script("run_mode.py")
-        # The after-close cron is matched by its text, so an edit must be made in all three places
-        self.assertEqual(crons[2:], [mode.FULL_CRON])
-        self.assertEqual(re.findall(r"github\.event\.schedule == '([^']+)'", text), [mode.FULL_CRON])
         steps = re.split(r"\n      - name: ", text)[1:]
         for script in ("scrape_nepse.py", "scrape_fundamentals.py", "update_paper_ledger.js", "send_daily_digest.js"):
             step = next(st for st in steps if script in st)
             self.assertRegex(step, r"\n        if: \$\{\{ env\.RUN_MODE == 'full'", script)
+        prices = next(st for st in steps if "scrape_nepse.py" in st)
+        self.assertLess(prices.index("--check-prices-final"), prices.index("scrape_nepse.py"))
         heads_up = next(st for st in steps if "send_heads_up.js" in st)
         self.assertIn("if: ${{ env.RUN_MODE == 'before-open' }}", heads_up)
         for script in ("scrape_news.py", "scrape_ipo.py", "scrape_filings.py", "publish_snapshot.sh"):
