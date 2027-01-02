@@ -359,7 +359,7 @@ function buildDailyWrapMessage({ result, ledger = null, watchlist = [], siteUrl 
     alerts.push(
       tg.currentState === "bull"
         ? `BRAKE OFF: NEPSE confirmed 3 closes above 50d MA — model deploying (${investedPct}% invested).`
-        : `BRAKE ON: NEPSE confirmed 3 closes below 50d MA — model moving to defensive cash (${investedPct}%).`
+        : `BRAKE ON: NEPSE confirmed 3 closes below 50d MA — model ${investedPct > 0 ? `cutting back to ${investedPct}% in shares` : "moving fully to cash"}.`
     );
   } else if (tg.confirmDays >= 2) {
     if (tg.currentState !== "bull" && tg.upStreak === tg.confirmDays - 1) {
@@ -441,10 +441,11 @@ function buildDailyWrapMessage({ result, ledger = null, watchlist = [], siteUrl 
       return `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`;
     };
     const sess = ledger.sessions ?? 0;
+    const since = ledger.modelHistory?.length ? ` (new rules since ${ledger.model?.since})` : "";
     lines.push(
       "",
       `<b>Live Paper Ledger (${sess} day${sess === 1 ? "" : "s"}):</b>`,
-      `Leaders ${pct(ledger.portfolios.topLeaders?.equity)} · Catch-Up ${pct(ledger.portfolios.peerCatchUp?.equity)} · Balanced ${pct(ledger.portfolios.balanced?.equity)} · NEPSE ${pct(ledger.benchmarkEquity)}`
+      `Leaders ${pct(ledger.portfolios.topLeaders?.equity)} · Catch-Up ${pct(ledger.portfolios.peerCatchUp?.equity)} · Balanced ${pct(ledger.portfolios.balanced?.equity)}${escapeHtml(since)} · NEPSE ${pct(ledger.benchmarkEquity)}`
     );
   }
 

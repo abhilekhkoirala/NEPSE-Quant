@@ -49,7 +49,7 @@ const DEFAULT_PARAMS = {
   targetVol: 0.30,
   topN: 18,
   trendMA: 50,
-  bearFloor: 0.0,
+  bearFloor: 0.25, // share of the normal position kept while the index is below its average (0 = all cash)
   cashYield: 0.0,
 };
 

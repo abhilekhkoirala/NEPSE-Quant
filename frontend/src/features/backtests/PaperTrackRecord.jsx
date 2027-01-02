@@ -22,6 +22,8 @@ function PaperTrackRecord() {
   }, []);
 
   const s = ledger?.summary || {}, days = ledger?.sessions || 0;
+  const old = ledger?.modelHistory?.at(-1);
+  const cash = s.balanced?.holdingsCount === 0 ? ", because it is in cash" : "";
   const checks = SIGNALS.map(([k, name]) => ({ name, ...ledger?.rollingFactorIC?.[k] })).filter(r => r.samples >= ENOUGH && r.hitRate != null);
   return (
     <section className="calm-section">
@@ -35,7 +37,8 @@ function PaperTrackRecord() {
             <div><div className="big-figure secondary">{signedPct(s.benchmark?.retPct)}</div><p>NEPSE Index over the same days</p></div>
           </div>
           <p className="calm-foot">
-            <span>The catch-up picks are at {signedPct(s.peerCatchUp?.retPct)}, and the model is at {signedPct(s.balanced?.retPct)}{s.balanced?.holdingsCount === 0 ? ", because it is in cash" : ""}. All after fees and tax.</span>
+            <span>The catch-up picks are at {signedPct(s.peerCatchUp?.retPct)}{old ? "" : `, and the model is at ${signedPct(s.balanced?.retPct)}${cash}`}. All after fees and tax.</span>
+            {old && <span>The model's rules changed on {shortDate(ledger.modelSince, true)}, so its record started again. It is at {signedPct(s.balanced?.retPct)} since then{cash}. Under the old rules it was at {signedPct(old.retPct)}, from {shortDate(old.from, true)}.</span>}
             {days < ENOUGH && <span>{days} trading day{days === 1 ? " is" : "s are"} too few to judge. Which signals work will show here after {ENOUGH}.</span>}
           </p>
           {checks.length > 0 && (

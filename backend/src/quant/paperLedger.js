@@ -23,6 +23,13 @@ import { getStockPicks } from "./stockPicker.js";
 // from a scraper bug and were one calendar day late), Day-0 purchases pay the
 // entry fee, and positions carry `lastPrice` so gaps in the price file are safe.
 const LEDGER_VERSION = 2;
+
+// The rules that decide how much the model (`balanced`) keeps in shares. When one
+// changes, its record is closed into `modelHistory` and starts again at 1.0, so
+// one figure never mixes two rules. The leaders and catch-up picks are always
+// fully invested, so they carry on.
+const MODEL_RULES = ["trendMA", "bearFloor", "crisisScale", "stressScale", "targetVol"];
+const UNSTAMPED_RULES = { bearFloor: 0 }; // ledgers from before rules were stored went fully to cash
 const MAX_STORED_ENTRIES = 500;
 const DAY_MS = 86400000;
 
@@ -414,6 +421,10 @@ function _pricesAt(result, t) {
   return out;
 }
 
+function _modelRules(result) {
+  return Object.fromEntries(MODEL_RULES.map(k => [k, result.params?.[k] ?? DEFAULT_PARAMS[k]]));
+}
+
 const PORTFOLIO_KEYS = ["topLeaders", "peerCatchUp", "balanced"];
 
 function updatePaperLedger(rawLedger, currentResult, opts = {}) {
@@ -429,6 +440,7 @@ function updatePaperLedger(rawLedger, currentResult, opts = {}) {
   const lastIdx = currentResult.nD - 1;
   const nextTargets = _buildWeightsFromLive(currentResult, picks);
   const nextScores = _buildPendingScores(currentResult, picks);
+  const rules = _modelRules(currentResult);
 
   // Day 0 initialization (zero fabricated historical backfill)
   if (!rawLedger || !rawLedger.lastDate) {
@@ -454,6 +466,8 @@ function updatePaperLedger(rawLedger, currentResult, opts = {}) {
       updatedAt: new Date().toISOString(),
       sessions: 0,
       benchmarkEquity: 1.0,
+      model: { since: asOfDate, rules, sessionsAtStart: 0, benchmarkAtStart: 1.0 },
+      modelHistory: [],
       portfolios,
       pendingScores: nextScores,
       rollingFactorIC: _summarizeRollingIC([]),
@@ -482,6 +496,12 @@ function updatePaperLedger(rawLedger, currentResult, opts = {}) {
   let benchEq = existing.benchmarkEquity;
   let entries = existing.entries || [];
   const lastEntry = entries[entries.length - 1] || {};
+  const sessionsAdded = lastIdx - prevIdx + 1;
+  const sessions = (existing.sessions || 0) + sessionsAdded;
+  let model = existing.model
+    || { since: existing.inceptionDate, rules: { ...rules, ...UNSTAMPED_RULES }, sessionsAtStart: 0, benchmarkAtStart: 1.0 };
+  let modelHistory = existing.modelHistory || [];
+  const rulesChanged = MODEL_RULES.some(k => model.rules[k] !== rules[k]);
 
   for (let t = prevIdx; t <= lastIdx; t++) {
     const isFinal = t === lastIdx;
@@ -495,6 +515,19 @@ function updatePaperLedger(rawLedger, currentResult, opts = {}) {
     const steps = Object.fromEntries(PORTFOLIO_KEYS.map(k => [k, stepPaperPortfolio(
       states[k], isFinal ? nextTargets[k] : null, _returnsAt(currentResult, t, states[k].positions), pricesByTicker, date, stepOpts
     )]));
+    const restartModel = isFinal && rulesChanged;
+    if (restartModel) {
+      // Mark the old holdings to this close without trading, file that record,
+      // then buy the new targets as on Day 0.
+      const closed = stepPaperPortfolio(states.balanced, null, _returnsAt(currentResult, t, states.balanced.positions), pricesByTicker, date, stepOpts).state;
+      modelHistory = [...modelHistory, {
+        from: model.since, to: date, rules: model.rules, sessions: sessions - model.sessionsAtStart,
+        equity: closed.equity, maxDD: closed.maxDD, benchmark: +(benchEq / model.benchmarkAtStart).toFixed(6),
+      }];
+      model = { since: date, rules, sessionsAtStart: sessions, benchmarkAtStart: benchEq };
+      const state = { ..._initPortfolioState(nextTargets.balanced, pricesByTicker, date, txCost), markedDate: date };
+      steps.balanced = { state, dailyRet: state.equity - 1 };
+    }
     states = Object.fromEntries(PORTFOLIO_KEYS.map(k => [k, steps[k].state]));
 
     // Scores were locked for the very next session, so only that one is graded.
@@ -524,18 +557,20 @@ function updatePaperLedger(rawLedger, currentResult, opts = {}) {
       lockedPeerCatchUp: isFinal ? Object.keys(nextTargets.peerCatchUp) : lastEntry.lockedPeerCatchUp || [],
     };
     if (!isFinal) entry.catchUpSession = true; // job did not run that day: marked to market only
+    if (restartModel) entry.modelRestarted = true; // `balanced` starts again at 1.0 here
     entries = [...entries, entry];
   }
 
-  const sessionsAdded = lastIdx - prevIdx + 1;
   entries = entries.slice(-MAX_STORED_ENTRIES);
   const ledger = {
     version: LEDGER_VERSION,
     inceptionDate: existing.inceptionDate || entries[0].date,
     lastDate: asOfDate,
     updatedAt: new Date().toISOString(),
-    sessions: (existing.sessions || 0) + sessionsAdded,
+    sessions,
     benchmarkEquity: benchEq,
+    model,
+    modelHistory,
     portfolios: states,
     pendingScores: nextScores,
     rollingFactorIC: _summarizeRollingIC(entries.filter(e => e.factorIC), 20),

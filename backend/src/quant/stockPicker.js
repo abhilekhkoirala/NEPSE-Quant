@@ -171,7 +171,7 @@ function _z(d, name) {
 const NEAR_HIGH_Z = 0.45;
 const STEADY_Z = 0.60;
 
-// Why the model holds only cash, matching what the index is actually doing. It
+// Why the model holds little or nothing, matching what the index is actually doing. It
 // can be above its average and still wait for the 3-day confirmation.
 function _describeCashMode({ trendState, pctVsMA, trendMA, regime }) {
   if (trendState !== "bear" || !Number.isFinite(pctVsMA)) return `The model is in cash (${regime} market)`;
@@ -230,6 +230,8 @@ function _buildRiskNote(d, peer, marketGate, volAnn) {
   if (d.fundamentals?.pe != null && d.fundamentals.pe > 45) flags.push(`Rich valuation (P/E ${d.fundamentals.pe.toFixed(1)})`);
   if (marketGate.inCashMode) {
     flags.push(`${_describeCashMode(marketGate)}: treat as watchlist or scale in gradually`);
+  } else if (marketGate.trendState === "bear") {
+    flags.push(`${_describeCashMode(marketGate)}: keep position size small`);
   } else if (marketGate.regime === "stress" || marketGate.regime === "crisis") {
     flags.push(`Market is in ${marketGate.regime} — keep position size small`);
   }
@@ -271,6 +273,8 @@ function buildStockPicks(result) {
 
   if (inCashMode) {
     marketGate.note = `${_describeCashMode(marketGate)}. The portfolio brake is in cash, so treat these as a ranked watchlist until it turns back on.`;
+  } else if (marketGate.trendState === "bear") {
+    marketGate.note = `${_describeCashMode(marketGate)}, so the model keeps only ${investedPct}% in shares (${marketGate.regime} market, NRB policy ${marketGate.nrbStance}).`;
   }
 
   const makeEntry = (d, rank, setup, why, reasons = []) => {

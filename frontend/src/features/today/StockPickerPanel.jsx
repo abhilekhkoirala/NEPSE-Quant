@@ -20,7 +20,8 @@ function StockPickerPanel({ picks, total, onSelectTicker, onSeeAll }) {
   const rows = picks[view] || [];
   const about = !rows.length ? current.empty
     : picks.marketGate?.inCashMode && view !== "cautions" ? `${current.about} The model holds no shares now, so treat these as a list to watch.`
-      : current.about;
+      : picks.marketGate?.trendState === "bear" && view !== "cautions" ? `${current.about} The model has only ${picks.marketGate.investedPct}% in shares now, so go slowly.`
+        : current.about;
 
   return (
     <section aria-label="Stock picker">

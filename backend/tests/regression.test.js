@@ -105,6 +105,52 @@ test("C5: a run after missed days records every session, with the same index ret
   assert.equal(jumped.ledger.rollingFactorIC.near52w.samples, 1);
 });
 
+test("A change to the model's cash rule closes its record and starts a new one, without touching the picks", async () => {
+  const bear = r => ({ ...r, trendGateState: { currentState: "bear", maLen: 50, pctVsMA: -3 } });
+  const scaled = (r, f) => bear({ ...r, combinedScale: f, params: { ...r.params, bearFloor: f }, signalData: r.signalData.map(d => ({ ...d, weight: d.fullBullWeight * f })) });
+  const [r0, r1, r2, r3] = [await resultFor(day(3)), await resultFor(day(2)), await resultFor(day(1)), await resultFor(day(0))];
+  const before = updatePaperLedger(updatePaperLedger(null, scaled(r0, 0)).ledger, scaled(r1, 0)).ledger;
+  assert.deepEqual(before.modelHistory, []);
+
+  // The live ledger predates stored rules, and must be read as the all-cash rule
+  const { model, modelHistory, ...unstamped } = before;
+  for (const ledger of [before, unstamped]) {
+    const same = updatePaperLedger(ledger, scaled(r2, 0)).ledger;
+    assert.deepEqual(same.modelHistory, [], "same rule, same record");
+
+    const next = updatePaperLedger(ledger, scaled(r2, 0.25)).ledger;
+    assert.equal(next.modelHistory.length, 1);
+    const [old] = next.modelHistory;
+    assert.deepEqual([old.from, old.to, old.sessions, old.equity, old.rules.bearFloor], [day(3), day(1), 2, 1, 0]);
+    assert.equal(old.benchmark, next.benchmarkEquity);
+    assert.deepEqual([next.model.since, next.model.rules.bearFloor], [day(1), 0.25]);
+    assert.equal(next.entries.at(-1).modelRestarted, true);
+    const invested = Object.values(next.portfolios.balanced.positions).reduce((x, p) => x + p.weight, 0);
+    assert.ok(invested > 0.2 && invested < 0.26);
+    assert.ok(Math.abs(next.portfolios.balanced.equity - (1 - invested * 0.0045)) < 1e-5, "pays the entry fee from 1.0");
+    for (const k of ["topLeaders", "peerCatchUp"]) assert.deepEqual(next.portfolios[k], same.portfolios[k]);
+
+    const later = updatePaperLedger(next, scaled(r3, 0.25)).ledger;
+    assert.equal(later.modelHistory.length, 1, "restarts once");
+    assert.equal(later.entries.at(-1).modelRestarted, undefined);
+
+    // Changing it back closes a record that held shares, at that day's prices
+    const back = updatePaperLedger(next, scaled(r3, 0)).ledger;
+    assert.equal(back.modelHistory.length, 2);
+    assert.notEqual(back.modelHistory[1].equity, next.portfolios.balanced.equity);
+    assert.equal(back.modelHistory[1].sessions, 1);
+    assert.equal(back.portfolios.balanced.equity, 1);
+  }
+});
+
+test("The site's defaults and its Balanced preset match the backend's", async () => {
+  const src = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "frontend", "src");
+  const { DEFAULT_PARAMS: site } = await import(join(src, "lib", "api", "defaultParams.js"));
+  const { presetOf } = await import(join(src, "features", "backtests", "presets.js"));
+  assert.deepEqual(site, DEFAULT_PARAMS);
+  assert.equal(presetOf(DEFAULT_PARAMS), "balanced");
+});
+
 test("Day 0 pays the entry fee, using the run's own fee", async () => {
   const res = await resultFor(day(3));
   const { ledger } = updatePaperLedger(null, res);
@@ -279,6 +325,9 @@ test("Cash-mode wording matches whether the index is above or below its average"
   const note = pct => buildStockPicks({ ...res, combinedScale: 0, trendGateState: { currentState: "bear", maLen: 50, pctVsMA: pct } }).marketGate.note;
   assert.match(note(-2.5), /2\.5% below its 50-day average/);
   assert.match(note(0.8), /0\.8% above its 50-day average, but the uptrend is not confirmed/);
+  const part = buildStockPicks({ ...res, combinedScale: 0.24, trendGateState: { currentState: "bear", maLen: 50, pctVsMA: -2.5 } });
+  assert.equal(part.marketGate.inCashMode, false);
+  assert.match(part.marketGate.note, /^NEPSE is 2\.5% below its 50-day average, so the model keeps only 24% in shares/);
 });
 
 // ── API and data sync ──────────────────────────────────────────────────────
