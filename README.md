@@ -81,6 +81,7 @@ Evaluates walk-forward **subperiod stability** (explicitly disclosing survivorsh
   - `2026-07-17` to `2026-09-21`: `10.0%` short-term / `7.5%` long-term
   - From `2026-09-22` onward: `5.0%` short-term / `3.75%` long-term
 - **Risk Controls**: Regime-gated exposure scaling, market trend gate (keeps 25% of the normal position while NEPSE is below its 50-day average), progressive drawdown shield, 10-day downside-vol crash switch, per-stock stop-loss, proportional no-trade deadband, and block-bootstrap confidence bands
+- **Paper record**: If the rules for how much the model keeps in shares change, its old record is closed into `modelHistory` and a new one starts at the next close.
 
 ### Portfolio Tools
 | Tool | Description |
@@ -104,7 +105,7 @@ See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`back
 | `scrape_fundamentals.py` | Merolagani company pages | `nepse_fundamentals.json` |
 | `scrape_filings.py` | Merolagani JSON API announcements & NRB macro PDFs (`--backfill` supported) | `nepse_filings_raw.json`, `filings_history/`, `filings_pdfs/` |
 
-Automated daily snapshots run via GitHub Actions ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) every NEPSE trading day (Mon–Fri, 4:10 PM NPT) and publish to the `data-snapshot` orphan branch. The newest Inkling-2 extraction is kept unless it is more than 7 days old, in which case the rule-based parser takes over. An incomplete price scrape keeps the previous files and marks the run as failed; the paper ledger records any missed sessions on the next good run. If the rules for how much the model keeps in shares change, its old record is closed into `modelHistory` and a new one starts at the next close. Cloud Run syncs automatically from `data-snapshot` every 30 minutes without redeploys.
+Automated daily snapshots run via GitHub Actions ([`.github/workflows/daily-nepse-data.yml`](.github/workflows/daily-nepse-data.yml)) every NEPSE trading day (Mon–Fri, 4:10 PM NPT) and publish to the `data-snapshot` orphan branch. The newest Inkling-2 extraction is kept unless it is more than 7 days old, in which case the rule-based parser takes over. An incomplete price scrape keeps the previous files and marks the run as failed; the paper ledger records any missed sessions on the next good run. Cloud Run syncs automatically from `data-snapshot` every 30 minutes without redeploys.
 
 ---
 
