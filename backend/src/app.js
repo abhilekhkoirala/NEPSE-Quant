@@ -18,6 +18,7 @@ import filingsRouter from "./api/filings.js";
 import paperLedgerRouter from "./api/paperLedger.js";
 import alertsRouter from "./api/alerts.js";
 import accountRouter, { loadAccount } from "./api/account.js";
+import { waitForFreshData } from "./services/freshData.js";
 import { errorMiddleware } from "./api/_utils.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -60,6 +61,7 @@ function createApp() {
 
   app.get("/api/health", (req, res) => res.json({ ok: true }));
 
+  app.use("/api", waitForFreshData);
   app.use("/api", loadAccount);
   app.use("/api/account", accountRouter);
   app.use("/api/stocks", stocksRouter);

@@ -7,6 +7,7 @@ import { asyncRoute, sendError } from "./_utils.js";
 import { loadRaw, runScraper, isScraperRunning, getRemoteSyncStatus } from "../services/dataService.js";
 import { getLastScheduledScrape } from "../workers/scheduler.js";
 import { getCurrent, refreshAll } from "../services/pipelineService.js";
+import { isUpdateFailed } from "../services/freshData.js";
 import { getVisitor } from "../services/visitorSession.js";
 import { refreshCache as refreshIpoCache } from "../services/ipoService.js";
 import { fetchMerolaganiProfileCachedWithReason, isTickerSymbol } from "../data/externalFetch.js";
@@ -38,7 +39,7 @@ router.get("/", (req, res) => {
     signal: signalByTicker[t]?.signal ?? null,
     weight: signalByTicker[t]?.weight ?? null,
   }));
-  res.json({ asOf: current?.computedAt ?? null, sectorNames: raw.sectorNames, count: stocks.length, stocks });
+  res.json({ asOf: current?.computedAt ?? null, sectorNames: raw.sectorNames, count: stocks.length, updateFailed: isUpdateFailed(), stocks });
 });
 
 // Fixed-path routes (/refresh, /refresh-status) must be registered before

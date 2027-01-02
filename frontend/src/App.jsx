@@ -22,6 +22,7 @@ import backtestsApi from "./lib/api/backtests.js";
 import newsApi from "./lib/api/news.js";
 import portfolioApi from "./lib/api/portfolio.js";
 import accountApi from "./lib/api/account.js";
+import { oldPricesNotice } from "./lib/freshness.js";
 import { DEFAULT_PARAMS } from "./lib/api/defaultParams.js";
 
 const TABS = [
@@ -83,6 +84,7 @@ function composeResult({ backtest, signals, regime, regimeHistory, sentiment, st
     newsSentiment: sentiment,
     sectorNames: stocks.sectorNames,
     lastPriceByTicker,
+    updateFailed: stocks.updateFailed ?? false,
   };
 }
 
@@ -272,6 +274,7 @@ export default function App() {
 
   const accountTab = account.google || account.user ? { id: "account", navLabel: account.user ? "Account" : "Log in" } : null;
 
+  const oldPrices = oldPricesNotice(result);
   return (<div className="app-shell" style={{ minHeight: "100vh", background: K.bg, fontFamily: K.fontUI, color: K.text }}>
     <header className="topbar">
       <button type="button" className="topbar-brand" onClick={() => goTo("today")} style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: 0 }}>
@@ -286,6 +289,7 @@ export default function App() {
     </header>
 
     <main className="workspace">
+      {oldPrices && <p role="status" style={{ margin: `0 0 ${SP.lg}px`, fontSize: 14, color: K.negative }}>{oldPrices}</p>}
       {dataWarning && (
         <div style={{ marginBottom: SP.lg, padding: `${SP.sm + 2}px ${SP.lg}px`, background: `${K.negative}1A`, border: `1px solid ${K.negative}4D`, borderRadius: RADIUS.md, fontSize: 14, color: K.negative, display: "flex", justifyContent: "space-between", alignItems: "center", gap: SP.md }}>
           <span>{dataWarning}</span>

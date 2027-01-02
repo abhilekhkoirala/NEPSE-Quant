@@ -443,6 +443,48 @@ test("H6: market CSVs are replaced together or not at all", async () => {
   assert.ok(data.getDataVersion() > version);
 });
 
+test("New prices download while a request waits, and a failed download is retried after a minute", async () => {
+  const { createFreshData } = await import("../src/services/freshData.js");
+  let clock = 0, calls = 0, applied = 0, reply = { ok: false, status: "failed", errors: [{ file: "x", error: "timeout" }] };
+  const sync = async () => { calls++; return reply; };
+  const fresh = createFreshData({ enabled: () => true, sync, apply: async () => { applied++; }, now: () => clock });
+
+  await Promise.all([fresh.ensure(), fresh.ensure()]);
+  assert.equal(calls, 1, "requests share one download");
+  assert.equal(fresh.updateFailed(), true);
+  clock = 59_000; await fresh.ensure();
+  assert.equal(calls, 1);
+  reply = { ok: true, status: "updated", updatedFiles: ["nepse_prices.csv"], errors: [] };
+  clock = 60_000; await fresh.ensure();
+  assert.equal(calls, 2);
+  assert.equal(fresh.updateFailed(), false);
+  assert.equal(applied, 2, "the request also waits for the new files to be used");
+  clock += 29 * 60_000; await fresh.ensure();
+  assert.equal(calls, 2);
+  clock += 60_000; await fresh.ensure();
+  assert.equal(calls, 3);
+
+  // A download that hangs must not hang the page, and a thrown error counts as a failure
+  const stuck = createFreshData({ enabled: () => true, sync: () => new Promise(() => {}), maxWaitMs: 5 });
+  await stuck.ensure();
+  const broken = createFreshData({ enabled: () => true, sync: async () => { throw new Error("no"); } });
+  await broken.ensure();
+  assert.equal(broken.updateFailed(), true);
+  const off = createFreshData({ enabled: () => false, sync: () => assert.fail("local runs never download") });
+  await off.ensure();
+});
+
+test("The site says when its prices are old", async () => {
+  const src = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "frontend", "src", "lib", "freshness.js");
+  const { oldPricesNotice } = await import(src);
+  const at = iso => Date.parse(iso);
+  assert.equal(oldPricesNotice({ asOfDate: "2027-01-01" }, at("2027-01-04T12:00:00Z")), null, "a weekend is not old");
+  assert.equal(oldPricesNotice({ asOfDate: "2027-01-01" }, at("2027-01-06T12:00:00Z")), null);
+  assert.match(oldPricesNotice({ asOfDate: "2026-12-24" }, at("2027-01-02T12:00:00Z")), /^These prices are old\. They are from Dec 24/);
+  assert.match(oldPricesNotice({ asOfDate: "2027-01-01", updateFailed: true }, at("2027-01-02T12:00:00Z")), /could not be downloaded.*Jan 1/);
+  assert.equal(oldPricesNotice({ asOfDate: null, updateFailed: true }), null);
+});
+
 async function withServer(fn) {
   const server = createApp().listen(0);
   await new Promise(r => server.once("listening", r));
