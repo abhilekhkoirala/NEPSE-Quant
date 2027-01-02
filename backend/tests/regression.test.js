@@ -78,31 +78,34 @@ const day = k => ALL_DATES[ALL_DATES.length - 1 - k];
 
 // ── Paper ledger ───────────────────────────────────────────────────────────
 test("C5: a run after missed days records every session, with the same index return and no phantom trades", async () => {
-  const start = (await updatePaperLedger(null, await resultFor(day(5)))).ledger;
+  const day0 = updatePaperLedger(null, await resultFor(day(6))).ledger;
+  const start = updatePaperLedger(day0, await resultFor(day(5))).ledger;
   const jumped = updatePaperLedger(start, await resultFor(day(0)));
   assert.equal(jumped.sessionsAdded, 5);
-  assert.equal(jumped.ledger.sessions, 5);
-  assert.deepEqual(jumped.ledger.entries.slice(1).map(e => e.date), [day(4), day(3), day(2), day(1), day(0)]);
+  assert.equal(jumped.ledger.sessions, 6);
+  assert.deepEqual(jumped.ledger.entries.slice(2).map(e => e.date), [day(4), day(3), day(2), day(1), day(0)]);
 
   const i0 = ALL_DATES.indexOf(day(5));
-  assert.ok(Math.abs(jumped.ledger.benchmarkEquity - MARKET.index.at(-1) / MARKET.index[i0]) < 1e-4, "index return covers all five sessions");
+  assert.ok(Math.abs(jumped.ledger.benchmarkEquity - MARKET.index.at(-1) / MARKET.index[i0 - 1]) < 1e-4, "index return covers every session");
 
-  // Before the final rebalance the portfolio is simply the old holdings, bought and held
-  const pos = start.portfolios.topLeaders.positions;
+  // The targets locked on day 5 trade at the first missed close, then are held
+  const first = jumped.ledger.entries[2].equities.topLeaders;
+  const weights = start.pendingTargets.topLeaders;
   let expected = 1;
-  for (const [t, p] of Object.entries(pos)) {
+  for (const [t, w] of Object.entries(weights)) {
     const row = MARKET.prices[TICKERS.indexOf(t)];
-    expected += p.weight * (row[i0 + 4] / row[i0] - 1);
+    expected += w * (row[i0 + 5] / row[i0 + 1] - 1);
   }
-  const held = jumped.ledger.entries[4].equities.topLeaders;
-  assert.ok(Math.abs(held - start.portfolios.topLeaders.equity * expected) < 2e-3, `${held} vs ${expected}`);
-  const missed = jumped.ledger.entries.slice(1, 5);
+  const held = jumped.ledger.entries[6].equities.topLeaders;
+  assert.ok(Math.abs(held - first * expected) < 2e-3, `${held} vs ${first * expected}`);
+  assert.deepEqual(Object.keys(jumped.ledger.portfolios.topLeaders.positions).sort(), Object.keys(weights).sort());
+  const missed = jumped.ledger.entries.slice(2, 6);
   assert.ok(missed.every(e => e.catchUpSession === true));
-  assert.equal(jumped.ledger.entries[5].catchUpSession, undefined);
+  assert.equal(jumped.ledger.entries[6].catchUpSession, undefined);
   // Signals were locked for the next session only, so only that one is graded
   assert.ok(missed[0].factorIC && Number.isFinite(missed[0].factorIC.near52w));
   assert.ok(missed.slice(1).every(e => e.factorIC === null));
-  assert.equal(jumped.ledger.rollingFactorIC.near52w.samples, 1);
+  assert.equal(jumped.ledger.rollingFactorIC.near52w.samples, 2);
 });
 
 test("A change to the model's cash rule closes its record and starts a new one, without touching the picks", async () => {
@@ -125,12 +128,13 @@ test("A change to the model's cash rule closes its record and starts a new one, 
     assert.equal(old.benchmark, next.benchmarkEquity);
     assert.deepEqual([next.model.since, next.model.rules.bearFloor], [day(1), 0.25]);
     assert.equal(next.entries.at(-1).modelRestarted, true);
-    const invested = Object.values(next.portfolios.balanced.positions).reduce((x, p) => x + p.weight, 0);
-    assert.ok(invested > 0.2 && invested < 0.26);
-    assert.ok(Math.abs(next.portfolios.balanced.equity - (1 - invested * 0.0045)) < 1e-5, "pays the entry fee from 1.0");
+    assert.deepEqual([next.portfolios.balanced.equity, next.portfolios.balanced.positions], [1, {}], "starts in cash");
     for (const k of ["topLeaders", "peerCatchUp"]) assert.deepEqual(next.portfolios[k], same.portfolios[k]);
 
     const later = updatePaperLedger(next, scaled(r3, 0.25)).ledger;
+    const invested = Object.values(later.portfolios.balanced.positions).reduce((x, p) => x + p.weight, 0);
+    assert.ok(invested > 0.2 && invested < 0.26);
+    assert.ok(Math.abs(later.portfolios.balanced.equity - (1 - invested * 0.0045)) < 1e-5, "buys at the next close and pays the fee from 1.0");
     assert.equal(later.modelHistory.length, 1, "restarts once");
     assert.equal(later.entries.at(-1).modelRestarted, undefined);
 
@@ -151,14 +155,34 @@ test("The site's defaults and its Balanced preset match the backend's", async ()
   assert.equal(presetOf(DEFAULT_PARAMS), "balanced");
 });
 
-test("Day 0 pays the entry fee, using the run's own fee", async () => {
-  const res = await resultFor(day(3));
-  const { ledger } = updatePaperLedger(null, res);
-  const p = ledger.portfolios.topLeaders;
+test("Day 0 only locks the picks: they are bought at the next close, with the run's own fee", async () => {
+  const [r0, r1, r2] = [await resultFor(day(2)), await resultFor(day(1)), await resultFor(day(0))];
+  const { ledger: d0 } = updatePaperLedger(null, r0);
+  assert.deepEqual([d0.portfolios.topLeaders.equity, d0.portfolios.topLeaders.positions], [1, {}]);
+  const free = r => ({ ...r, params: { ...r.params, txCost: 0 } });
+  const d1 = updatePaperLedger(d0, r1).ledger;
+  const p = d1.portfolios.topLeaders;
   const invested = Object.values(p.positions).reduce((a, x) => a + x.weight, 0);
-  assert.ok(Math.abs(p.equity - (1 - invested * 0.0045)) < 1e-5);
-  assert.equal(ledger.entries[0].equities.topLeaders, +p.equity.toFixed(4));
-  assert.equal(updatePaperLedger(null, { ...res, params: { ...res.params, txCost: 0 } }).ledger.portfolios.topLeaders.equity, 1);
+  // Only the fee shows on the day they are bought, not that day's return
+  assert.ok(invested > 0.99 && Math.abs(p.equity - (1 - invested * 0.0045)) < 1e-5);
+  assert.equal(updatePaperLedger(d0, free(r1)).ledger.portfolios.topLeaders.equity, 1);
+  const [t, pos] = Object.entries(p.positions)[0];
+  assert.ok(Math.abs(pos.wacc - MARKET.prices[TICKERS.indexOf(t)][ALL_DATES.indexOf(day(1))]) < 1e-3);
+
+  // A record from before this rule holds its shares for one session, then carries on
+  const { pendingTargets, ...oldRecord } = d1;
+  const next = updatePaperLedger(oldRecord, r2).ledger;
+  assert.equal(next.portfolios.topLeaders.txDrag, p.txDrag, "no trades");
+  assert.deepEqual(Object.keys(next.portfolios.topLeaders.positions), Object.keys(p.positions));
+  assert.ok(next.pendingTargets.topLeaders);
+  assert.equal(next.inceptionDate, d0.inceptionDate);
+});
+
+test("A locked pick with no price that day is not bought", () => {
+  const cash = { equity: 1, peak: 1, maxDD: 0, txDrag: 0, cgtDrag: 0, circuitLocks: 0, positions: {} };
+  const s = stepPaperPortfolio(cash, { AAA: 0.5, BBB: 0.5 }, {}, { BBB: 100 }, "2026-12-21").state;
+  assert.deepEqual(Object.keys(s.positions), ["BBB"]);
+  assert.ok(Math.abs(s.equity - (1 - 0.5 * 0.0045)) < 1e-9);
 });
 
 test("C6: a held stock missing from the price file is frozen, not sold, and catches up when it returns", () => {

@@ -1,19 +1,23 @@
 // Zero-Lookahead Live Out-of-Sample Paper-Trading Ledger & Signal IC Tracker
 // ===========================================================================
 // Runs once per NEPSE trading day (via GitHub Actions right after market close):
-//   1. Marks yesterday's locked target portfolios (`topLeaders`, `peerCatchUp`,
-//      `balanced`) to market against today's real NEPSE closes — applying NEPSE
-//      0.45%/side fees, dated CGT (5.0% / 3.75%), and M3 lower-circuit locks.
+//   1. Marks the held portfolios (`topLeaders`, `peerCatchUp`, `balanced`) to
+//      market against today's real NEPSE closes, then trades them at that close
+//      into the targets locked the evening before — applying NEPSE 0.45%/side
+//      fees, dated CGT (5.0% / 3.75%), and M3 lower-circuit locks.
 //   2. Computes realized cross-sectional Spearman Rank IC between yesterday's
 //      factor/signal scores and today's realized returns so signal health &
 //      alpha decay are measured transparently over time.
-//   3. Locks today's new target weights for tomorrow's session (idempotent on
-//      duplicate runs for the same trading date).
+//   3. Locks today's new target weights, which trade at the next session's close
+//      (idempotent on duplicate runs for the same trading date).
 //
-// If the job missed one or more trading days, every missed session is marked to
-// market first with the old holdings (no trades, because nobody ran the model),
-// and only the latest session is rebalanced. New picks are bought at the same
-// close they were computed from, so treat results as "filled at the close".
+// Picks are computed after the close, so nobody can buy them at that close. If
+// the job missed trading days, the locked targets still trade at the first missed
+// close (they were already decided), the other missed sessions are marked to
+// market only, and the latest session locks new targets.
+//
+// Until January 2027 picks were bought at the close they were computed from. A
+// ledger from then has no `pendingTargets`, so its first new session has no trades.
 
 import { DEFAULT_PARAMS, NEPSE_15PCT_LIMIT_DATE, getCgtRates } from "../config/constants.js";
 import { isIsoDate } from "../data/validate.js";
@@ -95,32 +99,14 @@ function _validPrice(p) {
   return Number.isFinite(p) && p > 0;
 }
 
-function _initPortfolioState(initialWeights, pricesByTicker, dateStr, txCost) {
-  const positions = {};
-  let invested = 0;
-  for (const [t, w] of Object.entries(initialWeights || {})) {
-    if (w > 1e-5) {
-      const px = _validPrice(pricesByTicker?.[t]) ? pricesByTicker[t] : 100;
-      positions[t] = { weight: +w.toFixed(6), wacc: px, lastPrice: px, entryDate: dateStr };
-      invested += w;
-    }
-  }
-  const entryFee = invested * txCost;
-  return {
-    equity: +(1 - entryFee).toFixed(6),
-    peak: 1.0,
-    maxDD: +(-entryFee * 100).toFixed(2),
-    txDrag: +(entryFee * 100).toFixed(3),
-    cgtDrag: 0.0,
-    circuitLocks: 0,
-    positions,
-  };
+// A portfolio before its first trade: all cash, buying at the next close.
+function _emptyPortfolio(dateStr) {
+  return { equity: 1.0, peak: 1.0, maxDD: 0, txDrag: 0, cgtDrag: 0, circuitLocks: 0, markedDate: dateStr, positions: {} };
 }
 
-// Mark yesterday's locked `prevState.positions` to market on `tradeDate`, then
-// rebalance into `nextTargetWeights` while respecting NEPSE fees, CGT, and M3 lower-circuit lock.
+// Mark `prevState.positions` to market on `tradeDate`, then rebalance at that close into `nextTargetWeights` while respecting NEPSE fees, CGT, and M3 lower-circuit lock.
 // Pass `nextTargetWeights = null` to mark to market only (no trades, no fees).
-// A holding whose ticker is absent from `pricesByTicker` cannot be traded that day.
+// A ticker absent from `pricesByTicker` cannot be bought or sold that day.
 function stepPaperPortfolio(
   prevState,
   nextTargetWeights,
@@ -171,6 +157,10 @@ function stepPaperPortfolio(
     if (missing && (held[t].missingSessions || 0) + 1 < MAX_MISSING_SESSIONS) {
       planned[t] = curW;
       if (tgtW < curW) lockedExtra += curW - tgtW;
+      continue;
+    }
+    if (!held[t] && !_validPrice(pricesByTicker?.[t])) {
+      planned[t] = 0;
       continue;
     }
     if (lowerCircuitExitLock && tgtW < curW - 1e-5 && _isLowerCircuitLockedSimple(r, tradeDate)) {
@@ -444,10 +434,7 @@ function updatePaperLedger(rawLedger, currentResult, opts = {}) {
 
   // Day 0 initialization (zero fabricated historical backfill)
   if (!rawLedger || !rawLedger.lastDate) {
-    const pricesByTicker = _pricesAt(currentResult, lastIdx);
-    const portfolios = Object.fromEntries(
-      PORTFOLIO_KEYS.map(k => [k, { ..._initPortfolioState(nextTargets[k], pricesByTicker, asOfDate, txCost), markedDate: asOfDate }])
-    );
+    const portfolios = Object.fromEntries(PORTFOLIO_KEYS.map(k => [k, _emptyPortfolio(asOfDate)]));
     const day0Entry = _withDay0Equities({
       date: asOfDate,
       regime: currentResult.lastRegime || "calm",
@@ -469,6 +456,7 @@ function updatePaperLedger(rawLedger, currentResult, opts = {}) {
       model: { since: asOfDate, rules, sessionsAtStart: 0, benchmarkAtStart: 1.0 },
       modelHistory: [],
       portfolios,
+      pendingTargets: nextTargets,
       pendingScores: nextScores,
       rollingFactorIC: _summarizeRollingIC([]),
       entries: [day0Entry],
@@ -513,20 +501,19 @@ function updatePaperLedger(rawLedger, currentResult, opts = {}) {
     benchEq = +Math.max(1e-6, benchEq * (1 + benchRet)).toFixed(6);
 
     const steps = Object.fromEntries(PORTFOLIO_KEYS.map(k => [k, stepPaperPortfolio(
-      states[k], isFinal ? nextTargets[k] : null, _returnsAt(currentResult, t, states[k].positions), pricesByTicker, date, stepOpts
+      states[k], t === prevIdx ? existing.pendingTargets?.[k] ?? null : null, _returnsAt(currentResult, t, states[k].positions), pricesByTicker, date, stepOpts
     )]));
     const restartModel = isFinal && rulesChanged;
     if (restartModel) {
-      // Mark the old holdings to this close without trading, file that record,
-      // then buy the new targets as on Day 0.
-      const closed = stepPaperPortfolio(states.balanced, null, _returnsAt(currentResult, t, states.balanced.positions), pricesByTicker, date, stepOpts).state;
+      // File the old record as of this close. The new one starts in cash and buys
+      // its first targets at the next close.
+      const closed = steps.balanced.state;
       modelHistory = [...modelHistory, {
         from: model.since, to: date, rules: model.rules, sessions: sessions - model.sessionsAtStart,
         equity: closed.equity, maxDD: closed.maxDD, benchmark: +(benchEq / model.benchmarkAtStart).toFixed(6),
       }];
       model = { since: date, rules, sessionsAtStart: sessions, benchmarkAtStart: benchEq };
-      const state = { ..._initPortfolioState(nextTargets.balanced, pricesByTicker, date, txCost), markedDate: date };
-      steps.balanced = { state, dailyRet: state.equity - 1 };
+      steps.balanced = { state: _emptyPortfolio(date), dailyRet: 0 };
     }
     states = Object.fromEntries(PORTFOLIO_KEYS.map(k => [k, steps[k].state]));
 
@@ -556,7 +543,7 @@ function updatePaperLedger(rawLedger, currentResult, opts = {}) {
       lockedTopLeaders: isFinal ? Object.keys(nextTargets.topLeaders).slice(0, 12) : lastEntry.lockedTopLeaders || [],
       lockedPeerCatchUp: isFinal ? Object.keys(nextTargets.peerCatchUp) : lastEntry.lockedPeerCatchUp || [],
     };
-    if (!isFinal) entry.catchUpSession = true; // job did not run that day: marked to market only
+    if (!isFinal) entry.catchUpSession = true; // job did not run that day
     if (restartModel) entry.modelRestarted = true; // `balanced` starts again at 1.0 here
     entries = [...entries, entry];
   }
@@ -572,6 +559,7 @@ function updatePaperLedger(rawLedger, currentResult, opts = {}) {
     model,
     modelHistory,
     portfolios: states,
+    pendingTargets: nextTargets,
     pendingScores: nextScores,
     rollingFactorIC: _summarizeRollingIC(entries.filter(e => e.factorIC), 20),
     entries,
