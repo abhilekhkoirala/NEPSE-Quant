@@ -2,6 +2,7 @@
 // stripping internal pendingScores maps to keep the payload light.
 import { Router } from "express";
 import { loadPaperLedger } from "../services/dataService.js";
+import { tbillGrowth } from "../quant/tbill.js";
 
 const router = Router();
 
@@ -20,6 +21,8 @@ router.get("/", (req, res) => {
   }
   const pct = eq => +(((eq || 1) - 1) * 100).toFixed(2);
   const p = ledger.portfolios || {};
+  const modelSince = ledger.model?.since || ledger.inceptionDate || null;
+  const tbill = tbillGrowth(ledger.inceptionDate, ledger.lastDate);
   res.json({
     loaded: true,
     inceptionDate: ledger.inceptionDate || null,
@@ -51,14 +54,20 @@ router.get("/", (req, res) => {
       benchmark: {
         retPct: pct(ledger.benchmarkEquity),
       },
+      // 91-day T-bills over the same days, before tax. `rate` is % a year.
+      tbill: tbill && { retPct: pct(tbill.value), rate: tbill.rate, rateDate: tbill.rateDate },
     },
     // `balanced` above counts from modelSince. Earlier rules are listed apart.
-    modelSince: ledger.model?.since || ledger.inceptionDate || null,
+    modelSince,
+    modelTbillRetPct: pct(tbillGrowth(modelSince, ledger.lastDate)?.value),
     modelHistory: (ledger.modelHistory || []).map(h => ({
       from: h.from, to: h.to, sessions: h.sessions, rules: h.rules, retPct: pct(h.equity), maxDD: h.maxDD, benchmarkRetPct: pct(h.benchmark),
+      tbillRetPct: pct(tbillGrowth(h.from, h.to)?.value),
     })),
     rollingFactorIC: ledger.rollingFactorIC || {},
-    entries: ledger.entries || [],
+    entries: (ledger.entries || []).map(e => ({
+      ...e, equities: { ...e.equities, tbill: +(tbillGrowth(ledger.inceptionDate, e.date)?.value ?? 1).toFixed(6) },
+    })),
   });
 });
 
