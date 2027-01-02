@@ -38,10 +38,10 @@ publish_once() {
   for f in $FILES; do
     if [ -f "$DATA_DIR/$f" ]; then cp "$DATA_DIR/$f" "$snap/data/$f"; fi
   done
-  # Last 60 filings snapshots, by the date in their names: a git checkout resets file times
+  # Last 120 filings snapshots (60 trading days at two runs a day), by the date in their names: a git checkout resets file times
   if [ -d "$DATA_DIR/filings_history" ]; then
     mkdir -p "$snap/data/filings_history"
-    find "$DATA_DIR/filings_history" -maxdepth 1 -name '*.json' | sort | tail -n 60 | while read -r f; do
+    find "$DATA_DIR/filings_history" -maxdepth 1 -name '*.json' | sort | tail -n 120 | while read -r f; do
       cp "$f" "$snap/data/filings_history/"
     done
   fi
