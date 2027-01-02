@@ -574,16 +574,17 @@ test("a fall on the day after the trend turns down still hits the old holdings",
   const make = crash => Array.from({ length: nS }, (_, i) => Array.from({ length: nD }, (_, d) =>
     d >= fall && d < fall + 12 ? -0.012 : d === crash ? -0.06 : 0.002 + 0.006 * Math.sin(i * 7 + d * (1 + i % 5))));
   const run = (rets, bench) => walkForward(rets, rets.map((_, i) => i % 5), 5, new Array(nD).fill("calm"), win, 90, 20, 0.15, 8, 0.0045,
-    0.55, 0.45, 0.95, 0.25, 0.28, 0.15, 0.30, { trendMA: 50, bearFloor: 0, topN: 18, benchmarkReturns: bench });
+    0.55, 0.45, 0.95, 0.25, 0.28, 0.15, 0.30, { trendMA: 50, bearFloor: 0.25, topN: 18, benchmarkReturns: bench });
   const bench = make(-1)[0];
-  const base = await run(make(-1), bench);
-  const cashFrom = base.curve.findIndex((c, k) => k > 5 && c.day > fall && c.equity === base.curve[k + 1]?.equity && c.equity === base.curve[k + 2]?.equity);
-  assert.ok(cashFrom > 0, "goes to cash");
-  const sellDay = base.curve[cashFrom].day; // old holdings are sold at this close
-  const gate = computeTrendGate(bench, { maLen: 50, band: 0.015, confirmDays: 3, bearFloor: 0 });
+  const gate = computeTrendGate(bench, { maLen: 50, band: 0.015, confirmDays: 3, bearFloor: 0.25 });
   const signalDay = gate.states.findIndex((s, k) => k > fall && s === "bear") - 1; // bear known after this close
-  assert.equal(sellDay, signalDay + 1);
-  const hit = make(-1).map(row => row.map((r, d) => (d === sellDay ? -0.06 : r)));
-  const crashed = await run(hit, bench);
-  assert.ok(crashed.curve[cashFrom].equity < base.curve[cashFrom].equity * 0.97, "the sell-day fall is taken");
+  assert.ok(signalDay > fall, "the trend turns down");
+  const at = (out, day) => out.curve.find(c => c.day === day).equity;
+  const fallOn = async day => {
+    const crashed = await run(make(-1).map(row => row.map((r, d) => (d === day ? r - 0.06 : r))), bench);
+    return at(crashed, day) / at(base, day) - 1;
+  };
+  const base = await run(make(-1), bench);
+  assert.ok(await fallOn(signalDay + 1) < -0.045, "the day after the signal is still fully invested");
+  assert.ok(await fallOn(signalDay + 2) > -0.02, "from then on only a quarter is");
 });
