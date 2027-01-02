@@ -20,7 +20,7 @@ const { updatePaperLedger, stepPaperPortfolio, migrateLedger, isValidLedger, MAX
 const { computeERCWeights, buildShrunkCov } = await import("../src/quant/portfolioWeights.js");
 const { _computeRiskShares, buildStockTearsheet } = await import("../src/quant/tearsheet.js");
 const { walkForward } = await import("../src/quant/backtest.js");
-const { rollingRegime } = await import("../src/quant/regime.js");
+const { rollingRegime, computeTrendGate } = await import("../src/quant/regime.js");
 const { corrMatEWMA } = await import("../src/quant/correlation.js");
 const { turnoverLiquidityMask, activeMaskAt } = await import("../src/quant/signals.js");
 const { parseCSVData, parseSectorCSV } = await import("../src/data/csv.js");
@@ -552,4 +552,39 @@ test("Return on equity comes from earnings and book value when the source has no
   assert.ok(returnOnEquity({ roe: null, eps: -58, bookValue: 109 }) < 0);
   assert.equal(returnOnEquity({ roe: null, eps: 10, bookValue: -5 }), null);
   assert.equal(returnOnEquity({ roe: null, eps: null, bookValue: 100 }), null);
+});
+
+test("a rebalance trades at the next close: new holdings earn nothing on the day after the decision", async () => {
+  const nS = 30, nD = 130, win = 60;
+  const jump = win + 1; // the session after the first decision
+  const rets = Array.from({ length: nS }, (_, i) => Array.from({ length: nD }, (_, d) =>
+    d === jump ? 0.05 : d === jump + 1 ? 0.03 : 0.002 + 0.006 * Math.sin(i * 7 + d * (1 + i % 5))));
+  const txCost = 0.0045;
+  const out = await walkForward(rets, rets.map((_, i) => i % 5), 5, new Array(nD).fill("calm"), win, 20, 20, 0.15, 8, txCost,
+    0.55, 0.45, 0.95, 0.25, 0.28, 0.15, 0.30, { trendMA: 0, topN: 18 });
+  const [start, tradeDay, firstHeld] = out.curve;
+  assert.equal(tradeDay.day, jump);
+  // Fully bought at the close: only the fee shows, never that day's 5% jump.
+  assert.ok(Math.abs(tradeDay.equity - (start.equity - txCost)) < 2e-4, `equity ${tradeDay.equity}`);
+  assert.ok(firstHeld.equity / tradeDay.equity > 1.025, "the next session's return is earned");
+});
+
+test("a fall on the day after the trend turns down still hits the old holdings", async () => {
+  const nS = 30, nD = 160, win = 60, fall = 100;
+  const make = crash => Array.from({ length: nS }, (_, i) => Array.from({ length: nD }, (_, d) =>
+    d >= fall && d < fall + 12 ? -0.012 : d === crash ? -0.06 : 0.002 + 0.006 * Math.sin(i * 7 + d * (1 + i % 5))));
+  const run = (rets, bench) => walkForward(rets, rets.map((_, i) => i % 5), 5, new Array(nD).fill("calm"), win, 90, 20, 0.15, 8, 0.0045,
+    0.55, 0.45, 0.95, 0.25, 0.28, 0.15, 0.30, { trendMA: 50, bearFloor: 0.25, topN: 18, benchmarkReturns: bench });
+  const bench = make(-1)[0];
+  const gate = computeTrendGate(bench, { maLen: 50, band: 0.015, confirmDays: 3, bearFloor: 0.25 });
+  const signalDay = gate.states.findIndex((s, k) => k > fall && s === "bear") - 1; // bear known after this close
+  assert.ok(signalDay > fall, "the trend turns down");
+  const at = (out, day) => out.curve.find(c => c.day === day).equity;
+  const fallOn = async day => {
+    const crashed = await run(make(-1).map(row => row.map((r, d) => (d === day ? r - 0.06 : r))), bench);
+    return at(crashed, day) / at(base, day) - 1;
+  };
+  const base = await run(make(-1), bench);
+  assert.ok(await fallOn(signalDay + 1) < -0.045, "the day after the signal is still fully invested");
+  assert.ok(await fallOn(signalDay + 2) > -0.02, "from then on only a quarter is");
 });
