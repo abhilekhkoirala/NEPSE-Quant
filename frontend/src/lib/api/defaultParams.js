@@ -18,7 +18,7 @@ const DEFAULT_PARAMS = {
   targetVol: 0.30,
   topN: 18,
   trendMA: 50,
-  bearFloor: 0.0,
+  bearFloor: 0.25,
   cashYield: 0.0,
 };
 

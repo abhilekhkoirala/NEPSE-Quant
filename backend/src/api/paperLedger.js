@@ -52,6 +52,11 @@ router.get("/", (req, res) => {
         retPct: pct(ledger.benchmarkEquity),
       },
     },
+    // `balanced` above counts from modelSince. Earlier rules are listed apart.
+    modelSince: ledger.model?.since || ledger.inceptionDate || null,
+    modelHistory: (ledger.modelHistory || []).map(h => ({
+      from: h.from, to: h.to, sessions: h.sessions, rules: h.rules, retPct: pct(h.equity), maxDD: h.maxDD, benchmarkRetPct: pct(h.benchmark),
+    })),
     rollingFactorIC: ledger.rollingFactorIC || {},
     entries: ledger.entries || [],
   });

@@ -44,6 +44,8 @@ function PortfolioPage({ result, userPortfolioCount, refreshKey, onUploaded, ini
     .reduce((out, r, i) => (i % 2 ? [...out, r] : [r, ...out]), []), [data]);
   const count = (data?.bridge || []).filter(b => b.action !== "HOLD" && b.units !== 0).length;
   const inCash = !result.signalData.some(d => d.weight > 0);
+  const stance = inCash ? " The model is fully in cash, so it would sell everything."
+    : result.trendGateState?.currentState === "bear" ? ` The model keeps only ${Math.round((result.combinedScale ?? 0) * 100)}% in shares while the index is weak.` : "";
 
   const title = !has ? "Import your portfolio."
     : !data ? "Your portfolio."
@@ -51,7 +53,7 @@ function PortfolioPage({ result, userPortfolioCount, refreshKey, onUploaded, ini
   const worth = data?.hasPriceData ? ` worth Rs. ${Math.round(data.pricedValue).toLocaleString()}` : "";
   const priced = userPortfolioCount - (data?.hasPriceData ? data.missingFromPrices?.length || 0 : 0);
   const subtitle = !has ? "Add your holdings to see what the model would change."
-    : `You hold ${priced} stock${priced === 1 ? "" : "s"}${worth}.${inCash ? " The model is fully in cash, so it would sell everything." : ""}`;
+    : `You hold ${priced} stock${priced === 1 ? "" : "s"}${worth}.${stance}`;
 
   return (
     <div>

@@ -33,6 +33,9 @@ function CashAllocator({ result, onSelectTicker }) {
   const from = Math.min(3, most);
 
   return (<>
+    {result.trendGateState?.currentState === "bear" && (
+      <p className="calm-about">The model has only {Math.round((result.combinedScale ?? 0) * 100)}% of its money in shares now, because the index is weak. This plan puts in the full amount you enter.</p>
+    )}
     <form className="rules" onSubmit={submit}>
       <p>
         Invest Rs. <input value={cash} onChange={e => setCash(e.target.value)} inputMode="numeric" placeholder="500,000" aria-label="Amount to invest, in rupees" /> in

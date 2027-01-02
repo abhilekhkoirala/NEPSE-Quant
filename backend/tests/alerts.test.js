@@ -144,6 +144,14 @@ test("buildDailyWrapMessage formats Trend Gate early warning and live Paper Ledg
   assert.ok(msg.includes("EARLY WARNING: Close #2 of 3 above 50d MA"));
   assert.ok(msg.includes("Live Paper Ledger (2 days)"));
   assert.ok(msg.includes("Watchlist ranks:</b> NABIL #1"));
+
+  const flip = combinedScale => buildDailyWrapMessage({
+    result: { ...result, combinedScale, trendGateState: { ...result.trendGateState, prevState: "bull" } },
+    ledger: { ...ledger, model: { since: "2027-01-04" }, modelHistory: [{}] },
+  });
+  assert.ok(flip(0.2375).includes("BRAKE ON: NEPSE confirmed 3 closes below 50d MA — model cutting back to 24% in shares."));
+  assert.ok(flip(0).includes("model moving fully to cash."));
+  assert.ok(flip(0).includes("Balanced +0.00% (new rules since 2027-01-04) · NEPSE"));
 });
 
 test("POST /api/alerts/intraday-check fails closed when unconfigured and rejects invalid secret", async () => {
