@@ -140,6 +140,7 @@ function buildStockTearsheet(rawTicker, result, filingFeatures = null, newsItems
     (secInfo ? ` (sector #${secInfo.rank} over 20 days)` : "") +
     `. Overall model signal is ${sig.signal >= 0 ? "+" : ""}${sig.signal.toFixed(2)}.`
   );
+  const path60 = sig.sparkline60 || [];
   const risk = matchedPick?.risk || picks.marketGate.note;
 
   return {
@@ -170,6 +171,8 @@ function buildStockTearsheet(rawTicker, result, filingFeatures = null, newsItems
     performance: {
       own20d: peerInfo.own20d ?? null,
       own60d: peerInfo.own60d ?? null,
+      // The same 60-day change the Signals page shows.
+      change60d: path60.length > 1 ? path60[path60.length - 1] / path60[0] - 1 : null,
       peerAvg20d: peerInfo.peerAvg20d ?? null,
       catchUpGap: peerInfo.catchUpGap ?? null,
     },

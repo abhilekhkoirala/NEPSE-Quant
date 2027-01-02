@@ -4,6 +4,7 @@ import { StockChart } from "../../components/charts/StockChart.jsx";
 import { ClosestStocks } from "../../components/charts/ClosestStocks.jsx";
 import { More } from "../../components/common/More.jsx";
 import { Line, ShowMore } from "../../components/common/Lines.jsx";
+import { Figures, FactorBars, weightText, changeText, peText, pbText, roeText, epsText } from "../../components/common/StockFigures.jsx";
 import { shortDate, signedPct, safeUrl } from "../../lib/format.js";
 import { describeFilings } from "../../lib/filings.js";
 import signalsApi from "../../lib/api/signals.js";
@@ -48,7 +49,6 @@ function StockTearsheet({ ticker, onBack, onSelectTicker }) {
   }
 
   const perf = data.performance || {}, sizing = data.sizing || {}, fund = data.fundamentals || {};
-  const share = v => (Number.isFinite(v) ? `${(v * 100).toFixed(1)}%` : "—");
   const num = (v, unit = "") => (Number.isFinite(v) ? `${v.toFixed(1)}${unit}` : "—");
   const filings = describeFilings((data.filings || []).map(f => ({
     ...f, tickers: [data.ticker], catalyst_type: f.catalystType, catalyst_score: f.score,
@@ -59,12 +59,12 @@ function StockTearsheet({ ticker, onBack, onSelectTicker }) {
   const news = (data.recentNews || []).filter(n => !announced.has(n.title.trim().toLowerCase()));
   const apart = (data.diversifiers || []).slice(0, 3);
   const numbers = [
-    ["Model weight now", "The share of its money the model has in this stock.", share(sizing.liveWeight)],
-    ["When fully invested", "The share it would have if the model held no cash.", share(sizing.fullBullWeight)],
-    ["Price to earnings", "Years of today's profit that the price equals.", num(fund.pe)],
-    ["Price to book", "The price against what the company owns.", num(fund.pb)],
-    ["Return on equity", "A year's profit against the owners' money.", num(fund.roe, "%")],
-    ["Earnings a share", "A year's profit for each share.", Number.isFinite(fund.eps) ? `Rs. ${fund.eps.toFixed(1)}` : "—"],
+    ["Model weight now", "The share of its money the model has in this stock.", weightText(sizing.liveWeight)],
+    ["When fully invested", "The share it would have if the model held no cash.", weightText(sizing.fullBullWeight)],
+    ["Price to earnings", "Years of today's profit that the price equals.", peText(fund)],
+    ["Price to book", "The price against what the company owns.", pbText(fund)],
+    ["Return on equity", "A year's profit against the owners' money.", roeText(fund)],
+    ["Earnings a share", "A year's profit for each share.", epsText(fund)],
     ["Swings in a year", "The size of its normal ups and downs.", num(sizing.volAnnPct, "%")],
     ["Follows the index", "At 1 it moves as much as the index does.", num(sizing.beta)],
   ];
@@ -101,6 +101,13 @@ function StockTearsheet({ ticker, onBack, onSelectTicker }) {
               <span key={d.ticker}>{i === 0 ? "" : i === apart.length - 1 ? " and " : ", "}<button type="button" className="link" onClick={() => onSelectTicker?.(d.ticker)}>{d.ticker}</button></span>
             ))}.</p>
           )}
+          <Figures items={[
+            ["Price to earnings", peText(fund)], ["Return on equity", roeText(fund)],
+            ["Price to book", pbText(fund)], ["Earnings a share", epsText(fund)],
+            ["Model weight", weightText(sizing.liveWeight)], ["Over 60 days", changeText(perf.change60d)],
+          ]} />
+          {data.factors && <h2 className="calm-title">What drives it</h2>}
+          <FactorBars factors={data.factors} />
         </section>
       </div>
 

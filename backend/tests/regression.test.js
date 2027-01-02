@@ -532,3 +532,12 @@ test("H7: on the hosted site the IPO button syncs the published list instead of 
     delete process.env.REMOTE_DATA_BASE_URL;
   }
 });
+
+test("Return on equity comes from earnings and book value when the source has none", async () => {
+  const { returnOnEquity } = await import("../src/services/pipelineService.js");
+  assert.equal(returnOnEquity({ roe: 12, eps: 1, bookValue: 100 }), 12);
+  assert.ok(Math.abs(returnOnEquity({ roe: null, eps: 33.89, bookValue: 233.9 }) - 14.49) < 0.01);
+  assert.ok(returnOnEquity({ roe: null, eps: -58, bookValue: 109 }) < 0);
+  assert.equal(returnOnEquity({ roe: null, eps: 10, bookValue: -5 }), null);
+  assert.equal(returnOnEquity({ roe: null, eps: null, bookValue: 100 }), null);
+});
