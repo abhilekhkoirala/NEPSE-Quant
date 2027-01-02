@@ -183,6 +183,41 @@ test("C6: a held stock missing from the price file is frozen, not sold, and catc
   assert.ok(Math.abs(s.cgtDrag - 2.5) < 1e-6, `5% tax on a 50% gain (got ${s.cgtDrag})`);
 });
 
+test("The T-bill line holds each bill for 91 days, then rolls into the newest rate", async () => {
+  const { tbillGrowth } = await import("../src/quant/tbill.js");
+  const rates = [{ date: "2026-01-01", rate: 3.65 }, { date: "2026-02-01", rate: 7.3 }];
+  assert.equal(tbillGrowth("2026-01-01", "2026-01-01", rates).value, 1);
+  const held = tbillGrowth("2026-01-01", "2026-04-01", rates); // day 90, still the first bill
+  assert.ok(Math.abs(held.value - 1.009) < 1e-9);
+  assert.equal(held.rate, 3.65);
+  const rolled = tbillGrowth("2026-01-01", "2026-04-12", rates); // 91 days, then 10 in the next bill
+  assert.ok(Math.abs(rolled.value - 1.0091 * 1.002) < 1e-9);
+  assert.equal(rolled.rateDate, "2026-02-01");
+  assert.equal(tbillGrowth(null, "2026-04-12", rates), null);
+});
+
+test("The live record API compares each record with T-bills from its own first day", async () => {
+  const p = { equity: 1, maxDD: 0, positions: {} };
+  writeFileSync(join(DIR, "paper_ledger.json"), JSON.stringify({
+    version: 2, inceptionDate: "2026-12-23", lastDate: "2027-01-22", sessions: 2, benchmarkEquity: 1,
+    portfolios: { topLeaders: p, peerCatchUp: p, balanced: p },
+    model: { since: "2027-01-04", rules: {}, sessionsAtStart: 1, benchmarkAtStart: 1 },
+    modelHistory: [{ from: "2026-12-23", to: "2027-01-04", sessions: 1, rules: {}, equity: 1, maxDD: 0, benchmark: 1 }],
+    entries: ["2026-12-23", "2027-01-22"].map(date => ({ date, equities: { topLeaders: 1, benchmark: 1 } })),
+  }));
+  const server = createApp().listen(0);
+  try {
+    await new Promise(r => server.once("listening", r));
+    const d = await fetch(`http://127.0.0.1:${server.address().port}/api/paper-ledger`).then(r => r.json());
+    assert.deepEqual(d.summary.tbill, { retPct: 0.06, rate: 0.6695, rateDate: "2026-12-22" });
+    assert.deepEqual([d.modelTbillRetPct, d.modelHistory[0].tbillRetPct], [0.03, 0.02]);
+    assert.deepEqual(d.entries.map(e => e.equities.tbill), [1, 1.00055]);
+  } finally {
+    await new Promise(r => server.close(r));
+    rmSync(join(DIR, "paper_ledger.json"));
+  }
+});
+
 test("Old ledgers move back one day, pay the Day-0 fee once, and are valid", () => {
   const p = { equity: 1, peak: 1, maxDD: 0, txDrag: 0, cgtDrag: 0, circuitLocks: 0, positions: { AAA: { weight: 1, wacc: 10, entryDate: "2026-12-24" } } };
   const v1 = { version: 1, inceptionDate: "2026-12-24", lastDate: "2026-12-24", sessions: 0, benchmarkEquity: 1,
