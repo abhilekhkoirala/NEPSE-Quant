@@ -9,7 +9,7 @@ const fixed = (v, unit = "") => (Number.isFinite(v) ? `${minus(v.toFixed(1))}${u
 const weightText = v => (Number.isFinite(v) ? `${(v * 100).toFixed(1)}%` : "—");
 const changeText = v => (Number.isFinite(v) ? `${signed(v * 100, 1)}%` : "—");
 // A company that lost money has no meaningful price to earnings.
-const peText = f => (f?.eps <= 0 || f?.pe <= 0 ? "Loss" : fixed(f?.pe));
+const peText = f => ((Number.isFinite(f?.eps) && f.eps <= 0) || (Number.isFinite(f?.pe) && f.pe <= 0) ? "Loss" : fixed(f?.pe));
 const pbText = f => fixed(f?.pb);
 const roeText = f => fixed(f?.roe, "%");
 const epsText = f => (Number.isFinite(f?.eps) ? `Rs. ${minus(f.eps.toFixed(1))}` : "—");
