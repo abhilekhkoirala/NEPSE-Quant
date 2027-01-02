@@ -36,6 +36,13 @@ let _waiting = 0;
 const _inFlight = new Map();    // identical requests share one computation
 
 // Computes one result. Pure with respect to the shared caches above.
+// The source page has no return on equity, so it is worked out from earnings and
+// book value per share. Display only: the ranking still reads the scraped field.
+function returnOnEquity(f) {
+  if (Number.isFinite(f.roe)) return f.roe;
+  return Number.isFinite(f.eps) && f.bookValue > 0 ? (f.eps / f.bookValue) * 100 : null;
+}
+
 async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
   const p = { ...DEFAULT_PARAMS, ...params };
   const raw = rawData;
@@ -210,7 +217,7 @@ async function runPipeline(rawData, params = DEFAULT_PARAMS, newsItems = []) {
         },
         fundamentals: f ? {
           pe: Number.isFinite(f.pe) ? f.pe : null,
-          roe: Number.isFinite(f.roe) ? f.roe : null,
+          roe: returnOnEquity(f),
           eps: Number.isFinite(f.eps) ? f.eps : null,
           pb: Number.isFinite(f.pb) ? f.pb : null,
         } : null,
@@ -370,4 +377,4 @@ function getCurrent(params = null) {
   return _current;
 }
 
-export { runPipeline, refreshDefault, refreshAll, getOrRunCustom, getCurrent };
+export { runPipeline, returnOnEquity, refreshDefault, refreshAll, getOrRunCustom, getCurrent };

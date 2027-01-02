@@ -1,35 +1,14 @@
 import { useState, useMemo } from "react";
-import { K } from "../../components/common/theme.js";
+import { Figures, FactorBars, weightText, changeText, peText, roeText } from "../../components/common/StockFigures.jsx";
 import { Line, ShowMore } from "../../components/common/Lines.jsx";
 import { PageHeader } from "../../components/layout/PageHeader.jsx";
 import { SL } from "../../components/layout/Panel.jsx";
 import { rankStocks, moveText } from "../../lib/ranking.js";
 import { unit, smooth, linePath, closed } from "../../lib/ridges.js";
 
-const FACTORS = [["near52w", "Near 52-week high"], ["lowVol", "Low volatility"], ["sectorMom", "Sector momentum"], ["topo", "Similar stocks"]];
 const RIDGES = 16, ROW_H = 43, TOP = 84, W = 560;
 
 const fmtPrice = v => (Number.isFinite(v) ? v.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : "—");
-const signed = (v, d) => `${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(d)}`;
-
-function FactorBars({ factors }) {
-  if (!factors) return null;
-  const max = Math.max(...FACTORS.map(([k]) => Math.abs(factors[k] ?? 0)), 1e-6);
-  return (<>
-    {FACTORS.map(([k, label]) => {
-      const v = factors[k] ?? 0;
-      const w = (Math.abs(v) / max) * 50;
-      return (
-        <div key={k} className="factor-row">
-          <span>{label}</span>
-          <span className="factor-track"><span style={{ left: v >= 0 ? "50%" : `${50 - w}%`, width: `${w}%`, background: v >= 0 ? K.accent : K.textMuted }} /></span>
-          <span className="mono right">{signed(v, 2)}</span>
-        </div>
-      );
-    })}
-    <p className="note" style={{ fontSize: 13 }}>Right of the line pulls the rank up, left pulls it down.</p>
-  </>);
-}
 
 // The strongest stocks as stacked price lines, front one last.
 function RidgeList({ rows, selected, onPick }) {
@@ -111,12 +90,11 @@ function Signals({ result, onSelectTicker }) {
         <aside className="ridge-aside" aria-live="polite">
           <div className="ticker-big">{sel.ticker}</div>
           <p className="secondary" style={{ margin: "12px 0 0", fontSize: 17 }}>{sel.sector}{moveText(sel, topN) ? `, ${moveText(sel, topN)}` : ""}</p>
-          <div className="columns" style={{ gap: 20, margin: "26px 0 30px" }}>
-            {[["Rank", sel.rank], ["Price, Rs.", fmtPrice(sel.price)], ["Model weight", `${(sel.weight * 100).toFixed(1)}%`], ["Over 60 days", sel.chg == null ? "—" : `${signed(sel.chg * 100, 1)}%`],
-              ["Price to earnings", sel.fundamentals?.pe?.toFixed(1) ?? "—"], ["Return on equity", sel.fundamentals?.roe != null ? `${sel.fundamentals.roe.toFixed(1)}%` : "—"]].map(([a, b]) => (
-              <div key={a}><div className="figure-lg">{b}</div><span className="secondary">{a}</span></div>
-            ))}
-          </div>
+          <Figures items={[
+            ["Rank", sel.rank], ["Price, Rs.", fmtPrice(sel.price)],
+            ["Model weight", weightText(sel.weight)], ["Over 60 days", changeText(sel.chg)],
+            ["Price to earnings", peText(sel.fundamentals)], ["Return on equity", roeText(sel.fundamentals)],
+          ]} />
           <SL>What drives it</SL>
           <FactorBars factors={sel.factors} />
           <button type="button" className="link" style={{ minHeight: 44, marginTop: 8 }} onClick={() => onSelectTicker?.(sel.ticker)}>Open its page</button>
