@@ -50,6 +50,7 @@ import scrape_filings as sf
 import scrape_fundamentals as sfund
 import scrape_nepse as sn
 import scrape_news as snews
+import scrape_tbills as stb
 import sft_grpo_pipeline as sgp
 import train_grpo_colab as tgc
 import train_sft_colab as tsc
@@ -943,6 +944,57 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertTrue(prompt.endswith("<answer>"))
         self.assertEqual(client._fit_prompt("rules", "short text", 100), "rules short text <answer>")
         self.assertEqual(client._pad_token_id(), 7)
+
+
+class TbillRateTests(unittest.TestCase):
+    """Rows are copied from the Public Debt Management Office's results PDF."""
+    PDF_TEXT = "\n".join([
+        "4 NPTB09101786 182 1/22/2083 4/19/2083 NPTB09101780                 -                500.00                 -                   -   ",
+        "6 NPTB09101787 91 1/29/2083 4/26/2083 NPTB09101781                 -                500.00                 -                   -   ",
+        "32 NPTB18210501 182 8/29/2083 3/1/2084 NPTB18210491       1,133.00       1,133.00 13 36       2,607.85             2.30       1,133.00 0.4799 0.5089 0.5401",
+        "33 NPTB09101795 91 9/7/2083 12/9/2083 NPTB09101794       2,553.20       2,553.20 19 28       4,881.35             1.91       2,553.20 0.2774 0.6695 0.7498",
+    ])
+    NOW = datetime(2027, 1, 4, 17, 0, tzinfo=stb.NPT)
+
+    def row(self, date, rate, **kw):
+        return {"date_bs": date, "low": rate, "rate": rate, "high": rate, **kw}
+
+    def test_reads_only_completed_91_day_auctions(self):
+        self.assertEqual(stb.parse_auctions(self.PDF_TEXT), [{"date_bs": "2083-09-07", "low": 0.2774, "rate": 0.6695, "high": 0.7498}])
+
+    def test_follows_only_government_pdf_links(self):
+        html = """<a href="https://giwmscdnone.gov.np/a%20b.pdf">x</a><a href="https://evil.example/b.pdf">x</a>
+                  <a href="http://giwmscdnone.gov.np/c.pdf">x</a><a href="/category/">x</a><a href="/media/d.pdf">x</a>"""
+        self.assertEqual(stb.find_pdfs(html), ["https://giwmscdnone.gov.np/a%20b.pdf", "https://pdmo.gov.np/media/d.pdf"])
+
+    def test_adds_new_auctions_and_never_changes_saved_ones(self):
+        prev = {"rates": [{"date_bs": "2083-06-06", "rate": 1.0093}]}
+        out = stb.merge(prev, [self.row("2083-09-07", 0.6695), self.row("2083-06-06", 9.0)], self.NOW)
+        self.assertEqual(out["rates"], prev["rates"] + [{"date_bs": "2083-09-07", "rate": 0.6695}])
+        again = stb.merge(out, [self.row("2083-09-07", 0.6695)], self.NOW + timedelta(days=1))
+        self.assertEqual(again["rates"], out["rates"])
+        self.assertGreater(again["checked_at"], out["checked_at"])
+
+    def test_wrong_looking_results_or_a_dead_site_leave_the_file_alone(self):
+        prev = {"checked_at": "x", "rates": [{"date_bs": "2083-09-07", "rate": 0.6695}]}
+        bad = [[], [self.row("2083-06-06", 1.0)], [self.row("2083-12-09", 66.95)], [self.row("2083-12-09", 6.695)],
+               [self.row("2083-12-09", 1.2, high=0.9)]]
+        for auctions in bad:
+            with self.assertRaises(ValueError):
+                stb.merge(prev, auctions, self.NOW)
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                with open(stb.OUT, "w") as f:
+                    json.dump(prev, f)
+                for failure in ({"side_effect": OSError("down")}, {"return_value": bad[2]}):
+                    with mock.patch.object(stb, "fetch_auctions", **failure):
+                        self.assertEqual(stb.main(), 1)
+                    with open(stb.OUT) as f:
+                        self.assertEqual(json.load(f), prev)
+            finally:
+                os.chdir(cwd)
 
 
 class SnapshotPublishTests(unittest.TestCase):

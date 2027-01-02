@@ -32,9 +32,14 @@ const DAY = "(\\d{1,2})(?:st|nd|rd|th)?";
 const isoDay = ms => new Date(ms).toISOString().slice(0, 10);
 
 function bsToIso(year, monthName, day) {
-  const month = BS_MONTHS.findIndex(names => names.split("|").includes(String(monthName).toLowerCase()));
+  return bsNumbersToIso(year, BS_MONTHS.findIndex(names => names.split("|").includes(String(monthName).toLowerCase())) + 1, day);
+}
+
+// Month 1 is Baisakh
+function bsNumbersToIso(year, monthNumber, day) {
+  const month = monthNumber - 1;
   const months = BS_MONTH_DAYS[year - BS_FIRST_YEAR];
-  if (!months || month < 0 || day < 1 || day > months[month]) return null;
+  if (!months || !(month in months) || !(day >= 1) || day > months[month]) return null;
   const before = BS_MONTH_DAYS.slice(0, year - BS_FIRST_YEAR).flat().concat(months.slice(0, month));
   return isoDay(BS_FIRST_DAY_MS + (before.reduce((a, b) => a + b, 0) + day - 1) * DAY_MS);
 }
@@ -262,4 +267,4 @@ function buildHeadsUpMessage({
   return lines.join("\n");
 }
 
-export { bsToIso, parseBsRange, parseBsDate, companyName, collectEvents, newNotices, recentHeadlines, clearLiftedSuspensions, describeTrend, buildHeadsUpMessage };
+export { bsToIso, bsNumbersToIso, parseBsRange, parseBsDate, companyName, collectEvents, newNotices, recentHeadlines, clearLiftedSuspensions, describeTrend, buildHeadsUpMessage };

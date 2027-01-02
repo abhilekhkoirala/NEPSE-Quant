@@ -81,7 +81,7 @@ Evaluates walk-forward **subperiod stability** (explicitly disclosing survivorsh
   - `2026-07-17` to `2026-09-21`: `10.0%` short-term / `7.5%` long-term
   - From `2026-09-22` onward: `5.0%` short-term / `3.75%` long-term
 - **Risk Controls**: Regime-gated exposure scaling, market trend gate (keeps 25% of the normal position while NEPSE is below its 50-day average), progressive drawdown shield, 10-day downside-vol crash switch, per-stock stop-loss, proportional no-trade deadband, and block-bootstrap confidence bands
-- **Paper record**: If the rules for how much the model keeps in shares change, its old record is closed into `modelHistory` and a new one starts at the next close. The T-bill line beside it is worked out from the 91-day auction rates in `backend/src/quant/tbill.js`, which are added by hand from [PDMO](https://pdmo.gov.np) about every three months.
+- **Paper record**: If the rules for how much the model keeps in shares change, its old record is closed into `modelHistory` and a new one starts at the next close. The T-bill line beside it is worked out from the 91-day auction rates in `backend/src/quant/tbill.js`, plus new auctions the after-close run adds to `tbill_rates.json`. If that fails, the last good rates stay, and the site says when they were last checked once that is more than 10 days ago.
 
 ### Portfolio Tools
 | Tool | Description |
@@ -102,6 +102,7 @@ See [`backend/ml/README.md`](backend/ml/README.md) and the Colab notebook [`back
 | `scrape_nepse.py` | Merolagani API | `nepse_prices.csv`, `nepse_sectors.csv`, `nepse_turnover.csv`, `nepse_index.csv` |
 | `scrape_news.py` | Google RSS, Merolagani, ShareSansar, NRB | `nepse_news.json` |
 | `scrape_ipo.py` | Merolagani, NepseAlpha, SEBON | `ipo_data.json` |
+| `scrape_tbills.py` | Public Debt Management Office (91-day auction results) | `tbill_rates.json` |
 | `scrape_fundamentals.py` | Merolagani company pages | `nepse_fundamentals.json` |
 | `scrape_filings.py` | Merolagani JSON API announcements & NRB macro PDFs (`--backfill` supported) | `nepse_filings_raw.json`, `filings_history/`, `filings_pdfs/` |
 
