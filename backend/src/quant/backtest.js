@@ -276,7 +276,10 @@ async function walkForward(
 
   let t = Math.max(20, win);
   while (t < nD - 2) {
-    const te = t, ts = Math.max(0, te - win);
+    // Decided after the close of session `te`, traded at the close of te + 1, so
+    // the new holdings earn returns from te + 2. Signal windows end before `asOf`,
+    // which includes session te itself, the same as the live snapshot.
+    const te = t, asOf = te + 1, ts = Math.max(0, asOf - win);
 
     if (prevFactorSnap && (te - prevFactorSnap.day) >= Math.max(10, Math.min(effectiveStep, Math.floor((emb || 20) / 2)))) {
       const startEval = prevFactorSnap.day + 1;
@@ -295,10 +298,9 @@ async function walkForward(
     const periodTrendState = trendGate.states[t + 1] || "bull";
     const periodTrendScale = trendGate.scales[t + 1] ?? 1.0;
 
-    const regime = regimeMap[te] || "calm";
-    // Index returns through today's close, like the trend gate above: trades fill
-    // at that close and earn returns from t + 1. Stopping at te - 1 would hide the
-    // very crash that triggered an early volBreak rebalance.
+    const regime = regimeMap[asOf] || "calm";
+    // Index returns through today's close, like the trend gate above. Stopping at
+    // te - 1 would hide the very crash that triggered an early volBreak rebalance.
     const mSlice = benchRets.slice(Math.max(0, te - 59), te + 1);
     const downsideVol60 = Math.sqrt(mSlice.reduce((a, x) => a + (x < 0 ? x * x : 0), 0) / (mSlice.length || 1)) * Math.sqrt(504);
     const trend20 = mSlice.slice(-20).reduce((a, b) => a + b, 0);
@@ -423,25 +425,25 @@ async function walkForward(
       }
     } else {
       const corrCache = {};
-      const activeMask = activeMaskAt(rets, te, Math.min(60, win), 15);
-      const liquidMask = turnoverLiquidityMask(turnover, rets, te, activeMask, { lookback: 20, floorPct: 0.15 });
-      const lowVol = lowVolSignal(rets, te, sectors, nSectors);
-      const near52w = near52wHighSignal(rets, te, 252);
-      const sectorMom = sectorMomentumSignal(rets, sectors, nSectors, te, 60);
-      const topoSig = ensembleSignal(rets, te, dA, dS, corrCache, dates);
+      const activeMask = activeMaskAt(rets, asOf, Math.min(60, win), 15);
+      const liquidMask = turnoverLiquidityMask(turnover, rets, asOf, activeMask, { lookback: 20, floorPct: 0.15 });
+      const lowVol = lowVolSignal(rets, asOf, sectors, nSectors);
+      const near52w = near52wHighSignal(rets, asOf, 252);
+      const sectorMom = sectorMomentumSignal(rets, sectors, nSectors, asOf, 60);
+      const topoSig = ensembleSignal(rets, asOf, dA, dS, corrCache, dates);
       prevFactorSnap = { day: te, lowVol, near52w, sectorMom, topo: topoSig, activeMask: liquidMask };
 
       const [wLV, w52, wSM, wTopo] = factorWeights;
       const rawBlended = lowVol.map((lv, i) => lv * wLV + near52w[i] * w52 + sectorMom[i] * wSM + topoSig[i] * wTopo);
       const blended = zscore(rawBlended, liquidMask);
 
-      const quality = qualityFilter(rets, te, 40);
+      const quality = qualityFilter(rets, asOf, 40);
       const filtered = applyFilterMultipliers(blended, quality);
 
-      const vols = stockVols(rets, Math.max(0, te - 60), te);
-      const betas = estimateBetas(rets, benchRets, ts, te);
-      const corr90Key = `${Math.max(0, te - 90)}:${te}`;
-      const corrFlat = corrCache[corr90Key] || corrMatEWMA(rets, Math.max(0, te - 90), te, EWMA_LAMBDA, dates);
+      const vols = stockVols(rets, Math.max(0, asOf - 60), asOf);
+      const betas = estimateBetas(rets, benchRets, ts, asOf);
+      const corr90Key = `${Math.max(0, asOf - 90)}:${asOf}`;
+      const corrFlat = corrCache[corr90Key] || corrMatEWMA(rets, Math.max(0, asOf - 90), asOf, EWMA_LAMBDA, dates);
       const sectorCap = 0.35;
       const rawW = buildTopNWeights(filtered, sectors, vols, nSectors, {
         topN,
@@ -481,69 +483,62 @@ async function walkForward(
         for (let i = 0; i < nS; i++) w[i] *= s;
       }
 
-      // M3: If a rebalance wants to sell/trim stock i on execution session t + 1,
-      // but stock i is lower-circuit locked on t + 1, hold prevW[i] and retry on t + 2+.
-      const execW = [...w];
       const pendingTrimTarget = new Float64Array(nS).fill(-1);
-      if (lowerCircuitExitLock && t + 1 < endD) {
-        let lockedExtra = 0;
-        for (let i = 0; i < nS; i++) {
-          if (execW[i] < prevW[i] - 1e-9 && _isLowerCircuitLocked(rets[i][t + 1], t + 1, dates)) {
-            pendingTrimTarget[i] = execW[i];
-            lockedExtra += prevW[i] - execW[i];
-            execW[i] = prevW[i];
-            circuitLockDelays++;
+
+      // Trades the drifted holdings into `w` at the close of session d.
+      const rebalanceAtClose = (drifted, d) => {
+        // A weight the no-trade band kept is left alone, whatever it drifted to.
+        const execW = w.map((x, i) => (x > 0 && x === prevW[i] ? drifted[i] : x));
+        // M3: a sell that is lower-circuit locked today is held and retried from d + 1.
+        if (lowerCircuitExitLock) {
+          for (let i = 0; i < nS; i++) {
+            if (execW[i] < drifted[i] - 1e-9 && _isLowerCircuitLocked(rets[i][d], d, dates)) {
+              pendingTrimTarget[i] = execW[i];
+              execW[i] = drifted[i];
+              circuitLockDelays++;
+            }
           }
         }
         // Keep long-only cash constraint (gross <= 1.0) by scaling back new buys if needed
-        if (lockedExtra > 0) {
-          const grossExec = execW.reduce((a, b) => a + b, 0);
-          if (grossExec > 1.0 + 1e-9) {
-            let buySum = 0;
+        const grossExec = execW.reduce((a, b) => a + b, 0);
+        if (grossExec > 1.0 + 1e-9) {
+          const buySum = execW.reduce((a, x, i) => a + Math.max(0, x - drifted[i]), 0);
+          if (buySum > 1e-9) {
+            const cutFrac = Math.min(1.0, (grossExec - 1.0) / buySum);
             for (let i = 0; i < nS; i++) {
-              if (execW[i] > prevW[i] + 1e-9) buySum += execW[i] - prevW[i];
-            }
-            if (buySum > 1e-9) {
-              const cutFrac = Math.min(1.0, (grossExec - 1.0) / buySum);
-              for (let i = 0; i < nS; i++) {
-                if (execW[i] > prevW[i] + 1e-9) {
-                  execW[i] -= (execW[i] - prevW[i]) * cutFrac;
-                }
-              }
+              if (execW[i] > drifted[i]) execW[i] -= (execW[i] - drifted[i]) * cutFrac;
             }
           }
         }
-      }
 
-      // Compute one-way rebalance turnover AND WACC-based sell CGT (C9)
-      let rebalanceTurnover = 0;
-      let rebalanceCgt = 0;
-      for (let i = 0; i < nS; i++) {
-        const dw = execW[i] - prevW[i];
-        rebalanceTurnover += Math.abs(dw);
-        if (dw < -1e-9) {
-          rebalanceCgt += _realizeSellCgt(-dw, cumPrice[i], waccPrice[i], entryDay[i], t, dates);
-          if (execW[i] <= 1e-9) waccPrice[i] = 0;
-        } else if (dw > 1e-9) {
-          if (prevW[i] <= 1e-9 || waccPrice[i] <= 0) {
-            waccPrice[i] = cumPrice[i];
-            entryDay[i] = t;
-          } else {
-            waccPrice[i] = (prevW[i] * waccPrice[i] + dw * cumPrice[i]) / execW[i];
+        // One-way turnover AND WACC-based sell CGT (C9)
+        let turnoverW = 0, cgt = 0;
+        for (let i = 0; i < nS; i++) {
+          const dw = execW[i] - drifted[i];
+          turnoverW += Math.abs(dw);
+          if (dw < -1e-9) {
+            cgt += _realizeSellCgt(-dw, cumPrice[i], waccPrice[i], entryDay[i], d, dates);
+            if (execW[i] <= 1e-9) waccPrice[i] = 0;
+          } else if (dw > 1e-9) {
+            if (drifted[i] <= 1e-9 || waccPrice[i] <= 0) {
+              waccPrice[i] = cumPrice[i];
+              entryDay[i] = d;
+            } else {
+              waccPrice[i] = (drifted[i] * waccPrice[i] + dw * cumPrice[i]) / execW[i];
+            }
           }
         }
-      }
-      const tcCharge = rebalanceTurnover * txCost;
+        return { execW, turnoverW, cgt };
+      };
       prevRegime = regime;
       prevScale = scale;
 
-      const activeW = [...execW];
+      let activeW = [...prevW];
       const cumAssetMult = new Array(nS).fill(1);
       const pendingStopExit = new Uint8Array(nS);
       let totalPeriodTc = 0;
       let totalPeriodCgt = 0;
       let totalPeriodTurnover = 0;
-      let turned = false;
       const periodStart = t;
       let periodGrossMult = 1;
       let lastD = t;
@@ -553,8 +548,8 @@ async function walkForward(
       let brokeEarly = false;
       for (let d = t + 1; d < endD; d++) {
         let gross = 0;
-        let stopExitTurnover = 0;
-        let stopExitCgt = 0;
+        let dayTurnover = 0;
+        let cgtDay = 0;
         let investedW = 0;
         const postRetW = new Array(nS).fill(0);
 
@@ -573,7 +568,15 @@ async function walkForward(
         const cashIncome = cashFrac * dailyCashRate;
 
         const denom = Math.max(1e-9, 1 + gross + cashIncome);
-        for (let i = 0; i < nS; i++) {
+        if (d === t + 1) {
+          // Yesterday's decision trades at this close: the old holdings earned today's
+          // return, the new ones start tomorrow with fresh stop-loss marks.
+          const trade = rebalanceAtClose(postRetW.map(x => x / denom), d);
+          activeW = trade.execW;
+          cumAssetMult.fill(1);
+          dayTurnover = trade.turnoverW;
+          cgtDay = trade.cgt;
+        } else for (let i = 0; i < nS; i++) {
           if (activeW[i] === 0) continue;
           const drifted = postRetW[i] / denom;
           const lockedToday = lowerCircuitExitLock && _isLowerCircuitLocked(rets[i][d], d, dates);
@@ -584,8 +587,8 @@ async function walkForward(
               activeW[i] = drifted;
               circuitLockDelays++;
             } else {
-              stopExitTurnover += Math.abs(drifted);
-              stopExitCgt += _realizeSellCgt(drifted, cumPrice[i], waccPrice[i], entryDay[i], d, dates);
+              dayTurnover += Math.abs(drifted);
+              cgtDay += _realizeSellCgt(drifted, cumPrice[i], waccPrice[i], entryDay[i], d, dates);
               waccPrice[i] = 0;
               activeW[i] = 0;
               pendingStopExit[i] = 0;
@@ -595,8 +598,8 @@ async function walkForward(
             continue;
           }
 
-          // 2. Retry any rebalance trim that was lower-circuit locked on day t + 1 (M3)
-          if (pendingTrimTarget[i] >= 0 && d > t + 1) {
+          // 2. Retry any rebalance trim that was lower-circuit locked at the rebalance (M3)
+          if (pendingTrimTarget[i] >= 0) {
             if (lockedToday) {
               activeW[i] = drifted;
               circuitLockDelays++;
@@ -605,8 +608,8 @@ async function walkForward(
             const target = Math.min(drifted, pendingTrimTarget[i]);
             const sellAmt = Math.max(0, drifted - target);
             if (sellAmt > 1e-9) {
-              stopExitTurnover += sellAmt;
-              stopExitCgt += _realizeSellCgt(sellAmt, cumPrice[i], waccPrice[i], entryDay[i], d, dates);
+              dayTurnover += sellAmt;
+              cgtDay += _realizeSellCgt(sellAmt, cumPrice[i], waccPrice[i], entryDay[i], d, dates);
               if (target <= 1e-9) waccPrice[i] = 0;
             }
             activeW[i] = target;
@@ -621,8 +624,8 @@ async function walkForward(
             if (nextSessionStopFills) {
               pendingStopExit[i] = 1;
             } else if (!lockedToday) {
-              stopExitTurnover += Math.abs(activeW[i]);
-              stopExitCgt += _realizeSellCgt(activeW[i], cumPrice[i], waccPrice[i], entryDay[i], d, dates);
+              dayTurnover += Math.abs(activeW[i]);
+              cgtDay += _realizeSellCgt(activeW[i], cumPrice[i], waccPrice[i], entryDay[i], d, dates);
               waccPrice[i] = 0;
               activeW[i] = 0;
             } else {
@@ -632,16 +635,8 @@ async function walkForward(
           }
         }
 
-        const tcRebal = turned ? 0 : tcCharge;
-        const cgtRebal = turned ? 0 : rebalanceCgt;
-        if (!turned) {
-          turned = true;
-          totalPeriodTurnover += rebalanceTurnover;
-        }
-        const tcStop = stopExitTurnover * txCost;
-        totalPeriodTurnover += stopExitTurnover;
-        const tc = tcRebal + tcStop;
-        const cgtDay = cgtRebal + stopExitCgt;
+        const tc = dayTurnover * txCost;
+        totalPeriodTurnover += dayTurnover;
         totalPeriodTc += tc;
         totalPeriodCgt += cgtDay;
         totalTxCostSum += tc;
@@ -660,7 +655,7 @@ async function walkForward(
         daily.push(netDay);
 
         const trendFlip = trendMA > 0 && d + 1 < nD && trendGate.states[d + 1] !== periodTrendState;
-        const regimeFlip = regime === "calm" && regimeMap[d] === "crisis";
+        const regimeFlip = regime === "calm" && regimeMap[d + 1] === "crisis";
         const slice5 = benchRets.slice(Math.max(0, d - 4), d + 1);
         const slice5Sum = slice5.reduce((a, b) => a + b, 0);
         const intraDownVol = Math.sqrt(slice5.reduce((a, x) => a + (x < 0 ? x * x : 0), 0) / (slice5.length || 1)) * Math.sqrt(504);
@@ -723,6 +718,7 @@ async function walkForward(
       "Scraped stock universe reflects currently listed NEPSE equities (omitting historical delistings/mergers). " +
       "Treat backtest returns as survivorship-biased and subperiod splits as stability diagnostics, not pure OOS proof.",
     executionModel: {
+      rebalanceFill: "next session's close",
       nextSessionStopFills,
       lowerCircuitExitLock,
       nextSessionStopExits,

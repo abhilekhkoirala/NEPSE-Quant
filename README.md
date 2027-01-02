@@ -190,4 +190,4 @@ npm --prefix frontend run build
 
 ### Known Limitations
 - **Survivorship bias**: Historical backtests currently run on today's listed NEPSE universe (`scrape_nepse.py`); delisted/merged companies are not yet included in a point-in-time historical constituent table. Results are explicitly labeled as survivorship-biased in both the API and UI.
-- **Execution assumptions**: Stop-losses fill on the next session (`d + 1`) and sells respect NEPSE lower-circuit queues (`M3`), but intraday bid-ask spread slippage and T+2 cash settlement locks are not separately simulated.
+- **Execution assumptions**: The backtest decides after one session's close and trades at the next session's close, so new holdings never earn the return of the day they were bought. (The live paper record still fills at the close its picks were computed from.) Stop-losses fill on the next session (`d + 1`) and sells respect NEPSE lower-circuit queues (`M3`), but intraday bid-ask spread slippage and T+2 cash settlement locks are not separately simulated.
